@@ -51,6 +51,22 @@ typedef enum {
   RAS_ACS_ABORT = 16
 } rasACStatus;
 
+// String representations of the rasACStatus values, indexed by the position of the set bit.
+static const char* const rasStatusStr[] = {"NOCOMM", "INIT", "RUNNING", "FINALIZE", "ABORT"};
+
+// Index into rasStatusStr of the highest bit set in a rasACStatus bitmask, or -1 if it is empty (COMPILER_CLZ(0)
+// is undefined).
+static int rasStatusIdx(unsigned int status) {
+  if (status == 0) return -1;
+  return (int)(sizeof(unsigned int) * 8 - 1) - COMPILER_CLZ(status);
+}
+
+// Converts a status index (as returned by rasStatusIdx) to a human-readable string.
+static const char* rasStatusName(int idx) {
+  if (idx < 0 || idx >= (int)(sizeof(rasStatusStr) / sizeof(*rasStatusStr))) return "UNKNOWN";
+  return rasStatusStr[idx];
+}
+
 // Communicator errors, used in rasAuxComm below.  The values are bitmasks so that they can be combined (with the
 // exception of RAS_ACE_OK).
 typedef enum {
@@ -1543,7 +1559,6 @@ static ncclResult_t rasClientRunComms(struct rasClient* client) {
   uint32_t severityMask = 0; // Job-level severity selection (STUCK > MISMATCH > BLOCKED).
   bool showCounterColumns = false;
   uint64_t* peerNvmlDevs = nullptr;
-  const char* const statusStr[] = {"NOCOMM", "INIT", "RUNNING", "FINALIZE", "ABORT"};
 
   TRACE(NCCL_RAS, "RAS: rasClientRunComms: starting");
   TRACE(NCCL_RAS, "RAS: coll nLegTimeouts %d, nPeers %d, nData %d; commsData nComms %d", coll->nLegTimeouts,
@@ -1771,8 +1786,7 @@ static ncclResult_t rasClientRunComms(struct rasClient* client) {
   for (int commIdx = 0; commIdx < commsData->nComms; commIdx++) {
     if (commIdx == 0 || auxComms[commIdx].comm->commNRanks != auxComms[commIdx - 1].comm->commNRanks ||
         auxComms[commIdx].nNodes != auxComms[commIdx - 1].nNodes ||
-        // COMPILER_CLZ returns the number of leading 0-bits, which is a proxy for the index of the highest 1-bit.
-        COMPILER_CLZ(auxComms[commIdx].status) != COMPILER_CLZ(auxComms[commIdx - 1].status) ||
+        rasStatusIdx(auxComms[commIdx].status) != rasStatusIdx(auxComms[commIdx - 1].status) ||
         auxComms[commIdx].errors != auxComms[commIdx - 1].errors ||
         auxComms[commIdx].hangErrors != auxComms[commIdx - 1].hangErrors) {
       valCounts[nValCounts].value = 0; // We have many distinguishing values but only one field to store them.
@@ -1867,9 +1881,7 @@ static ncclResult_t rasClientRunComms(struct rasClient* client) {
     const char* mirrorTag = rasFmtMsDuration(groupMaxMirrorStaleMs, mirrorBuf, sizeof(mirrorBuf));
     char errorBuf[128];
     rasFormatACErrors(auxComm->errors, errorBuf, sizeof(errorBuf));
-    // COMPILER_CLZ returns the number of leading 0-bits.  This makes it possible to translate the
-    // status (which is a bitmask) into an array index.
-    const char* status = statusStr[(sizeof(unsigned int) * 8 - 1) - COMPILER_CLZ(auxComm->status)];
+    const char* status = rasStatusName(rasStatusIdx(auxComm->status));
     if (showCounterColumns) {
       rasOutAppend("%5d  %8d  %8d  %8s  %8d  %8d  %8s  %-10s", vcIdx, vc->count, auxComm->nNodes, rasLine,
                    auxComm->comm->commNRanks, ranksTotal, status, errorBuf);
@@ -2138,11 +2150,7 @@ static ncclResult_t rasClientRunComms(struct rasClient* client) {
           int nCollOpCounts = 0;
           for (int rankIdx = 0; rankIdx < comm->nRanks; rankIdx++) {
             if (rankIdx == 0 || auxCommRanks[rankIdx].value != auxCommRanks[rankIdx - 1].value) {
-              // COMPILER_CLZ returns the number of leading 0-bits.  This makes it possible to translate the
-              // status (which is a bitmask) into an array index.  The argument is an unsigned int (there is no
-              // 64-bit version seemingly, but we don't actually need one here).
-              collOpCounts[nCollOpCounts].value =
-                (sizeof(unsigned int) * 8 - 1) - COMPILER_CLZ((unsigned int)auxCommRanks[rankIdx].value);
+              collOpCounts[nCollOpCounts].value = rasStatusIdx((unsigned int)auxCommRanks[rankIdx].value);
               collOpCounts[nCollOpCounts].count = 1;
               collOpCounts[nCollOpCounts].firstIdx = rankIdx;
               nCollOpCounts++;
@@ -2152,7 +2160,7 @@ static ncclResult_t rasClientRunComms(struct rasClient* client) {
           }
           if (comm->nMissingRanks - auxComm->nIncompleteRanks > 0) {
             // Add a "fake" element corresponding to the NOCOMM entries, since they are not in the ranks array.
-            collOpCounts[nCollOpCounts].value = 0; // The index of "NOCOMM" in statusStr.
+            collOpCounts[nCollOpCounts].value = 0; // The index of "NOCOMM" in rasStatusStr.
             collOpCounts[nCollOpCounts].count = comm->nMissingRanks - auxComm->nIncompleteRanks;
             collOpCounts[nCollOpCounts].firstIdx = -1; // "Fake" entry identifier.
             nCollOpCounts++;
@@ -2162,7 +2170,7 @@ static ncclResult_t rasClientRunComms(struct rasClient* client) {
 
           for (int coc = 0; coc < nCollOpCounts; coc++) {
             struct rasValCount* vcc = collOpCounts + coc;
-            if (vcc->count > 1) rasOutAppend("  %d ranks have status %s\n", vcc->count, statusStr[vcc->value]);
+            if (vcc->count > 1) rasOutAppend("  %d ranks have status %s\n", vcc->count, rasStatusName((int)vcc->value));
             if (rasCountIsOutlier(vcc->count, client->verbose, comm->commNRanks)) {
               if (vcc->firstIdx != -1) {
                 // auxCommRanks is sorted by commRank as the secondary key, which comes in handy when printing...
@@ -2177,7 +2185,7 @@ static ncclResult_t rasClientRunComms(struct rasClient* client) {
                                    ncclSocketToHost(&rasPeers[peerIdx].addr, rasLine, sizeof(rasLine)));
                     } else {
                       rasOutAppend("  Rank %d has status %s -- GPU %s managed by process %d on node %s\n",
-                                   auxCommRanks[rankIdx].rank->commRank, statusStr[vcc->value],
+                                   auxCommRanks[rankIdx].rank->commRank, rasStatusName((int)vcc->value),
                                    rasCommRankGpuToString(auxCommRanks[rankIdx].rank, lineBuf, sizeof(lineBuf)),
                                    rasPeers[peerIdx].pid,
                                    ncclSocketToHost(&rasPeers[peerIdx].addr, rasLine, sizeof(rasLine)));
@@ -2189,7 +2197,7 @@ static ncclResult_t rasClientRunComms(struct rasClient* client) {
                                    auxCommRanks[rankIdx].rank->commRank);
                     } else {
                       rasOutAppend("  Rank %d has status %s -- [process information not found]\n",
-                                   auxCommRanks[rankIdx].rank->commRank, statusStr[vcc->value]);
+                                   auxCommRanks[rankIdx].rank->commRank, rasStatusName((int)vcc->value));
                     }
                   } // peerIdx == -1
                 } // for (rankIdx)
@@ -2212,7 +2220,7 @@ static ncclResult_t rasClientRunComms(struct rasClient* client) {
                       } else {
                         rasOutAppend(
                           "  Rank %d has status %s -- GPU %s managed by process %d on node %s\n", missingRank->commRank,
-                          statusStr[vcc->value],
+                          rasStatusName((int)vcc->value),
                           rasGpuToString(missingRank->cudaDev, missingRank->nvmlDev, lineBuf, sizeof(lineBuf)),
                           rasPeers[peerIdx].pid, ncclSocketToHost(&missingRank->addr, rasLine, sizeof(rasLine)));
                       }
@@ -2222,7 +2230,7 @@ static ncclResult_t rasClientRunComms(struct rasClient* client) {
                         rasOutAppend("  Rank %d -- [process information not found]\n", missingRank->commRank);
                       } else {
                         rasOutAppend("  Rank %d has status %s -- [process information not found]\n",
-                                     missingRank->commRank, statusStr[vcc->value]);
+                                     missingRank->commRank, rasStatusName((int)vcc->value));
                       }
                     } // peerIdx == -1
                   } // if rank responded
@@ -2534,12 +2542,10 @@ static int rasAuxCommsCompareRev(const void* p1, const void* p2) {
   if (c1->comm->commNRanks == c2->comm->commNRanks) {
     if (c1->nNodes == c2->nNodes) {
       // We don't want to compare the status values directly because they could be bitmasks and we are only
-      // interested in the highest bit set.
-      // COMPILER_CLZ returns the number of leading 0-bits, so in our case the value will be the *smallest*
-      // if RAS_ACS_ABORT (8) is set and the *largest* if only RAS_ACS_INIT (1) is set, so we reverse the
-      // comparison to get the desired sorting order.
-      int s1 = COMPILER_CLZ(c1->status);
-      int s2 = COMPILER_CLZ(c2->status);
+      // interested in the highest bit set.  rasStatusIdx is the largest for RAS_ACS_ABORT, which we want first,
+      // and -1 for an empty bitmask, which sorts last.
+      int s1 = rasStatusIdx(c1->status);
+      int s2 = rasStatusIdx(c2->status);
       if (s1 == s2) {
         if (c1->errors == c2->errors) {
           if (c1->hangErrors == c2->hangErrors) {
@@ -2555,7 +2561,7 @@ static int rasAuxCommsCompareRev(const void* p1, const void* p2) {
           return (c1->errors > c2->errors ? -1 : 1);
         }
       } else {
-        return (s1 < s2 ? -1 : 1);
+        return (s1 > s2 ? -1 : 1);
       }
     } else {
       return (c1->nNodes > c2->nNodes ? -1 : 1);

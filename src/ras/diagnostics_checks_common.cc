@@ -102,16 +102,13 @@ ncclResult_t rasDiagnosticsCollectCommSnapshots(const struct rasDiagnosticsConte
   std::lock_guard<std::mutex> lock(ncclCommsMutex);
   for (int i = 0; i < nNcclComms; i++) {
     struct ncclComm* comm = ncclComms[i];
-    if (comm != nullptr && COMPILER_ATOMIC_LOAD(&comm->peerInfoValid, std::memory_order_acquire) &&
-        rasDiagnosticsCommMatchesContext(ctx, comm))
-      (*nSnapshots)++;
+    if (comm != nullptr && rasDiagnosticsCommMatchesContext(ctx, comm)) (*nSnapshots)++;
   }
   if (*nSnapshots == 0) return ncclSuccess;
   NCCLCHECK(ncclCalloc(result, *nSnapshots));
   for (int i = 0, j = 0; i < nNcclComms && j < *nSnapshots; i++) {
     struct ncclComm* comm = ncclComms[i];
-    if (comm != nullptr && COMPILER_ATOMIC_LOAD(&comm->peerInfoValid, std::memory_order_acquire) &&
-        rasDiagnosticsCommMatchesContext(ctx, comm)) {
+    if (comm != nullptr && rasDiagnosticsCommMatchesContext(ctx, comm)) {
       struct rasDiagnosticsCommSnapshot* snapshot = result.get() + j++;
       rasDiagnosticsCommSnapshotInit(snapshot, comm);
       // Unscoped (client-triggered) runs wait for the comm to finish initializing; a comm-scoped run

@@ -652,10 +652,6 @@ static ncclResult_t rasCollCommsInit(struct rasCollRequest** pReq, size_t* pReqL
       // nullptr's are always at the end after sorting.
       break;
     }
-    if (!COMPILER_ATOMIC_LOAD(&ncclComms[commIdx]->peerInfoValid, std::memory_order_acquire)) {
-      // Critical data is not yet initialized -- ignore the communicator.
-      continue;
-    }
     // A process may manage multiple GPUs and thus have multiple communicators with the same commHash.
     // Comparing just the commHash is OK though within communicators that are part of the same process.
     if (commIdx == 0 || ncclComms[commIdx]->commHash != ncclComms[commIdx - 1]->commHash) {
@@ -699,13 +695,23 @@ static ncclResult_t rasCollCommsInit(struct rasCollRequest** pReq, size_t* pReqL
   comm = commsData->comms;
   // collCommIdx counts rasCollComms::comm (comm); commIdx indexes ncclComms.
   for (int collCommIdx = 0, commIdx = 0; collCommIdx < nComms; collCommIdx++) {
-    struct ncclComm* ncclComm = ncclComms[commIdx];
-    if (!COMPILER_ATOMIC_LOAD(&ncclComm->peerInfoValid, std::memory_order_acquire)) continue;
+    struct ncclComm* ncclComm;
+
+    if (commIdx >= nNcclComms || ncclComms[commIdx] == nullptr) {
+      // Should never happen: nComms was calculated from the same array, under the same lock.
+      INFO(NCCL_RAS,
+           "RAS ran out of communicators: collCommIdx %d, nComms %d, commIdx %d, nNcclComms %d -- internal error?",
+           collCommIdx, nComms, commIdx, nNcclComms);
+      commsData->nComms = collCommIdx;
+      break;
+    }
+    ncclComm = ncclComms[commIdx];
 
     if ((char*)(comm + 1) - (char*)commsData > *pNData) {
       // Should never happen.
       INFO(NCCL_RAS, "RAS overflow of commsData: collCommIdx %d, nComms %d, pNData %d, needs %td -- internal error?",
            collCommIdx, nComms, *pNData, (char*)(comm + 1) - (char*)commsData);
+      commsData->nComms = collCommIdx;
       break;
     }
 
@@ -779,7 +785,7 @@ static ncclResult_t rasCollCommsInit(struct rasCollRequest** pReq, size_t* pReqL
       comm->nRanks++;
     } // for (commIdx)
 
-    if (COMPILER_ATOMIC_LOAD(&ncclComm->peerInfoValid, std::memory_order_acquire) && firstNewSkipMissingIdx != -1 &&
+    if (firstNewSkipMissingIdx != -1 &&
         memcmp(req->comms.skipMissingRanksComms + firstNewSkipMissingIdx, &comm->commId, sizeof(comm->commId)) == 0) {
       // Fill in the missingRanks array that follows the comm->ranks.
       struct rasCollCommsMissingRank* missingRanks = (struct rasCollCommsMissingRank*)(comm->ranks + comm->nRanks);
@@ -806,6 +812,7 @@ static ncclResult_t rasCollCommsInit(struct rasCollRequest** pReq, size_t* pReqL
                "nMissingRanks %d, pNData %d, needs %td -- internal error?",
                collCommIdx, nComms, comm->nRanks, missingRankIdx, comm->nMissingRanks, *pNData,
                (char*)(missingRank + 1) - (char*)commsData);
+          comm->nMissingRanks = missingRankIdx;
           break;
         }
 

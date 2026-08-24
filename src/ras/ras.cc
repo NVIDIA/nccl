@@ -94,11 +94,11 @@ NCCL_PARAM(RasEnable, "RAS_ENABLE", 1);
 // Functions invoked from regular NCCL threads. //
 //////////////////////////////////////////////////
 
-// Invoked by regular NCCL threads on every comm initialization.  This is the first function to call.
+// Invoked by regular NCCL threads on every (non-split) comm initialization.  This is the first function to call.
 // The myRank structure should be passed with the addr element initialized to the IP address of the bootstrap
 // network interface to use.  On a successful return, the address will be updated with the port number of the
 // RAS network listening socket.
-ncclResult_t ncclRasCommInit(struct ncclComm* comm, struct rasRankInit* myRank) {
+ncclResult_t ncclRasInit(struct rasRankInit* myRank) {
   ncclResult_t ret = ncclSuccess;
   if (!rasInitialized) {
     std::lock_guard<std::mutex> lock(rasInitMutex);
@@ -126,24 +126,7 @@ ncclResult_t ncclRasCommInit(struct ncclComm* comm, struct rasRankInit* myRank) 
       atexit(rasTerminate);
     }
   }
-  ncclAtomicRefCountIncrement(&rasInitRefCount);
-
-  {
-    std::lock_guard<std::mutex> lock(ncclCommsMutex);
-
-    int i;
-    for (i = 0; i < nNcclComms; i++) {
-      if (ncclComms[i] == nullptr) break;
-    }
-    if (i == nNcclComms) {
-      NCCLCHECK(ncclRealloc(&ncclComms, nNcclComms, nNcclComms + RAS_INCREMENT * 8));
-      nNcclComms += RAS_INCREMENT * 8;
-    }
-    ncclComms[i] = comm;
-    ncclCommsSorted = false;
-  }
-
-  if (myRank != nullptr) memcpy(&myRank->addr, &rasNetListeningSocket.addr, sizeof(myRank->addr));
+  memcpy(&myRank->addr, &rasNetListeningSocket.addr, sizeof(myRank->addr));
 
 exit:
   return ret;
@@ -154,7 +137,28 @@ fail:
   goto exit;
 }
 
-// Invoked by regular NCCL threads on every comm termination.
+// Invoked by regular NCCL threads once a comm's peerInfo has been filled in by the bootstrap allgather.
+ncclResult_t ncclRasCommInit(struct ncclComm* comm) {
+  if (!rasInitialized) return ncclSuccess;
+
+  std::lock_guard<std::mutex> lock(ncclCommsMutex);
+
+  int i;
+  for (i = 0; i < nNcclComms; i++) {
+    if (ncclComms[i] == nullptr) break;
+  }
+  if (i == nNcclComms) {
+    NCCLCHECK(ncclRealloc(&ncclComms, nNcclComms, nNcclComms + RAS_INCREMENT * 8));
+    nNcclComms += RAS_INCREMENT * 8;
+  }
+  ncclComms[i] = comm;
+  ncclCommsSorted = false;
+  ncclAtomicRefCountIncrement(&rasInitRefCount);
+
+  return ncclSuccess;
+}
+
+// Invoked by regular NCCL threads on every comm termination.  The comm may never have been registered.
 ncclResult_t ncclRasCommFini(const struct ncclComm* comm) {
   if (!rasInitialized) return ncclSuccess;
   {
@@ -163,11 +167,11 @@ ncclResult_t ncclRasCommFini(const struct ncclComm* comm) {
       if (ncclComms[i] == comm) {
         ncclComms[i] = nullptr;
         ncclCommsSorted = false;
+        ncclAtomicRefCountDecrement(&rasInitRefCount);
         break;
       }
     }
   }
-  ncclAtomicRefCountDecrement(&rasInitRefCount);
   return ncclSuccess;
 }
 

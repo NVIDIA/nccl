@@ -926,8 +926,10 @@ ncclResult_t bootstrapInit(int nHandles, void* handles, struct ncclComm* comm, s
     rasRanks[rank].nvmlDev = comm->nvmlDev;
     rasRanks[rank].hostHash = getHostHash();
     rasRanks[rank].pidHash = getPidHash();
-    if (ncclRasCommInit(comm, rasRanks + rank) != ncclSuccess) {
+    NOWARN(result = ncclRasInit(rasRanks + rank), NCCL_RAS);
+    if (result != ncclSuccess) {
       INFO(NCCL_INIT | NCCL_RAS, "Continuing in spite of a RAS initialization error");
+      result = ncclSuccess;
       // We should still participate in the ringAllInfo below as the peers will be waiting for us.
       // Just make sure that the address is clearly invalid...
       memset(rasRanks + rank, '\0', sizeof(*rasRanks));
@@ -946,8 +948,10 @@ ncclResult_t bootstrapInit(int nHandles, void* handles, struct ncclComm* comm, s
                 fail);
 
   if (ncclParamRasEnable() == 1 && performRasAddRanks) {
-    if (ncclRasAddRanks(rasRanks, nranks) != ncclSuccess) {
+    NOWARN(result = ncclRasAddRanks(rasRanks, nranks), NCCL_RAS);
+    if (result != ncclSuccess) {
       INFO(NCCL_INIT | NCCL_RAS, "Continuing in spite of a RAS initialization error");
+      result = ncclSuccess;
     } else {
       rasRanks = nullptr;
     }
@@ -1006,12 +1010,6 @@ ncclResult_t bootstrapSplit(uint64_t magic, struct ncclComm* comm, struct ncclCo
   union ncclSocketAddress peerSocketAddress;
   NCCLCHECK(createListenSocket(comm, comm->magic, &STATE_LISTEN(state, peerSocket), &peerSocketAddress,
                                ncclSocketTypeBootstrap));
-
-  if (ncclParamRasEnable() == 1) {
-    if (ncclRasCommInit(comm, nullptr) != ncclSuccess) {
-      INFO(NCCL_INIT | NCCL_RAS, "Continuing in spite of a RAS initialization error");
-    }
-  }
 
   // Get addr from next rank using the parent's connections
   NCCLCHECKGOTO(bootstrapSend(parent->bootstrap, prev, BOOTSTRAP_TAG_COMMSPLIT, &info, sizeof(union ringConnectInfo)),

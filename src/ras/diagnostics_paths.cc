@@ -115,7 +115,6 @@ ncclResult_t rasDiagnosticsPathsCollectLocal(const struct rasDiagnosticsContext*
     for (int i = 0; i < nNcclComms; i++) {
       struct ncclComm* comm = ncclComms[i];
       if (comm == nullptr) continue;
-      if (!COMPILER_ATOMIC_LOAD(&comm->peerInfoValid, std::memory_order_acquire)) continue;
       if (!rasDiagnosticsCommMatchesContext(ctx, comm)) continue;
       nRecords++;
     }
@@ -130,7 +129,6 @@ ncclResult_t rasDiagnosticsPathsCollectLocal(const struct rasDiagnosticsContext*
     for (int i = 0; i < nNcclComms && recordIdx < nRecords; i++) {
       struct ncclComm* comm = ncclComms[i];
       if (comm == nullptr) continue;
-      if (!COMPILER_ATOMIC_LOAD(&comm->peerInfoValid, std::memory_order_acquire)) continue;
       if (!rasDiagnosticsCommMatchesContext(ctx, comm)) continue;
 
       ncclResult_t initState = COMPILER_ATOMIC_LOAD(&comm->initState, std::memory_order_acquire);

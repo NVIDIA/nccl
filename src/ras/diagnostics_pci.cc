@@ -613,7 +613,6 @@ static ncclResult_t rasDiagnosticsPciCollectSnapshots(const struct rasDiagnostic
     struct ncclComm* comm = ncclComms[i];
 
     if (comm == nullptr) continue;
-    if (!COMPILER_ATOMIC_LOAD(&comm->peerInfoValid, std::memory_order_acquire)) continue;
     if (rasDiagnosticsCommMatchesContext(ctx, comm)) count++;
   }
   if (count == 0) return ncclSuccess;
@@ -624,7 +623,6 @@ static ncclResult_t rasDiagnosticsPciCollectSnapshots(const struct rasDiagnostic
     struct rasDiagnosticsCommSnapshot base;
 
     if (comm == nullptr) continue;
-    if (!COMPILER_ATOMIC_LOAD(&comm->peerInfoValid, std::memory_order_acquire)) continue;
     if (!rasDiagnosticsCommMatchesContext(ctx, comm)) continue;
 
     rasDiagnosticsCommSnapshotInit(&base, comm);

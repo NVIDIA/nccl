@@ -671,7 +671,7 @@ ncclResult_t rasDiagnosticsXidCollectLocal(const struct rasDiagnosticsContext* c
     std::lock_guard<std::mutex> lock(ncclCommsMutex);
     for (int i = 0; i < nNcclComms; i++) {
       struct ncclComm* comm = ncclComms[i];
-      if (comm == nullptr || !COMPILER_ATOMIC_LOAD(&comm->peerInfoValid, std::memory_order_acquire)) continue;
+      if (comm == nullptr) continue;
       if (rasDiagnosticsCommMatchesContext(ctx, comm)) {
         participates = true;
         preAmpere |= comm->compCap < 80;

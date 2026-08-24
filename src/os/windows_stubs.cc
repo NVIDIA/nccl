@@ -24,9 +24,13 @@
 /* --------------------------------------------------------------------------
  * RAS (Linux-only) stubs
  * -------------------------------------------------------------------------- */
-ncclResult_t ncclRasCommInit(struct ncclComm* comm, struct rasRankInit* myRank) {
-  (void)comm;
+ncclResult_t ncclRasInit(struct rasRankInit* myRank) {
   (void)myRank;
+  return ncclSuccess;
+}
+
+ncclResult_t ncclRasCommInit(struct ncclComm* comm) {
+  (void)comm;
   return ncclSuccess;
 }
 

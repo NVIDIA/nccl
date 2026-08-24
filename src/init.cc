@@ -1268,6 +1268,13 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
   NCCLCHECKGOTO(bootstrapAllGather(comm->bootstrap, comm->peerInfo, sizeof(struct ncclPeerInfo)), ret, fail);
   COMPILER_ATOMIC_STORE(&comm->peerInfoValid, true, std::memory_order_release);
 
+  // The RAS thread reads the comm's peerInfo, so this must follow the allgather.
+  NOWARN(ret = ncclRasCommInit(comm), NCCL_RAS);
+  if (ret != ncclSuccess) {
+    INFO(NCCL_INIT | NCCL_RAS, "Continuing in spite of a RAS initialization error");
+    ret = ncclSuccess;
+  }
+
   comm->cuMemSupport = 1;
   comm->cuMemGdrSupport = 1;
   comm->gpuCftSupport = comm->peerInfo[0].gpuCftSupport;

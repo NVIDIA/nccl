@@ -20,7 +20,8 @@ struct rasRankInit {
   uint64_t pidHash;
 };
 
-ncclResult_t ncclRasCommInit(struct ncclComm* comm, struct rasRankInit* myRank);
+ncclResult_t ncclRasInit(struct rasRankInit* myRank);
+ncclResult_t ncclRasCommInit(struct ncclComm* comm);
 ncclResult_t ncclRasCommFini(const struct ncclComm* comm);
 ncclResult_t ncclRasAddRanks(struct rasRankInit* ranks, int nranks);
 ncclResult_t ncclRunRasDiagnostics(struct ncclComm* comm);

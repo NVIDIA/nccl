@@ -1269,6 +1269,60 @@ ncclResult_t ncclProfilerStopCollApiEvent() {
   return ncclSuccess;
 }
 
+ncclResult_t ncclApiProfilerStart(struct ncclApiProfiler* profiler) {
+  struct ncclComm* comm = profiler->comm;
+  struct ncclInfo* info = profiler->info;
+  struct ncclProfilerApiCtx* ctx = &profiler->ctx;
+
+  // The caller has already set comm->planner.capturingGraph for this call's stream.
+  bool isGraphCaptured = ncclCudaGraphValid(comm->planner.capturingGraph);
+  NCCLCHECK(ncclProfilerStartGroupApiEvent(info, isGraphCaptured));
+  NCCLCHECK(ncclProfilerRecordGroupApiEventState(ncclProfilerGroupStartApiStop));
+  // From here on ncclApiProfilerStop has something to close, even if the API event start below fails.
+  profiler->started = true;
+  switch (info->coll) {
+  case ncclFuncSend:
+  case ncclFuncRecv:
+    NCCLCHECK(ncclProfilerStartP2pApiEvent(info, isGraphCaptured));
+    ctx->apiEventHandle = ncclProfilerApiState.p2pApiEventHandle;
+    break;
+  case ncclFuncPutSignal:
+  case ncclFuncSignal:
+  case ncclFuncWaitSignal:
+    ctx->apiEventHandle = {}; // no per-call API event type exists for RMA
+    break;
+  default:
+    NCCLCHECK(ncclProfilerStartCollApiEvent(info, isGraphCaptured));
+    ctx->apiEventHandle = ncclProfilerApiState.collApiEventHandle;
+    break;
+  }
+  ctx->eActivationMask = ncclProfilerApiState.eActivationMask;
+  ctx->groupApiEventHandle = ncclProfilerApiState.groupApiEventHandle;
+  ctx->userTag = info->collConfig.userProfilerTag;
+  return ncclSuccess;
+}
+
+ncclResult_t ncclApiProfilerStop(struct ncclApiProfiler* profiler) {
+  struct ncclInfo* info = profiler->info;
+
+  if (!profiler->started) return ncclSuccess;
+  profiler->started = false;
+  switch (info->coll) {
+  case ncclFuncSend:
+  case ncclFuncRecv:
+    NCCLCHECK(ncclProfilerStopP2pApiEvent());
+    break;
+  case ncclFuncPutSignal:
+  case ncclFuncSignal:
+  case ncclFuncWaitSignal:
+    break;
+  default:
+    NCCLCHECK(ncclProfilerStopCollApiEvent());
+    break;
+  }
+  return ncclSuccess;
+}
+
 ncclResult_t ncclProfilerStartKernelLaunchEvent(struct ncclKernelPlan* plan, cudaStream_t stream) {
   if (COMPILER_EXPECT(ncclProfiler == NULL, 1)) return ncclSuccess;
   ncclProfilerEventDescr_t eDescr = {0};
@@ -1362,63 +1416,75 @@ ncclResult_t ncclProfilerStartTaskEvents(struct ncclKernelPlan* plan) {
   TIME_START_EVENT(taskStart);
   struct ncclTaskColl* ct = ncclIntruQueueHead(&plan->collTaskQueue);
   while (ct) {
-    int enable = ct->eActivationMask & profilerEventGate(ncclProfileColl);
-    if (enable) {
-      ncclProfilerEventDescr_t eDescr = {0};
-      eDescr.type = ncclProfileColl;
-      eDescr.rank = plan->comm->rank;
-      eDescr.coll.seqNumber = plan->comm->seqNumber[ct->func];
-      eDescr.coll.func = ncclFuncToString(ct->func);
-      eDescr.coll.sendBuff = ct->sendbuff;
-      eDescr.coll.recvBuff = ct->recvbuff;
-      eDescr.coll.count = ct->count;
-      eDescr.coll.root = ct->root;
-      eDescr.coll.datatype = ncclDatatypeToString(ct->datatype);
-      eDescr.coll.nChannels = ct->nChannels;
-      eDescr.coll.nWarps = ct->nWarps;
-      eDescr.coll.isSymColl = plan->isSymColl;
-      if (plan->isSymColl) {
-        const char* variant = ncclSymkKernelIdToString(static_cast<int>(ct->devFuncId));
-        eDescr.coll.kernelVariant = variant;
-        const char* underscore = strchr(variant, '_');
-        eDescr.coll.algo = underscore ? underscore + 1 : variant;
-        eDescr.coll.proto = "";
-      } else {
-        eDescr.coll.algo = ncclAlgoToString(ct->algorithm);
-        eDescr.coll.proto = ncclProtoToString(ct->protocol);
-        eDescr.coll.kernelVariant = nullptr;
+    if (COMPILER_EXPECT(ncclProfiler != NULL, 0)) {
+      int enable = ct->eActivationMask & profilerEventGate(ncclProfileColl);
+      if (enable) {
+        ncclProfilerEventDescr_t eDescr = {0};
+        eDescr.type = ncclProfileColl;
+        eDescr.rank = plan->comm->rank;
+        eDescr.coll.seqNumber = plan->comm->seqNumber[ct->func];
+        eDescr.coll.func = ncclFuncToString(ct->func);
+        eDescr.coll.sendBuff = ct->sendbuff;
+        eDescr.coll.recvBuff = ct->recvbuff;
+        eDescr.coll.count = ct->count;
+        eDescr.coll.root = ct->root;
+        eDescr.coll.datatype = ncclDatatypeToString(ct->datatype);
+        eDescr.coll.nChannels = ct->nChannels;
+        if (plan->isSymColl && ct == ncclIntruQueueHead(&plan->collTaskQueue))
+          eDescr.coll.nChannels = (uint8_t)countOneBits(plan->channelMask);
+        eDescr.coll.nWarps = ct->nWarps;
+        eDescr.coll.isSymColl = plan->isSymColl;
+        if (plan->isSymColl) {
+          const char* variant = ncclSymkKernelIdToString(static_cast<int>(ct->devFuncId));
+          eDescr.coll.kernelVariant = variant;
+          const char* underscore = strchr(variant, '_');
+          eDescr.coll.algo = underscore ? underscore + 1 : variant;
+          eDescr.coll.proto = "";
+        } else {
+          eDescr.coll.algo = ncclAlgoToString(ct->algorithm);
+          eDescr.coll.proto = ncclProtoToString(ct->protocol);
+          eDescr.coll.kernelVariant = nullptr;
+        }
+        eDescr.coll.userTag = ct->profilerTag;
+        profilerStart(plan->comm->profilerContext, &ct->eventHandle, &eDescr, &ct->apiEventHandle,
+                      &plan->groupEventHandle);
       }
       eDescr.coll.userTag = ct->profilerTag;
       profilerStart(plan->comm->profilerContext, &ct->eventHandle, &eDescr, &ct->collApiEventHandle,
                     &plan->groupEventHandle);
     }
-    // Start callbacks must see the sequence number before this increment.
-    // Captured callbacks may not run on every rank; KernelCh is the
-    // exception because it forces proxy events on all ranks.
-    if (!plan->persistent || ((profilerLive(&plan->groupEventHandle) || profilerLive(&ct->collApiEventHandle)) &&
-                              (ct->eActivationMask & ncclProfileKernelCh))) {
+    // seqNumber is updated even if the plugin is not active; RAS uses it too.
+    // Skip persistent (graph-captured) collectives: this function may not run
+    // on every rank, which would mismatch counters and false-positive in RAS.
+    // KernelCh is the exception because it forces proxy events on all ranks.
+    if (!plan->persistent || (COMPILER_EXPECT(ncclProfiler != NULL, 0) &&
+                              (profilerLive(&plan->groupEventHandle) || profilerLive(&ct->apiEventHandle)) &&
+                              (ct->eActivationMask & ncclProfileKernelCh)))
       COMPILER_ATOMIC_FETCH_ADD(&plan->comm->seqNumber[ct->func], 1ULL, std::memory_order_relaxed);
     }
     ct = ct->next;
   }
-  struct ncclTaskP2p* pt = ncclIntruQueueHead(&plan->p2pTaskQueue);
-  while (pt) {
-    int enable = pt->eActivationMask & profilerEventGate(ncclProfileP2p);
-    uint8_t profNChannels = pt->nChannels;
-    if (pt->eActivationMask & ncclProfileKernelCh) profNChannels = (uint8_t)countOneBits(pt->channelMask);
-    if (enable) {
-      ncclProfilerEventDescr_t eDescr = {0};
-      eDescr.type = ncclProfileP2p;
-      eDescr.rank = plan->comm->rank;
-      eDescr.p2p.func = ncclFuncToString(pt->func);
-      eDescr.p2p.buff = pt->buff;
-      eDescr.p2p.count = pt->count;
-      eDescr.p2p.datatype = ncclDatatypeToString(pt->datatype);
-      eDescr.p2p.peer = pt->root;
-      eDescr.p2p.nChannels = profNChannels;
-      eDescr.p2p.userTag = pt->profilerTag;
-      profilerStart(plan->comm->profilerContext, &pt->eventHandle, &eDescr, &pt->p2pApiEventHandle,
-                    &plan->groupEventHandle);
+  if (COMPILER_EXPECT(ncclProfiler != NULL, 0)) {
+    struct ncclTaskP2p* pt = ncclIntruQueueHead(&plan->p2pTaskQueue);
+    while (pt) {
+      int enable = pt->eActivationMask & profilerEventGate(ncclProfileP2p);
+      uint8_t profNChannels = pt->nChannels;
+      if (pt->eActivationMask & ncclProfileKernelCh) profNChannels = (uint8_t)countOneBits(pt->channelMask);
+      if (enable) {
+        ncclProfilerEventDescr_t eDescr = {0};
+        eDescr.type = ncclProfileP2p;
+        eDescr.rank = plan->comm->rank;
+        eDescr.p2p.func = ncclFuncToString(pt->func);
+        eDescr.p2p.buff = pt->buff;
+        eDescr.p2p.count = pt->count;
+        eDescr.p2p.datatype = ncclDatatypeToString(pt->datatype);
+        eDescr.p2p.peer = pt->root;
+        eDescr.p2p.nChannels = profNChannels;
+        eDescr.p2p.userTag = pt->profilerTag;
+        profilerStart(plan->comm->profilerContext, &pt->eventHandle, &eDescr, &pt->apiEventHandle,
+                      &plan->groupEventHandle);
+      }
+      pt = pt->next;
     }
     pt = pt->next;
   }
@@ -2182,7 +2248,7 @@ ncclResult_t ncclProfilerStartCeCollEvent(struct ncclComm* comm, struct ncclCeCo
     eDescr.ceColl.ceSeqNum = comm->ceColl.ceSeqNum;
     eDescr.ceColl.stream = (void*)stream;
     eDescr.ceColl.userTag = args->userTag;
-    profilerStartNone(comm->profilerContext, &args->ceCollProfHandle, &eDescr, &args->collApiEventHandle, nullptr);
+    profilerStartNone(comm->profilerContext, &args->ceCollProfHandle, &eDescr, &args->apiEventHandle, nullptr);
   }
   return ncclSuccess;
 }

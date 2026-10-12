@@ -922,6 +922,15 @@ ncclSymkKernelMask ncclSymkMask(struct ncclComm* comm, ncclFunc_t coll, int /*nc
       nBytes > comm->symkState.alltoAllLLProvisionBytes) {
     kmask &= ~kernelMask_A2A;
   }
+
+  // Remove generated symmetric kernels whose device implementation is not
+  // available for this build's fatbin on the current architecture.
+  for (int kernelId = 0; kernelId < ncclSymkKernelId_Count; kernelId++) {
+    ncclSymkKernelMask bit = 1ull << kernelId;
+    if (!(kmask & bit) || (kernelMask_Genk & bit)) continue;
+    int kernelIndex = ncclSymkGetKernelIndex((ncclSymkKernelId)kernelId, red, ty);
+    if (kernelIndex < 0 || !ncclSymkKernelAvailable(kernelIndex, comm->cudaArch)) kmask &= ~bit;
+  }
   return kmask | genericMask;
 }
 

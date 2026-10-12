@@ -552,6 +552,7 @@ extern void* ncclSymkKernelListProfile[/*ncclSymkKernelCount*/];
 extern int ncclSymkKernelRequirements[/*ncclSymkKernelCount*/];
 extern int ncclSymkKernelMaxDynamicSmem[/*ncclSymkKernelCount*/]; // initialized by ncclInitKernelsForDevice()
 extern int ncclSymkKernelMaxThreads[/*ncclSymkKernelCount*/]; // initialized by ncclInitKernelsForDevice()
+bool ncclSymkKernelAvailable(int kernelIndex, int cudaArch);
 // `variant` (ncclSymkA2AVariant) only selects among the generated kernels of AlltoAll_Generic.
 int ncclSymkGetKernelIndex(ncclSymkKernelId kernelId, int /*ncclDevRedOp_t*/ red, ncclDataType_t ty, int variant = 0);
 // The same, for the kernel to launch on this communicator: AlltoAll_Generic resolves its variant

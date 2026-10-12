@@ -5,16 +5,85 @@
 #
 # See LICENSE.txt for more license information
 
+import argparse
 import os
 import platform
-import sys
+import re
 import shutil
 
 ################################################################################
-# The first command line argument is the path to the directory to generate and
-# populate.
+# Parse the effective CUDA targets supplied by the build system. Keep this logic
+# here so Make and CMake generate the same runtime availability gates for FP8
+# LDMC kernels.
 
-gensrc = sys.argv[1]
+cmake_cuda_target_re = re.compile(r"^([0-9]+[af]?)(?:-(real|virtual))?$")
+
+def parse_nvcc_architectures(raw):
+  # Device preprocessing follows the virtual arch= target, while code= controls
+  # which images are retained in the fatbin. Only accept the usual matching
+  # frontend/backend pair so unusual cross-target combinations are disabled
+  # conservatively rather than requiring a complete CUDA compatibility model.
+  targets = set()
+  gencode = re.compile(r"(?:^|\s)(?:-gencode|--generate-code)(?:=|\s+)(\S+)")
+  for spec in gencode.findall(raw):
+    arch_match = re.search(r"(?:^|,)arch=(?:compute_|sm_)([0-9]+[af]?)\b", spec)
+    code_match = re.search(r"(?:^|,)code=(?:\[([^\]]*)\]|([^,\s]+))", spec)
+    if not arch_match or not code_match:
+      continue
+    target = arch_match.group(1)
+    code_values = (code_match.group(1) or code_match.group(2)).split(",")
+    if any(code.strip() in ("compute_" + target, "sm_" + target) for code in code_values):
+      targets.add(target)
+  shorthand = re.compile(
+    r"(?:^|\s)(?:-arch|--gpu-architecture)(?:=|\s+)(?:compute_|sm_)?([0-9]+[af]?)(?=\s|$)"
+  )
+  targets.update(shorthand.findall(raw))
+  return targets
+
+def parse_cmake_cuda_architectures(raw):
+  targets = set()
+  for value in re.split(r"[;,]", raw):
+    value = value.strip()
+    if not value:
+      continue
+    match = cmake_cuda_target_re.fullmatch(value)
+    if match:
+      targets.add(match.group(1))
+  return targets
+
+parser = argparse.ArgumentParser(
+  description="Generate symmetric device kernels for the requested CUDA targets."
+)
+parser.add_argument("gensrc", help="directory to generate and populate")
+parser.add_argument(
+  "only_funcs", nargs="?", help="function filter forwarded by the build system"
+)
+targets = parser.add_mutually_exclusive_group(required=True)
+targets.add_argument(
+  "--nvcc-gencode",
+  metavar="FLAGS",
+  help="Make-style NVCC -gencode and architecture flags",
+)
+targets.add_argument(
+  "--cmake-cuda-architectures",
+  metavar="ARCHS",
+  help="comma- or semicolon-separated CMAKE_CUDA_ARCHITECTURES values",
+)
+parser.add_argument(
+  "--cmake-cuda-flags",
+  default="",
+  metavar="FLAGS",
+  help="additional CMake CUDA flags containing NVCC architecture options",
+)
+args = parser.parse_args()
+
+if args.nvcc_gencode is not None:
+  requested_sms = parse_nvcc_architectures(args.nvcc_gencode)
+else:
+  requested_sms = parse_cmake_cuda_architectures(args.cmake_cuda_architectures)
+  requested_sms.update(parse_nvcc_architectures(args.cmake_cuda_flags))
+
+gensrc = args.gensrc
 
 if os.path.exists(gensrc):
   for name in os.listdir(gensrc):
@@ -80,6 +149,19 @@ nvls_algos_by_coll = {
   "ReduceScatter": ["LDMC","RailA2A_LsaLDMC"]
 }
 ldmc_algos = ["RSxLDMC_AGxSTMC", "LDMC", "RailA2A_LsaLDMC"]
+# FP8 LDMC targets mapped to the device architectures able to run their cubin.
+# Family-specific ("f") cubins run on every member of their family; other
+# targets run only on their own architecture.
+fp8_ldmc_runtime_arches = {
+  "100a": [1000],
+  "101a": [1010],
+  "107":  [1070],
+  "100f": [1000, 1030, 1070],
+  "101f": [1010],
+  "120a": [1200],
+  "121a": [1210],
+}
+fp8_ldmc_sms = list(fp8_ldmc_runtime_arches)
 
 coll_to_lower = {
   "AllGather": "all_gather",
@@ -152,8 +234,11 @@ def required_cuda(k):
       if k.algo in ldmc_algos:
         cudart = 12070
         arch = None
-        specific_sms = ["100a", "101a", "107", "100f", "101f", "120a", "121a"]
+        specific_sms = fp8_ldmc_sms
   return (cudart, arch, specific_sms)
+
+def is_fp8_ldmc(k):
+  return k.coll in reductions and k.algo in ldmc_algos and k.ty.startswith("f8")
 
 ################################################################################
 
@@ -191,10 +276,7 @@ def profile_fname(fname):
   return fname[:-len('.cu')] + '_profile.cu'
 
 def kernel_gencode(k):
-  if k.coll in reductions and k.algo in ldmc_algos and k.ty.startswith('f8'):
-    return "$(NVCC_GENCODE_LDMC_FP8)"
-  else:
-    return "$(NVCC_GENCODE)"
+  return "$(NVCC_GENCODE)"
 
 def kernel_cname(k):
   if k.coll in reductions:
@@ -251,6 +333,7 @@ def instantiate(k, profile):
   else:
     start = '    ncclSymkProfilerStart(&args4K.args);\n' if profile else ''
     stop  = '    ncclSymkProfilerStop(&args4K.args);\n' if profile else ''
+    unsupported = '    #else\n      __trap();\n' if is_fp8_ldmc(k) else ''
     form = (
       "#if {cudart_cond}\n"
       "  __global__ void {cname}(ncclSymkDevWorkArgs4K NCCL_GRID_CONSTANT const args4K) {{\n"
@@ -260,12 +343,14 @@ def instantiate(k, profile):
       "{start}"
       "    #if {arch_cond}\n"
       "      ncclSymkRun_{id}{targs}(&args4K.args);\n"
+      "{unsupported}"
       "    #endif\n"
       "{stop}"
       "  }}\n"
       "#endif"
     )
-    return form.format(cname=cname, id=id, targs=targs, start=start, stop=stop, cudart_cond=cudart_cond, arch_cond=arch_cond)
+    return form.format(cname=cname, id=id, targs=targs, start=start, stop=stop, unsupported=unsupported,
+                       cudart_cond=cudart_cond, arch_cond=arch_cond)
 
 def prototype(k):
   cudart_cond, arch_cond = kernel_conds(k)
@@ -364,6 +449,39 @@ with open(os.path.join(gensrc, "sym_kernels_host.cc"), "w") as f:
 
   emitln(f, 'int ncclSymkKernelMaxDynamicSmem[%d];' % len(kernel_list))
   emitln(f, 'int ncclSymkKernelMaxThreads[%d];' % len(kernel_list))
+  emitln(f, '')
+
+  fp8_ldmc_indices = [index for index,k in enumerate(kernel_list) if is_fp8_ldmc(k)]
+  supported_fp8_ldmc_sms = requested_sms.intersection(fp8_ldmc_sms)
+
+  emitln(f, 'bool ncclSymkKernelAvailable(int kernelIndex, int cudaArch) {')
+  indents += 1
+  emitln(f, 'switch (kernelIndex) {')
+  for index in fp8_ldmc_indices:
+    emitln(f, 'case %d:' % index)
+  if fp8_ldmc_indices:
+    indents += 1
+    if not supported_fp8_ldmc_sms:
+      emitln(f, 'return false;')
+    else:
+      emitln(f, 'switch (cudaArch) {')
+      indents += 1
+      runtime_arches = sorted(set(
+        arch for sm in supported_fp8_ldmc_sms for arch in fp8_ldmc_runtime_arches[sm]
+      ))
+      for runtime_arch in runtime_arches:
+        emitln(f, 'case %d:' % runtime_arch)
+      indents += 1
+      emitln(f, 'return true;')
+      indents -= 1
+      emitln(f, 'default: return false;')
+      indents -= 1
+      emitln(f, '}')
+    indents -= 1
+  emitln(f, 'default: return true;')
+  emitln(f, '}')
+  indents -= 1
+  emitln(f, '}')
   emitln(f, '')
 
   emitln(f, 'int ncclSymkGetKernelIndex(ncclSymkKernelId id, int red, ncclDataType_t ty, int variant) {')

@@ -177,31 +177,36 @@ __device__ __forceinline__ void ncclGenkRun_AllReduce_Tree_Flow(ncclGenkDevWorkA
                                        isRoot ? 0 : nWorkerWarps - reduceWorkerWarps};
   int const part = ncclFlowThreadPart(nWorkerWarps, nParts, partWorkerWarps, signalWarpsPerPart);
   assert(part == reducePart || part == bcastPart);
+  // The fused root receives in the reduce part and sends in the broadcast part.
+  int const sendPart = isRoot && part == reducePart ? bcastPart : part;
+  int const recvPart = part;
 
   int downPeers[NCCL_MAX_TREE_ARITY];
-  int downIndices[NCCL_MAX_TREE_ARITY];
+  ncclFlowConnIndex downIndices[NCCL_MAX_TREE_ARITY];
   int nDownPeers = 0;
   if (tree.downLsa != -1) {
     downPeers[nDownPeers] = tree.downLsa;
-    downIndices[nDownPeers++] = tree.downLsaIndex - ncclFlowTreeIndexChild0;
+    int const index = tree.downLsaIndex - ncclFlowTreeIndexChild0;
+    downIndices[nDownPeers] = {index, index};
+    nDownPeers++;
   }
   for (int i = 0; i < 2; i++) {
     if (tree.downGin[i] != -1) {
       downPeers[nDownPeers] = tree.downGin[i];
-      downIndices[nDownPeers++] = tree.downGinIndices[i] - ncclFlowTreeIndexChild0;
+      int const index = tree.downGinIndices[i] - ncclFlowTreeIndexChild0;
+      downIndices[nDownPeers] = {index, index};
+      nDownPeers++;
     }
   }
 
   int const upIndex = tree.upIndex - ncclFlowTreeIndexChild0;
+  ncclFlowConnIndex const upIndices = {upIndex, upIndex};
   int const* sendPeers = part == reducePart && !isRoot ? &upPeer : downPeers;
-  int const* sendIndices = part == reducePart && !isRoot ? &upIndex : downIndices;
+  ncclFlowConnIndex const* sendIndices = part == reducePart && !isRoot ? &upIndices : downIndices;
   int const nSendPeers = part == reducePart ? (isRoot ? nDownPeers : 1) : (isRoot ? 0 : nDownPeers);
   int const* recvPeers = part == reducePart ? downPeers : &upPeer;
-  int const* recvIndices = part == reducePart ? downIndices : &upIndex;
+  ncclFlowConnIndex const* recvIndices = part == reducePart ? downIndices : &upIndices;
   int const nRecvPeers = part == reducePart ? nDownPeers : !isRoot;
-  // The fused root receives from the reduce-part FIFOs and publishes into the broadcast-part FIFOs.
-  int const sendPart = isRoot && part == reducePart ? bcastPart : part;
-  int const recvPart = part;
 
   __shared__ ncclFlowShmem flowShmem;
 #if !defined(NCCL_OS_WINDOWS)

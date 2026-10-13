@@ -38,19 +38,21 @@ NCCL_DEVICE_INLINE void ncclLsaFlowFence() {
 }
 
 template <ncclFlowProtocol Protocol>
-NCCL_DEVICE_INLINE ncclLsaFlowConn<Protocol>::ncclLsaFlowConn(ncclDevComm const& comm, ncclSymPtr<char> recvFifo,
-                                                              ncclSymPtr<ncclFlowConnState> state_, int peer,
+NCCL_DEVICE_INLINE ncclLsaFlowConn<Protocol>::ncclLsaFlowConn(ncclDevComm const& comm, ncclSymPtr<char> localFifo,
+                                                              ncclSymPtr<char> peerFifo,
+                                                              ncclSymPtr<ncclFlowConnState> localState,
+                                                              ncclSymPtr<ncclFlowConnState> peerState, int peer,
                                                               int nSlices, size_t stepSize, int type, bool recvPost)
   : nSlices(nSlices), sliceSteps(ncclFlowFifoSlots / nSlices), stepSize(stepSize), type(type),
-    abortFlag(comm.abortFlag), state(state_.localPtr()), step(0), llStep(0), signalValue(0), cache(0) {
+    abortFlag(comm.abortFlag), state(localState.localPtr()), step(0), llStep(0), signalValue(0), cache(0) {
   if (type != ncclFlowTypeNone) {
-    fifo = type == ncclFlowTypeSend ? recvFifo.peerPtr(peer) : recvFifo.localPtr();
+    fifo = type == ncclFlowTypeSend ? peerFifo.peerPtr(peer) : localFifo.localPtr();
 
     // Recv -> Local tail, Send -> Local head
     localSignal = &state->signal[type];
 
     // Recv -> Remote head, Send -> Remote tail
-    peerSignal = &state_.peerPtr(peer)->signal[1 - type];
+    peerSignal = &peerState.peerPtr(peer)->signal[1 - type];
 
     // Resume on a slice boundary if the preceding protocol used a different FIFO depth.
     uint64_t const savedStep = state->step[type];

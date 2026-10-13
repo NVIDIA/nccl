@@ -102,8 +102,9 @@ struct ncclFlowConfig;
 // ginBuffer points to that channel's staging, or may be empty when it cannot send through GIN.
 // The devComm must have strong signals, at least one GIN context, and connections to possible GIN peers.
 // With GinBackendMask = 0, no GIN signals or staging are needed, but all peers must be LSA-accessible.
-// Communicating ranks must agree on the reciprocal channel, part, connection index, and nSlices layout. GIN staging is
-// local; the receive FIFO, connection state, and GIN signal indices must also be valid at the peer.
+// Communicating ranks must agree on the reciprocal channel, part, and nSlices layout. Each end supplies its own
+// connection index within that part; GIN staging uses the local index, while the receive FIFO, connection state,
+// and GIN signals use the index of the rank owning them.
 
 template <>
 struct ncclFlowConfig<0> {
@@ -133,12 +134,19 @@ struct ncclFlowConfig {
 };
 #endif
 
+// Indices of a connection in this rank's and the peer's resource layouts, relative to the selected part.
+// A peer list may be compacted without changing its persistent resource indices.
+struct ncclFlowConnIndex {
+  int local;
+  int peer;
+};
+
 #include "impl/flow__internals.h"
 
 // GinBackendMask = 0 compiles an LSA-only processor; otherwise it enables the selected GIN backends and chooses
 // LSA or GIN per peer at runtime. SlicesPerChunk is the maximum number of slices in one chunk.
-// MaxPeers is the per-part connection capacity. It bounds nSendPeers, nRecvPeers, and every connection index in
-// sendIndices and recvIndices, even if some calls have no peers. Each index selects a FIFO and connection state.
+// MaxPeers bounds nSendPeers, nRecvPeers, and each local or peer connection index within a part.
+// Each index selects a FIFO and connection state.
 // Protocol selects the FIFO format. FlowOps is a caller-provided object copied into each processor. Simple calls
 // ops.reduceCopy<T, RedOp, MaxSrcs, MaxDsts>(thread, nThreads, nSrcs, srcFn, nDsts, dstFn, redOp, nElts);
 // LL and LL128 call ops.reducePacked(redOp, a, b), returning a uint64_t. Only the selected protocol's
@@ -164,17 +172,16 @@ struct ncclFlowProcessor
   // ncclFlowFifoSlots credits (one per physical slot) to their peers at construction.
   //
   // nParts splits the CTA into independent flows, such as reduce and broadcast. sendPart and recvPart select
-  // the connection-state part for each direction. If a peer list is compacted or reordered, sendIndices and
-  // recvIndices map its entries to stable connection indices; otherwise entry i uses index i. Threads in a part
-  // use the same peers and index maps. partWorkerWarps optionally divides nWorkerWarps among parts. Launch
+  // the connection-state part for each direction. sendIndices and recvIndices map each peer to its local and
+  // remote connection indices within that part; otherwise entry i uses index i at both ends. Threads in a
+  // part use the same peers and index maps. partWorkerWarps optionally divides nWorkerWarps among parts. Launch
   // 32 * (nWorkerWarps + nParts * ncclFlowGetSignalWarpsPerPart(Protocol))
   // threads, with at least 2 * nParts worker warps.
-  NCCL_DEVICE_INLINE ncclFlowProcessor(FlowOps const& ops, ncclDevComm const& comm,
-                                       ncclFlowConfig<GinBackendMask> const& config, int const* sendPeers,
-                                       int nSendPeers, int const* recvPeers, int nRecvPeers, int channelId,
-                                       int nWorkerWarps, ncclFlowShmem& shmem, int nParts = 1, int sendPart = 0,
-                                       int recvPart = 0, int const* sendIndices = nullptr,
-                                       int const* recvIndices = nullptr, int const* partWorkerWarps = nullptr);
+  NCCL_DEVICE_INLINE ncclFlowProcessor(
+    FlowOps const& ops, ncclDevComm const& comm, ncclFlowConfig<GinBackendMask> const& config, int const* sendPeers,
+    int nSendPeers, int const* recvPeers, int nRecvPeers, int channelId, int nWorkerWarps, ncclFlowShmem& shmem,
+    int nParts = 1, int sendPart = 0, int recvPart = 0, ncclFlowConnIndex const* sendIndices = nullptr,
+    ncclFlowConnIndex const* recvIndices = nullptr, int const* partWorkerWarps = nullptr);
 
   // Process nElts elements collectively. send/recv tags select the active directions. src(i) and dst(i)
   // provide nSrc and nDst explicit T* operands; Flow appends non-direct receive FIFOs to the sources and

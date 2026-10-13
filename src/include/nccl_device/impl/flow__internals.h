@@ -39,8 +39,9 @@ struct ncclFlowBase {
   static_assert(0 < MaxPeers && MaxPeers <= NCCL_FLOW_MAX_PEERS, "ncclFlowProcessor max peer count is out of range");
 
   NCCL_DEVICE_INLINE ncclFlowBase(uint32_t* abortFlag, size_t stepSize, int nSlices, int nWorkerWarps, int nSendPeers,
-                                  int nRecvPeers, int nParts, int part, int const* sendIndices, int const* recvIndices,
-                                  ncclFlowShmem& shmem, int const* partWorkerWarps);
+                                  int nRecvPeers, int nParts, int part, ncclFlowConnIndex const* sendIndices,
+                                  ncclFlowConnIndex const* recvIndices, ncclFlowShmem& shmem,
+                                  int const* partWorkerWarps);
 
   // Save persistent connection state and drain GIN accesses to external source windows. Every thread may call
   // this function; only send-post and receive-post roles act.
@@ -64,7 +65,8 @@ protected:
 
   int role;
   int rolePeer;
-  int roleIndex;
+  int roleLocalIndex;
+  int rolePeerIndex;
   const int nSendPeers;
   const int nRecvPeers;
   uint32_t* const abortFlag;
@@ -111,8 +113,8 @@ struct ncclFlowConnection<0, Protocol> {
   } storage;
 
   NCCL_DEVICE_INLINE ncclFlowConnection() {}
-  NCCL_DEVICE_INLINE void construct(ncclDevComm const& comm, ncclFlowConfig<0> const& config, int peer,
-                                    int connectionIndex, int maxPeers, int channelId, int nParts, int part, int type,
+  NCCL_DEVICE_INLINE void construct(ncclDevComm const& comm, ncclFlowConfig<0> const& config, int peer, int localIndex,
+                                    int peerIndex, int maxPeers, int channelId, int nParts, int part, int type,
                                     bool waitRole, bool recvPost);
   NCCL_DEVICE_INLINE void close();
   NCCL_DEVICE_INLINE void* waitSend();
@@ -144,8 +146,8 @@ struct ncclFlowConnection {
 
   NCCL_DEVICE_INLINE ncclFlowConnection() : useGin(false) {}
   NCCL_DEVICE_INLINE void construct(ncclDevComm const& comm, ncclFlowConfig<GinBackendMask> const& config, int peer,
-                                    int connectionIndex, int maxPeers, int channelId, int nParts, int part, int type,
-                                    bool waitRole, bool recvPost);
+                                    int localIndex, int peerIndex, int maxPeers, int channelId, int nParts, int part,
+                                    int type, bool waitRole, bool recvPost);
   NCCL_DEVICE_INLINE void close();
   NCCL_DEVICE_INLINE void* waitSend();
   NCCL_DEVICE_INLINE void postSend(size_t bytes);

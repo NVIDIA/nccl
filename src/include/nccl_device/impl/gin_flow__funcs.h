@@ -17,9 +17,10 @@
 #ifdef __CUDACC__
 template <unsigned GinBackendMask, ncclFlowProtocol Protocol>
 NCCL_DEVICE_INLINE ncclGinFlowConn<GinBackendMask, Protocol>::ncclGinFlowConn(
-  ncclDevComm const& comm, int contextId, ncclTeam team_, int peer_, ncclSymPtr<char> recvFifo,
-  ncclSymPtr<char> sendFifo, ncclSymPtr<ncclFlowConnState> state_, ncclGinSignal_t signal0, size_t signalIndex,
-  int nSlices_, size_t stepSize_, int type_, bool waitRole, bool recvPost)
+  ncclDevComm const& comm, int contextId, ncclTeam team_, int peer_, ncclSymPtr<char> localFifo,
+  ncclSymPtr<char> peerFifo_, ncclSymPtr<char> sendFifo, ncclSymPtr<ncclFlowConnState> state_, ncclGinSignal_t signal0,
+  size_t localSignalIndex, size_t peerSignalIndex, int nSlices_, size_t stepSize_, int type_, bool waitRole,
+  bool recvPost)
   : nSlices(nSlices_), sliceSteps(ncclFlowFifoSlots / nSlices_), stepSize(stepSize_), type(type_), gin(comm, contextId),
     team(team_), peer(peer_), state(state_.localPtr()), fifo(), peerFifo(), step(0), llStep(0), signalValue(0),
     flushOnClose(false) {
@@ -30,13 +31,13 @@ NCCL_DEVICE_INLINE ncclGinFlowConn<GinBackendMask, Protocol>::ncclGinFlowConn(
     }
     if (type == ncclFlowTypeSend) {
       fifo = sendFifo;
-      peerFifo = recvFifo;
+      peerFifo = peerFifo_;
     } else {
-      fifo = recvFifo;
+      fifo = localFifo;
     }
 
-    localSignal = signal0 + 2 * signalIndex + type;
-    peerSignal = signal0 + 2 * signalIndex + 1 - type;
+    localSignal = signal0 + 2 * localSignalIndex + type;
+    peerSignal = signal0 + 2 * peerSignalIndex + 1 - type;
     // Resume on a slice boundary if the preceding protocol used a different FIFO depth.
     uint64_t const savedStep = state->step[type];
     step = nccl::utility::alignUp(savedStep, (uint64_t)sliceSteps);

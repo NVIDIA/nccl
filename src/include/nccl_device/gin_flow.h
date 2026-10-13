@@ -38,9 +38,10 @@ struct ncclGinFlowConn {
 
   // nSlices must divide ncclFlowFifoSlots.
   NCCL_DEVICE_INLINE ncclGinFlowConn(ncclDevComm const& comm, int contextId, ncclTeam team, int peer,
-                                     ncclSymPtr<char> recvFifo, ncclSymPtr<char> sendFifo,
-                                     ncclSymPtr<ncclFlowConnState> state, ncclGinSignal_t signal0, size_t signalIndex,
-                                     int nSlices, size_t stepSize, int type, bool waitRole, bool recvPost);
+                                     ncclSymPtr<char> localFifo, ncclSymPtr<char> peerFifo, ncclSymPtr<char> sendFifo,
+                                     ncclSymPtr<ncclFlowConnState> state, ncclGinSignal_t signal0,
+                                     size_t localSignalIndex, size_t peerSignalIndex, int nSlices, size_t stepSize,
+                                     int type, bool waitRole, bool recvPost);
 
   NCCL_DEVICE_INLINE void close();
   NCCL_DEVICE_INLINE void* waitSend();

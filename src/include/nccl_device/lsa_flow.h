@@ -32,11 +32,11 @@ struct ncclLsaFlowConn {
   uint64_t* localSignal;
   uint64_t* peerSignal;
 
-  // recvFifo and state identify the same persistent topology connection on every rank. peer is an LSA-accessible
+  // Each FIFO and state pointer identifies the connection at the rank owning it. peer is an LSA-accessible
   // world rank addressable through ncclGetPeerPointer. nSlices must divide ncclFlowFifoSlots.
-  NCCL_DEVICE_INLINE ncclLsaFlowConn(ncclDevComm const& comm, ncclSymPtr<char> recvFifo,
-                                     ncclSymPtr<ncclFlowConnState> state, int peer, int nSlices, size_t stepSize,
-                                     int type, bool recvPost);
+  NCCL_DEVICE_INLINE ncclLsaFlowConn(ncclDevComm const& comm, ncclSymPtr<char> localFifo, ncclSymPtr<char> peerFifo,
+                                     ncclSymPtr<ncclFlowConnState> localState, ncclSymPtr<ncclFlowConnState> peerState,
+                                     int peer, int nSlices, size_t stepSize, int type, bool recvPost);
 
   NCCL_DEVICE_INLINE void close();
   NCCL_DEVICE_INLINE void* waitSend();

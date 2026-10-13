@@ -114,8 +114,8 @@ struct ncclFlowConnection<0, Protocol> {
 
   NCCL_DEVICE_INLINE ncclFlowConnection() {}
   NCCL_DEVICE_INLINE void construct(ncclDevComm const& comm, ncclFlowConfig<0> const& config, int peer, int localIndex,
-                                    int peerIndex, int maxPeers, int channelId, int nParts, int part, int type,
-                                    bool waitRole, bool recvPost);
+                                    int peerIndex, int maxPeers, int channelId, int nParts, int type, bool waitRole,
+                                    bool recvPost);
   NCCL_DEVICE_INLINE void close();
   NCCL_DEVICE_INLINE void* waitSend();
   NCCL_DEVICE_INLINE void postSend(size_t bytes);
@@ -146,8 +146,8 @@ struct ncclFlowConnection {
 
   NCCL_DEVICE_INLINE ncclFlowConnection() : useGin(false) {}
   NCCL_DEVICE_INLINE void construct(ncclDevComm const& comm, ncclFlowConfig<GinBackendMask> const& config, int peer,
-                                    int localIndex, int peerIndex, int maxPeers, int channelId, int nParts, int part,
-                                    int type, bool waitRole, bool recvPost);
+                                    int localIndex, int peerIndex, int maxPeers, int channelId, int nParts, int type,
+                                    bool waitRole, bool recvPost);
   NCCL_DEVICE_INLINE void close();
   NCCL_DEVICE_INLINE void* waitSend();
   NCCL_DEVICE_INLINE void postSend(size_t bytes);

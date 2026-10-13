@@ -25,10 +25,10 @@ struct ncclGenkProtocolTraits<ncclFlowProtocolSimple> {
   static constexpr int SlicesPerRingChunk = ncclGenkRingSlicesPerChunk;
   static constexpr int RingFifoSlices = ncclGenkRingSimpleFifoSlices;
   static constexpr size_t RingChannelWireBytes = ncclGenkRingSimpleChannelSize;
-  static constexpr size_t TreeChannelWireBytes = ncclGenkTreeSimpleChannelSize;
+  static constexpr size_t TreePairWireBytes = ncclGenkTreeSimplePairSize;
   static constexpr size_t RingChunkPayloadBytes = ncclGenkRingSimpleChannelSize / RingFifoSlices * SlicesPerRingChunk;
   static constexpr size_t TreeChunkPayloadBytes =
-    ncclGenkTreeSimpleChannelSize / (ncclGenkTreeFifoSlices * ncclGenkTreeParts * ncclGenkTreeConnectionsPerPart);
+    ncclGenkTreeSimplePairSize / (ncclGenkTreeFifoSlices * ncclGenkTreeConnectionsPerPair);
 
   NCCL_DEVICE_INLINE static int treeReduceWorkerWarps(int nWorkerWarps) {
     int reduceWorkerWarps = nWorkerWarps / 2;
@@ -52,7 +52,7 @@ struct ncclGenkProtocolTraits<ncclFlowProtocolLL> {
   static constexpr int SlicesPerRingChunk = 1;
   static constexpr int RingFifoSlices = ncclGenkRingLLFifoSlices;
   static constexpr size_t RingChannelWireBytes = ncclGenkRingLLChannelWireBytes;
-  static constexpr size_t TreeChannelWireBytes = ncclGenkTreeLLChannelWireBytes;
+  static constexpr size_t TreePairWireBytes = ncclGenkTreeLLPairWireBytes;
   static constexpr size_t RingChunkPayloadBytes = ncclGenkRingLLChunkPayloadBytes;
   static constexpr size_t TreeChunkPayloadBytes = ncclGenkTreeLLChunkPayloadBytes;
 
@@ -76,7 +76,7 @@ struct ncclGenkProtocolTraits<ncclFlowProtocolLL128> {
   static constexpr int SlicesPerRingChunk = 1;
   static constexpr int RingFifoSlices = ncclGenkRingLL128FifoSlices;
   static constexpr size_t RingChannelWireBytes = ncclGenkRingLL128ChannelWireBytes;
-  static constexpr size_t TreeChannelWireBytes = ncclGenkTreeLL128ChannelWireBytes;
+  static constexpr size_t TreePairWireBytes = ncclGenkTreeLL128PairWireBytes;
   static constexpr size_t RingChunkPayloadBytes = ncclGenkRingLL128ChunkPayloadBytes;
   static constexpr size_t TreeChunkPayloadBytes = ncclGenkTreeLL128ChunkPayloadBytes;
 
@@ -109,7 +109,7 @@ template <ncclFlowProtocol Protocol>
 NCCL_DEVICE_INLINE ncclFlowConfig<0> ncclGenkTreeLsaConfig(ncclGenkDevComm const& genk) {
   using Traits = ncclGenkProtocolTraits<Protocol>;
   return {ncclGetResourceBuffer(genk.devComm, Traits::treeBuffer(genk)), ncclGenkTreeConnState(genk),
-          Traits::TreeChannelWireBytes, ncclGenkTreeFifoSlices, ncclGenkTreeConnections};
+          Traits::TreePairWireBytes, ncclGenkTreeFifoSlices, ncclGenkTreeConnectionsPerPair};
 }
 
 #if !defined(NCCL_OS_WINDOWS)
@@ -140,19 +140,20 @@ NCCL_DEVICE_INLINE ncclFlowConfig<GinBackendMask> ncclGenkTreeGinConfig(ncclGenk
   using Traits = ncclGenkProtocolTraits<Protocol>;
   ncclDevComm const& comm = genk.devComm;
   int const contextIndex = channelId / genk.nTreeSearchChannels;
+  int const pairChannelId = ncclGenkTreePairChannel(channelId, genk.nTreeChannels, genk.nTreeSearchChannels);
   ncclSymPtr<char> ginBuffer;
-  if (genk.treeGinChannelMask & (1UL << channelId)) {
+  if (genk.treeGinPairMask & (1UL << pairChannelId)) {
     size_t constexpr ringGinChannelStride = alignUp(ncclGenkRingSimpleChannelSize, (size_t)128);
-    size_t constexpr treeGinChannelStride = alignUp(ncclGenkTreeSimpleChannelSize, (size_t)128);
-    uint64_t lowerBits = genk.treeGinChannelMask & ((1UL << channelId) - 1);
+    size_t constexpr treeGinPairStride = alignUp(ncclGenkTreeSimplePairSize, (size_t)128);
+    uint64_t lowerBits = genk.treeGinPairMask & ((1UL << pairChannelId) - 1);
     ginBuffer = ncclGetResourceBuffer(comm, genk.ginFlowBuffer) +
-                __popcll(genk.ringGinChannelMask) * ringGinChannelStride + __popcll(lowerBits) * treeGinChannelStride;
+                __popcll(genk.ringGinChannelMask) * ringGinChannelStride + __popcll(lowerBits) * treeGinPairStride;
   }
   return {ncclGetResourceBuffer(comm, Traits::treeBuffer(genk)),
           ncclGenkTreeConnState(genk),
-          Traits::TreeChannelWireBytes,
+          Traits::TreePairWireBytes,
           ncclGenkTreeFifoSlices,
-          ncclGenkTreeConnections,
+          ncclGenkTreeConnectionsPerPair,
           ncclTeamWorld(comm),
           genk.ginSignal0 + 2 * genk.nResourceChannels * ncclGenkRingConnections,
           ginBuffer,

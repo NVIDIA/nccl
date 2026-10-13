@@ -130,6 +130,7 @@ static ncclResult_t ncclGenkInitDevComm(struct ncclComm* comm, bool enableGin, b
   struct ncclGenkDevComm* genk = &comm->symkState.genkComm;
   // Per-call CTA limits may reduce a launch, but cannot exceed this communicator-wide bound.
   int const nChannels = std::min(comm->nChannels, comm->config.maxCTAs);
+  int const nTreePairs = ncclGenkTreePairCount(nChannels, genk->nTreeChannels, genk->nTreeSearchChannels);
   genk->nResourceChannels = nChannels;
   struct ncclDevCommRequirements reqs = NCCL_DEV_COMM_REQUIREMENTS_INITIALIZER;
   reqs.ginStrongSignalsRequired = enableGin;
@@ -137,26 +138,31 @@ static ncclResult_t ncclGenkInitDevComm(struct ncclComm* comm, bool enableGin, b
   int* ginCustomArray = nullptr;
 #if !defined(NCCL_OS_WINDOWS)
   int nRingGinBuffers = 0;
-  int nTreeGinBuffers = 0;
-  genk->ringGinChannelMask = genk->treeGinChannelMask = 0;
+  genk->ringGinChannelMask = genk->treeGinPairMask = 0;
   if (enableGin) {
     for (int c = 0; c < nChannels; c++) {
-      if (ncclGenkRingChannelSendsGin(comm, c)) nRingGinBuffers++;
-      if (ncclGenkTreeChannelSendsGin(comm, c)) nTreeGinBuffers++;
+      if (ncclGenkRingChannelSendsGin(comm, c)) {
+        genk->ringGinChannelMask |= 1UL << c;
+        nRingGinBuffers++;
+      }
+      if (ncclGenkTreeChannelSendsGin(comm, c)) {
+        int const pair = ncclGenkTreePairChannel(c, genk->nTreeChannels, genk->nTreeSearchChannels);
+        genk->treeGinPairMask |= 1UL << pair;
+      }
     }
   }
 
   size_t const ringGinChannelStride = alignUp(ncclGenkRingSimpleChannelSize, (size_t)128);
-  size_t const treeGinChannelStride = alignUp(ncclGenkTreeSimpleChannelSize, (size_t)128);
-  size_t const ginFlowBufferSize =
-    (size_t)nRingGinBuffers * ringGinChannelStride + (size_t)nTreeGinBuffers * treeGinChannelStride;
+  size_t const treeGinPairStride = alignUp(ncclGenkTreeSimplePairSize, (size_t)128);
+  size_t const ginFlowBufferSize = (size_t)nRingGinBuffers * ringGinChannelStride +
+                                   (size_t)__builtin_popcountll(genk->treeGinPairMask) * treeGinPairStride;
   struct ncclDevResourceRequirements ginFlowReq = {};
   genk->ginSignal0 = 0;
   if (enableGin) {
     ginFlowReq.bufferSize = alignUp(ginFlowBufferSize, (size_t)128);
     ginFlowReq.bufferAlign = 128;
     ginFlowReq.outBufferHandle = &comm->symkState.genkGinFlow.bufHandle;
-    ginFlowReq.ginSignalCount = 2 * nChannels * (ncclGenkRingConnections + ncclGenkTreeConnections);
+    ginFlowReq.ginSignalCount = 2 * (nChannels * ncclGenkRingConnections + nTreePairs * ncclGenkTreeConnectionsPerPair);
     ginFlowReq.outGinSignalStart = &comm->symkState.genkGinFlow.signal0;
 
     int nGinPeers;
@@ -185,7 +191,7 @@ static ncclResult_t ncclGenkInitDevComm(struct ncclComm* comm, bool enableGin, b
   reqs.resourceRequirementsList = &ringBufferReq;
 
   struct ncclDevResourceRequirements treeBufferReq = {};
-  treeBufferReq.bufferSize = (size_t)nChannels * ncclGenkTreeSimpleChannelSize;
+  treeBufferReq.bufferSize = (size_t)nTreePairs * ncclGenkTreeSimplePairSize;
   treeBufferReq.bufferAlign = 128;
   treeBufferReq.outBufferHandle = &genk->treeBuffer;
   treeBufferReq.next = reqs.resourceRequirementsList;
@@ -199,7 +205,7 @@ static ncclResult_t ncclGenkInitDevComm(struct ncclComm* comm, bool enableGin, b
   reqs.resourceRequirementsList = &ringLLBufferReq;
 
   struct ncclDevResourceRequirements treeLLBufferReq = {};
-  treeLLBufferReq.bufferSize = (size_t)nChannels * ncclGenkTreeLLChannelWireBytes;
+  treeLLBufferReq.bufferSize = (size_t)nTreePairs * ncclGenkTreeLLPairWireBytes;
   treeLLBufferReq.bufferAlign = alignof(ncclLLFifoLine);
   treeLLBufferReq.outBufferHandle = &genk->treeLLBuffer;
   treeLLBufferReq.next = reqs.resourceRequirementsList;
@@ -213,7 +219,7 @@ static ncclResult_t ncclGenkInitDevComm(struct ncclComm* comm, bool enableGin, b
   reqs.resourceRequirementsList = &ringLL128BufferReq;
 
   struct ncclDevResourceRequirements treeLL128BufferReq = {};
-  treeLL128BufferReq.bufferSize = (size_t)nChannels * ncclGenkTreeLL128ChannelWireBytes;
+  treeLL128BufferReq.bufferSize = (size_t)nTreePairs * ncclGenkTreeLL128PairWireBytes;
   treeLL128BufferReq.bufferAlign = NCCL_LL128_LINESIZE;
   treeLL128BufferReq.outBufferHandle = &genk->treeLL128Buffer;
   treeLL128BufferReq.next = reqs.resourceRequirementsList;
@@ -221,7 +227,8 @@ static ncclResult_t ncclGenkInitDevComm(struct ncclComm* comm, bool enableGin, b
 
   struct ncclDevResourceRequirements connStateReq = {};
   connStateReq.bufferSize =
-    (size_t)nChannels * (ncclGenkRingConnections + ncclGenkTreeConnections) * sizeof(ncclFlowConnState);
+    (size_t)(nChannels * ncclGenkRingConnections + nTreePairs * ncclGenkTreeConnectionsPerPair) *
+    sizeof(ncclFlowConnState);
   connStateReq.bufferAlign = alignof(ncclFlowConnState);
   connStateReq.outBufferHandle = &genk->connState;
   connStateReq.next = reqs.resourceRequirementsList;
@@ -274,20 +281,8 @@ ncclResult_t ncclGenkInitEnd(struct ncclComm* comm) {
 
 #if !defined(NCCL_OS_WINDOWS)
     if (enableGin) {
-      int const nChannels = genk->nResourceChannels;
       genk->ginSignal0 = symk->genkGinFlow.signal0;
       genk->ginFlowBuffer = symk->genkGinFlow.bufHandle;
-      // Pack Ring channels followed by Tree channels.
-      for (int c = 0; c < nChannels; c++) {
-        if (ncclGenkRingChannelSendsGin(comm, c)) {
-          genk->ringGinChannelMask |= (1UL << c);
-        }
-      }
-      for (int c = 0; c < nChannels; c++) {
-        if (ncclGenkTreeChannelSendsGin(comm, c)) {
-          genk->treeGinChannelMask |= (1UL << c);
-        }
-      }
     }
 #endif
     symk->genkInitialized = true;

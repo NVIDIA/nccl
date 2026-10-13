@@ -162,7 +162,14 @@ __device__ __forceinline__ void ncclGenkRun_AllReduce_Tree_Flow(ncclGenkDevWorkA
   ncclGenkArgsHandler handler{args};
   ncclDevComm const& comm = handler.comm;
   int const channelId = blockIdx.x;
-  ncclGenkTree const& tree = args->kcomm.trees[channelId % args->kcomm.nTreeChannels];
+  int const treeIndex = channelId % args->kcomm.nTreeChannels;
+  ncclGenkTree const& tree = args->kcomm.trees[treeIndex];
+  int const dbTreeSide = treeIndex / args->kcomm.nTreeSearchChannels;
+  int const pairChannelId =
+    ncclGenkTreePairChannel(channelId, args->kcomm.nTreeChannels, args->kcomm.nTreeSearchChannels);
+  // Pair layout: [child0, child1, parent0, parent1, intra0, intra1].
+  int const parentIndex = 2 + dbTreeSide;
+  int const intraIndex = 4 + dbTreeSide;
   int const upPeer = tree.upLsa != -1 ? tree.upLsa : tree.upGin;
   bool const isRoot = upPeer == -1;
 
@@ -177,35 +184,33 @@ __device__ __forceinline__ void ncclGenkRun_AllReduce_Tree_Flow(ncclGenkDevWorkA
                                        isRoot ? 0 : nWorkerWarps - reduceWorkerWarps};
   int const part = ncclFlowThreadPart(nWorkerWarps, nParts, partWorkerWarps, signalWarpsPerPart);
   assert(part == reducePart || part == bcastPart);
-  // The fused root receives in the reduce part and sends in the broadcast part.
-  int const sendPart = isRoot && part == reducePart ? bcastPart : part;
-  int const recvPart = part;
-
   int downPeers[NCCL_MAX_TREE_ARITY];
   ncclFlowConnIndex downIndices[NCCL_MAX_TREE_ARITY];
   int nDownPeers = 0;
   if (tree.downLsa != -1) {
     downPeers[nDownPeers] = tree.downLsa;
-    int const index = tree.downLsaIndex - ncclFlowTreeIndexChild0;
-    downIndices[nDownPeers] = {index, index};
+    downIndices[nDownPeers] = {
+      tree.downLsaIndex == ncclFlowTreeIndexIntra ? intraIndex : tree.downLsaIndex - ncclFlowTreeIndexChild0,
+      parentIndex
+    };
     nDownPeers++;
   }
   for (int i = 0; i < 2; i++) {
     if (tree.downGin[i] != -1) {
       downPeers[nDownPeers] = tree.downGin[i];
-      int const index = tree.downGinIndices[i] - ncclFlowTreeIndexChild0;
-      downIndices[nDownPeers] = {index, index};
+      downIndices[nDownPeers] = {tree.downGinIndices[i] - ncclFlowTreeIndexChild0, parentIndex};
       nDownPeers++;
     }
   }
 
-  int const upIndex = tree.upIndex - ncclFlowTreeIndexChild0;
-  ncclFlowConnIndex const upIndices = {upIndex, upIndex};
+  ncclFlowConnIndex const upIndex = {
+    parentIndex, tree.upIndex == ncclFlowTreeIndexIntra ? intraIndex : tree.upIndex - ncclFlowTreeIndexChild0
+  };
   int const* sendPeers = part == reducePart && !isRoot ? &upPeer : downPeers;
-  ncclFlowConnIndex const* sendIndices = part == reducePart && !isRoot ? &upIndices : downIndices;
+  ncclFlowConnIndex const* sendIndices = part == reducePart && !isRoot ? &upIndex : downIndices;
   int const nSendPeers = part == reducePart ? (isRoot ? nDownPeers : 1) : (isRoot ? 0 : nDownPeers);
   int const* recvPeers = part == reducePart ? downPeers : &upPeer;
-  ncclFlowConnIndex const* recvIndices = part == reducePart ? downIndices : &upIndices;
+  ncclFlowConnIndex const* recvIndices = part == reducePart ? downIndices : &upIndex;
   int const nRecvPeers = part == reducePart ? nDownPeers : !isRoot;
 
   __shared__ ncclFlowShmem flowShmem;
@@ -213,13 +218,13 @@ __device__ __forceinline__ void ncclGenkRun_AllReduce_Tree_Flow(ncclGenkDevWorkA
   ncclFlowConfig<ncclGenkGinBackendMask> const flowConfig =
     ncclGenkTreeGinConfig<Protocol, ncclGenkGinBackendMask>(args->kcomm, channelId);
   ncclFlowProcessor<ncclGenkGinBackendMask, /*SlicesPerChunk=*/1, maxPeers, Protocol, ncclGenkFlowOps> flow(
-    ncclGenkFlowOps{}, comm, flowConfig, sendPeers, nSendPeers, recvPeers, nRecvPeers, channelId, nWorkerWarps,
-    flowShmem, nParts, sendPart, recvPart, sendIndices, recvIndices, partWorkerWarps);
+    ncclGenkFlowOps{}, comm, flowConfig, sendPeers, nSendPeers, recvPeers, nRecvPeers, pairChannelId, nWorkerWarps,
+    flowShmem, nParts, sendIndices, recvIndices, partWorkerWarps);
 #else
   ncclFlowConfig<0> const flowConfig = ncclGenkTreeLsaConfig<Protocol>(args->kcomm);
   ncclFlowProcessor<0, /*SlicesPerChunk=*/1, maxPeers, Protocol, ncclGenkFlowOps> flow(
-    ncclGenkFlowOps{}, comm, flowConfig, sendPeers, nSendPeers, recvPeers, nRecvPeers, channelId, nWorkerWarps,
-    flowShmem, nParts, sendPart, recvPart, sendIndices, recvIndices, partWorkerWarps);
+    ncclGenkFlowOps{}, comm, flowConfig, sendPeers, nSendPeers, recvPeers, nRecvPeers, pairChannelId, nWorkerWarps,
+    flowShmem, nParts, sendIndices, recvIndices, partWorkerWarps);
 #endif
 
   int const minChunkElts = args->minChunkPayloadBytes / sizeof(T);

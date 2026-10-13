@@ -38,24 +38,39 @@ constexpr int ncclGenkTreeParts = 2;
 constexpr int ncclGenkTreeFifoSlices = ncclFlowFifoSlots;
 constexpr int ncclGenkTreeConnectionsPerPart = 3;
 constexpr int ncclGenkRingConnections = 1;
-constexpr int ncclGenkTreeConnections = ncclGenkTreeParts * ncclGenkTreeConnectionsPerPart;
+// A complementary Tree pair shares two child entries and has one parent and one intra-node entry per tree.
+constexpr int ncclGenkTreeConnectionsPerPair = 2 + 2 * 2;
+static_assert(ncclGenkTreeConnectionsPerPair == ncclGenkTreeParts * ncclGenkTreeConnectionsPerPart);
 constexpr size_t ncclGenkTreeSimpleSliceBytes = 1 << 19;
-constexpr size_t ncclGenkTreeSimpleChannelSize =
-  ncclGenkTreeSimpleSliceBytes * ncclGenkTreeFifoSlices * ncclGenkTreeConnections;
+constexpr size_t ncclGenkTreeSimplePairSize =
+  ncclGenkTreeSimpleSliceBytes * ncclGenkTreeFifoSlices * ncclGenkTreeConnectionsPerPair;
 constexpr size_t ncclGenkRingLLChunkPayloadBytes = NCCL_LL_LINES_PER_THREAD * ncclSymkMaxThreads * sizeof(uint64_t);
 constexpr size_t ncclGenkTreeLLChunkPayloadBytes = ncclGenkRingLLChunkPayloadBytes;
 constexpr size_t ncclGenkRingLLChannelWireBytes =
   NCCL_LL_LINES_PER_THREAD * ncclSymkMaxThreads * ncclFlowFifoSlots * sizeof(ncclLLFifoLine);
-constexpr size_t ncclGenkTreeLLChannelWireBytes =
-  NCCL_LL_LINES_PER_THREAD * ncclSymkMaxThreads * ncclFlowFifoSlots * ncclGenkTreeConnections * sizeof(ncclLLFifoLine);
+constexpr size_t ncclGenkTreeLLPairWireBytes = NCCL_LL_LINES_PER_THREAD * ncclSymkMaxThreads * ncclFlowFifoSlots *
+                                               ncclGenkTreeConnectionsPerPair * sizeof(ncclLLFifoLine);
 // Ring and Tree use the same LL128 wire slot size.
 constexpr size_t ncclGenkLL128SlotSize = 256 << 10;
 constexpr size_t ncclGenkRingLL128ChunkPayloadBytes =
   ncclGenkLL128SlotSize * NCCL_LL128_DATAELEMS / NCCL_LL128_LINEELEMS;
 constexpr size_t ncclGenkTreeLL128ChunkPayloadBytes = ncclGenkRingLL128ChunkPayloadBytes;
 constexpr size_t ncclGenkRingLL128ChannelWireBytes = ncclGenkLL128SlotSize * ncclFlowFifoSlots;
-constexpr size_t ncclGenkTreeLL128ChannelWireBytes =
-  ncclGenkLL128SlotSize * ncclFlowFifoSlots * ncclGenkTreeConnections;
+constexpr size_t ncclGenkTreeLL128PairWireBytes =
+  ncclGenkLL128SlotSize * ncclFlowFifoSlots * ncclGenkTreeConnectionsPerPair;
+
+// Tree topology channels are arranged as search channels for tree 0, followed by their partners in tree 1.
+// copyChannels may repeat that sequence; incomplete final sequences simply have unpaired entries.
+constexpr __host__ __device__ int ncclGenkTreePairChannel(int channelId, int nTreeChannels, int nTreeSearchChannels) {
+  return channelId / nTreeChannels * nTreeSearchChannels + (channelId % nTreeChannels) % nTreeSearchChannels;
+}
+
+constexpr __host__ __device__ int ncclGenkTreePairCount(int nChannels, int nTreeChannels, int nTreeSearchChannels) {
+  if (nTreeChannels == 0) return 0;
+  int const remainder = nChannels % nTreeChannels;
+  return nChannels / nTreeChannels * nTreeSearchChannels +
+         (remainder < nTreeSearchChannels ? remainder : nTreeSearchChannels);
+}
 // General kernels use a dedicated device communicator whose selected GIN backend matches this mask.
 constexpr unsigned ncclGenkGinBackendMask = 1u << (unsigned)NCCL_NET_DEVICE_GIN_PROXY;
 
@@ -342,8 +357,8 @@ struct ncclGenkRing {
 };
 
 // Per-channel view of the finalized topology tree for this rank: at most one LSA child and two GIN children. All
-// peers are world ranks. Indices identify the fixed ncclFlowProcessor FIFO and state used at both ends of an edge.
-// A -1 entry is unused.
+// peers are world ranks. Indices identify each edge's child position; the kernel maps it to the owning rank's
+// Flow connection index. A -1 entry is unused.
 struct ncclGenkTree {
   int upLsa;
   int upGin;
@@ -359,13 +374,12 @@ struct ncclGenkDevComm {
   struct ncclDevComm devComm;
 #if !defined(NCCL_OS_WINDOWS)
   ncclGinSignal_t ginSignal0;
-  // GIN send staging is packed by active logical CTA channel: Ring buffers first, then Tree buffers.
-  // Each mask marks channels with a staging buffer.
+  // GIN send staging is packed by active Ring channel and Tree pair, in that order.
   ncclDevResourceHandle ginFlowBuffer;
   uint64_t ringGinChannelMask;
-  uint64_t treeGinChannelMask;
+  uint64_t treeGinPairMask;
   static_assert(ncclSymkMaxBlocks <= sizeof(ringGinChannelMask) * 8);
-  static_assert(ncclSymkMaxBlocks <= sizeof(treeGinChannelMask) * 8);
+  static_assert(ncclSymkMaxBlocks <= sizeof(treeGinPairMask) * 8);
 #endif
   // Resources in devComm's window.
   ncclDevResourceHandle ringBuffer;
@@ -380,7 +394,7 @@ struct ncclGenkDevComm {
   struct ncclDevProfiler* workStarted;
   struct ncclDevProfiler* workCompleted;
   struct ncclDevProfilerPhases* workPhases;
-  int nResourceChannels; // Per-channel FIFOs, connection states, and signals allocated at initialization.
+  int nResourceChannels; // Ring resource channels; Tree resources are allocated per complementary pair.
   int nRingChannels; // Distinct ring topologies before copyChannels expansion.
   int nTreeChannels; // Distinct tree topologies before copyChannels expansion.
   int nTreeSearchChannels; // Tree channels before double-tree expansion.

@@ -174,9 +174,13 @@ ncclResult_t ncclRegisterCollBuffers(
   ncclResult_t result = ncclSuccess;
   ncclUniqueArrayPtr<int> peerRanks{nullptr};
 
+  const bool collNetNoMhandle =
+    (info->algorithm == NCCL_ALGO_COLLNET_DIRECT || info->algorithm == NCCL_ALGO_COLLNET_CHAIN) && comm->isOneRPN &&
+    comm->ncclCollNet != nullptr && comm->collNetUBDirect;
   info->regBufType = NCCL_REGULAR_BUFFER;
   *regNeedConnect = true;
-  if (!(ncclParamLocalRegister() || (comm->planner.persistent && ncclParamGraphRegister()))) goto exit;
+  if (!(ncclParamLocalRegister() || (comm->planner.persistent && ncclParamGraphRegister()) || collNetNoMhandle))
+    goto exit;
 #if CUDART_VERSION >= 11030
   if (info->algorithm == NCCL_ALGO_NVLS || info->algorithm == NCCL_ALGO_NVLS_TREE) {
     /* this part of nvls reg code is temporarily not used and obsolete. */
@@ -348,8 +352,13 @@ ncclResult_t ncclRegisterCollBuffers(
             info->regBufType = (netSendRegFlag) ? (info->regBufType | NCCL_NET_REG_BUFFER) : info->regBufType;
           }
         }
+        if (collNetNoMhandle && (info->regBufType & NCCL_NET_REG_BUFFER) == 0) {
+          info->regBufType |= NCCL_NET_REG_BUFFER;
+          info->sendMhandle = nullptr;
+          info->recvMhandle = nullptr;
+        }
       }
-      // tweak nChannels for 1RPN net registration
+      // One-RPN application-buffer transfers signal once and cover the full buffer.
       if (comm->isOneRPN && (info->regBufType & NCCL_NET_REG_BUFFER)) info->nMaxChannels = 1;
     } else if (info->algorithm == NCCL_ALGO_RING) {
       struct ncclReg* recvRegRecord = NULL;
@@ -476,7 +485,8 @@ ncclResult_t ncclRegisterCollBuffers(
       int netSendRegFlag = 0, netRecvRegFlag = 0;
       void *sendHandle, *recvHandle;
       NCCLCHECK(ncclRegFind(comm, info->recvbuff, recvbuffSize, &recvRegRecord));
-      if (recvRegRecord == NULL && !(comm->planner.persistent && ncclParamGraphRegister())) goto exit;
+      if (recvRegRecord == NULL && !(comm->planner.persistent && ncclParamGraphRegister()) && !collNetNoMhandle)
+        goto exit;
       if (comm->isAllDirectP2p) {
         for (int c = 0; c < comm->nChannels; ++c) {
           struct ncclChannel* channel = comm->channels + c;
@@ -546,12 +556,15 @@ ncclResult_t ncclRegisterCollBuffers(
             info->recvMhandle = recvHandle;
           }
         }
+        if (collNetNoMhandle && !(netSendRegFlag && netRecvRegFlag)) {
+          info->regBufType |= NCCL_NET_REG_BUFFER;
+          info->sendMhandle = nullptr;
+          info->recvMhandle = nullptr;
+        }
       }
 
-      if (netSendRegFlag && netRecvRegFlag) {
-        if (comm->isOneRPN) info->nMaxChannels = 1;
-        info->regBufType |= NCCL_NET_REG_BUFFER;
-      }
+      if (netSendRegFlag && netRecvRegFlag) info->regBufType |= NCCL_NET_REG_BUFFER;
+      if (comm->isOneRPN && (info->regBufType & NCCL_NET_REG_BUFFER)) info->nMaxChannels = 1;
     }
 
     if (info->regBufType == NCCL_IPC_REG_BUFFER && comm->nNodes == 1 && 16 < info->nMaxChannels &&

@@ -872,9 +872,10 @@ static ncclResult_t collNetRegIallgather(struct ncclProxyState* proxyState, stru
       sub->offset += nBytes;
     }
     TRACE(NCCL_NET,
-          "sendProxy [%ld/%d] registered Iallgather posted sizePerRank %ld winOffset %ld recvSize %ld isOneRPN %d "
+          "sendProxy [%ld/%d] %s Iallgather posted sizePerRank %ld winOffset %ld recvSize %ld isOneRPN %d "
           "request %p",
-          sub->transmitted, sub->nsteps, sizePerRank, winOffset, nBytes, sub->isOneRPN, *request);
+          sub->transmitted, sub->nsteps, sub->sendMhandle ? "registered" : "user-buffer", sizePerRank, winOffset,
+          nBytes, sub->isOneRPN, *request);
   }
   return ncclSuccess;
 }
@@ -1017,7 +1018,7 @@ static ncclResult_t sendProxyProgress(struct ncclProxyState* proxyState, struct 
         int buffSlot = (sub->base + sub->received) % NCCL_STEPS;
         volatile struct ncclConnFifo* connFifo = (volatile struct ncclConnFifo*)resources->recvMem->connFifo;
         volatile uint64_t* recvTail = &resources->recvMem->tail;
-        // device progresses tail by only 1 for registered buffers
+        // device progresses tail by only 1 in one-RPN user-buffer mode
         uint64_t tail = sub->base + (sub->reg && sub->isOneRPN ? 0 : sub->received);
         if ((connFifo[buffSlot].size != -1 || sub->reg) && (*recvTail > tail)) {
           if (args->coll != ncclFuncAllReduce && sub->reg == 0) {
@@ -1848,7 +1849,8 @@ ncclResult_t ncclCollNetSetup(ncclComm_t comm, ncclComm_t parent, struct ncclTop
 
   // Verify CollNet setup across ranks after trying all channels
   NCCLCHECKGOTO(ncclTransportCollNetCheck(comm, collNetSetupFail), ret, fail);
-  TRACE(NCCL_INIT, "rank %d Connected inter-node CollNet", rank);
+  TRACE(NCCL_INIT, "rank %d Connected inter-node CollNet, CUDA buffers without handles: %s", rank,
+        comm->collNetUBDirect ? "supported" : "unsupported");
 
 exit:
   free(infos);
@@ -1856,6 +1858,7 @@ exit:
 fail:
   ncclTransportCollNetFree(comm);
   comm->config.collnetEnable = 0;
+  comm->collNetUBDirect = 0;
   goto exit;
 }
 

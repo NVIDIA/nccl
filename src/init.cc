@@ -1232,6 +1232,7 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
     int localNetCountByBw;
     float localNetBw;
     int localCollNetCount;
+    int collNetUBDirect;
     int isAllNvlink;
   };
 
@@ -1549,6 +1550,12 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
   }
   if (collNetSupport(comm)) {
     NCCLCHECKGOTO(collNetDevices(comm, &localCollNetCount), ret, fail);
+    if (comm->config.collnetEnable) {
+      ncclNetProperties_t props = {};
+      if (comm->ncclCollNet->getProperties(0, &props) == ncclSuccess)
+        allGather3Data[rank].collNetUBDirect =
+          (props.ptrSupport & NCCL_PTR_CUDA) && (props.ptrSupport & NCCL_PTR_NO_MHANDLE);
+    }
   }
   INFO(NCCL_INIT, "Rank %d: %d Net devices", rank, localNetDeviceCount);
   INFO(NCCL_INIT, "Rank %d: %d CollNet devices", rank, localCollNetCount);
@@ -1589,6 +1596,7 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
   NCCLCHECKGOTO(ncclCalloc(&comm->rankToNode, comm->nRanks), ret, fail);
   comm->minNetCount = INT_MAX;
   comm->minLocalNetBw = allGather3Data[rank].localNetBw;
+  comm->collNetUBDirect = allGather3Data[rank].collNetUBDirect;
 
   for (int r = 0; r < nranks; r++) {
     int node;
@@ -1610,6 +1618,7 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
     }
     minLocalNetCount = std::min(minLocalNetCount, allGather3Data[r].localNetDeviceCount);
     maxLocalNetCount = std::max(maxLocalNetCount, allGather3Data[r].localNetDeviceCount);
+    comm->collNetUBDirect &= allGather3Data[r].collNetUBDirect;
     minLocalCollNetCount = std::min(minLocalCollNetCount, allGather3Data[r].localCollNetCount);
     maxLocalCollNetCount = std::max(maxLocalCollNetCount, allGather3Data[r].localCollNetCount);
     if (!allGather3Data[r].isAllNvlink) {
@@ -1780,6 +1789,7 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
       comm->config.collnetEnable = 0;
     }
   }
+  if (!comm->config.collnetEnable) comm->collNetUBDirect = 0;
   comm->isOneRPN = (comm->maxLocalRanks == 1);
 
   NCCLCHECKGOTO(ncclCalloc(&rings, nranks * MAXCHANNELS), ret, fail);

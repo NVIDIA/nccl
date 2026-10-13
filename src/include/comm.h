@@ -632,6 +632,7 @@ struct ncclComm {
   ncclNetDeviceType netDeviceType;
   ncclCollNet_t* ncclCollNet;
   void* collNetContext;
+  int collNetUBDirect; // All ranks support CUDA application buffers without registration handles
   void* bootstrap;
   bool isGrow; // true if this comm is created via ncclCommGrow
   // Bitmasks for ncclTransportP2pSetup

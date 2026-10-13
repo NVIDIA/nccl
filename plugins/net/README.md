@@ -50,6 +50,37 @@ The collNet struct is a different, optional struct provided by the network plugi
 versioning is tied to the ncclNet struct and many functions are common between the two to
 ease the implementation.
 
+## Application buffers without registration handles
+
+A CollNet plugin can set `NCCL_PTR_NO_MHANDLE` in its v13
+`getProperties().ptrSupport` flags alongside `NCCL_PTR_HOST` or `NCCL_PTR_CUDA`.
+The flag covers the host/CUDA memory types advertised by the plugin. It is a
+plugin-wide promise: the initialized backend must support the following contract
+on every exposed device and report the same flag value from every valid
+`getProperties(dev)` call. Other properties remain device-specific. If only a
+subset of devices supports the contract, clear the flag for all devices.
+
+- Implemented collective callbacks accept application buffers with null NCCL
+  registration handles: `iallreduce` (`sendMhandle`, `recvMhandle`), `iallgather`
+  (`sendMhandle`, `recvParts[].mhandle`), and `ireducescatter`
+  (`sendParts[].mhandle`, `recvMhandle`). The plugin may register buffers
+  internally. Existing callbacks and support queries still determine which
+  collectives the backend implements.
+- `iflush` accepts a null `mhandle`. When accepted, it returns a request that `test`
+  can complete. If collective completion already guarantees GPU visibility, this
+  may be an already-completed request; otherwise perform the required visibility
+  operation before reporting flush completion. Release any request resources
+  through the normal completion lifecycle.
+
+NCCL currently supports CUDA application buffers with CollNetDirect and
+CollNetChain for one rank per NCCL topology node. It requires both
+`NCCL_PTR_CUDA` and `NCCL_PTR_NO_MHANDLE`.
+
+This capability requires NCCL with Net/CollNet plugin API v13 support and a
+plugin exporting `ncclCollNetPlugin_v13`. API v12 and earlier do not enable it;
+plugins can retain their v12 and older exports for registered/staging fallback.
+Those legacy exports must not advertise `NCCL_PTR_NO_MHANDLE`.
+
 ## Headers management
 
 To help users build plugins effortlessly, plugins should copy the `ncclNet_vX` definitions

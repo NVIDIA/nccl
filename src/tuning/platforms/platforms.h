@@ -47,6 +47,14 @@ static ncclResult_t ncclTuningPlatformMinFifoTime(const struct ncclComm* comm, i
   return ncclSuccess;
 }
 
+static ncclResult_t ncclTuningGetNVLSCostConstants(const struct ncclComm* comm,
+                                                   /*out*/ struct ncclTuningNVLSCostConstants* nvlsConstants) {
+  if (RUBIN_AND_LATER(comm->minCompCap)) {
+    ncclTuningRubinNVLSCostConstants(comm, nvlsConstants);
+  }
+  return ncclSuccess;
+}
+
 static ncclResult_t ncclTuningPlatformGetIntraLatFactor(const struct ncclComm* comm, int algo, int proto,
                                                         struct ncclTuningLatFactor* lf) {
   lf->saturation_scaling = 1.;
@@ -61,6 +69,9 @@ static ncclResult_t ncclTuningPlatformGetInterLatFactor(const struct ncclComm* c
                                                         struct ncclTuningLatFactor* lf) {
   lf->saturation_scaling = 1.;
   lf->channel_saturation_point = NCCL_TUNING_PLATFORM_CTA_UPPERBOUND; // disables lat scaling by default
+  if (RUBIN_AND_LATER(comm->minCompCap)) {
+    NCCLCHECK(ncclTuningRubinGetInterLatFactor(comm, algo, proto, lf));
+  }
   return ncclSuccess;
 }
 

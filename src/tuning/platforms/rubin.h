@@ -90,10 +90,10 @@ static void ncclTuningRubinTuningConstants(ncclTunerConstants_t* constants) {
   constants->hwLatencies[NCCL_HW_NVLINK][NCCL_ALGO_TREE][NCCL_PROTO_LL] = 3.49;
   constants->hwLatencies[NCCL_HW_NVLINK][NCCL_ALGO_TREE][NCCL_PROTO_LL128] = 5.06;
   constants->hwLatencies[NCCL_HW_NVLINK][NCCL_ALGO_TREE][NCCL_PROTO_SIMPLE] = 11.41;
-  constants->hwLatencies[NCCL_HW_NVLINK][NCCL_ALGO_RING][NCCL_PROTO_LL] = 2.35;
+  constants->hwLatencies[NCCL_HW_NVLINK][NCCL_ALGO_RING][NCCL_PROTO_LL] = 2.5;
   constants->hwLatencies[NCCL_HW_NVLINK][NCCL_ALGO_RING][NCCL_PROTO_LL128] = 3.32;
   constants->hwLatencies[NCCL_HW_NVLINK][NCCL_ALGO_RING][NCCL_PROTO_SIMPLE] = 9.5;
-  constants->hwLatencies[NCCL_HW_NVLINK][NCCL_ALGO_NVLS][NCCL_PROTO_SIMPLE] = 41.35;
+  constants->hwLatencies[NCCL_HW_NVLINK][NCCL_ALGO_NVLS][NCCL_PROTO_SIMPLE] = 25;
   constants->hwLatencies[NCCL_HW_NVLINK][NCCL_ALGO_NVLS_TREE][NCCL_PROTO_SIMPLE] = 40.48;
 
   constants->hwLatencies[NCCL_HW_NET][NCCL_ALGO_TREE][NCCL_PROTO_LL] = 19.56;
@@ -145,7 +145,7 @@ static ncclResult_t ncclTuningRubinMinFifoTime(const struct ncclComm* comm, int 
       else *minFifoTime = ncclTuningMinFifoTimeData({2.6, 2.6, 128 /*disable saturation*/});
     } else if (proto == NCCL_PROTO_LL) {
       if (comm->nNodes > 1) *minFifoTime = ncclTuningMinFifoTimeData({2.8, 7.0, 8});
-      else *minFifoTime = ncclTuningMinFifoTimeData({1.75, 1.75, 128 /*disable saturation*/});
+      else *minFifoTime = ncclTuningMinFifoTimeData({1.9, 2.2, 64 /*disable saturation*/});
     } else if (proto == NCCL_PROTO_SIMPLE) {
       if (comm->nNodes > 1)
         if (comm->minLocalRanks <= 4) *minFifoTime = ncclTuningMinFifoTimeData({9.3, 14.43, 8});
@@ -160,10 +160,43 @@ static ncclResult_t ncclTuningRubinGetIntraLatFactor(const struct ncclComm* comm
                                                      struct ncclTuningLatFactor* lf) {
   if (algo == NCCL_ALGO_RING && proto == NCCL_PROTO_SIMPLE) {
     if (comm->minLocalRanks >= 1) {
-      lf->saturation_scaling = 2.0; // at 32CTA, double the latency
+      lf->saturation_scaling = 2; // at 32CTA, double the latency
       lf->channel_saturation_point = 32;
     }
   }
+  if (algo == NCCL_ALGO_NVLS && proto == NCCL_PROTO_SIMPLE) {
+    if (comm->minLocalRanks <= 4) {
+      lf->saturation_scaling = 300.0;
+      lf->channel_saturation_point = 32;
+    }
+  }
+  return ncclSuccess;
+}
+
+static ncclResult_t ncclTuningRubinGetInterLatFactor(const struct ncclComm* comm, int algo, int proto,
+                                                     struct ncclTuningLatFactor* lf) {
+  if (algo == NCCL_ALGO_NVLS_TREE && proto == NCCL_PROTO_SIMPLE) {
+    if (comm->minLocalRanks >= 1) {
+      lf->saturation_scaling = 6;
+      lf->channel_saturation_point = 64;
+    }
+  }
+
+  if (algo == NCCL_ALGO_RING && proto == NCCL_PROTO_SIMPLE) {
+    if (comm->minLocalRanks >= 1) {
+      lf->saturation_scaling = 2;
+      lf->channel_saturation_point = 8;
+    }
+  }
+
+  return ncclSuccess;
+}
+
+static ncclResult_t ncclTuningRubinNVLSCostConstants(const struct ncclComm* /*comm*/,
+                                                     struct ncclTuningNVLSCostConstants* nvlsConstants) {
+  nvlsConstants->perHeadActivationCost = 1.5;
+  nvlsConstants->perChannelActivationCost = 0.37;
+  nvlsConstants->perTotalHeadActivationCost = 0.9;
   return ncclSuccess;
 }
 

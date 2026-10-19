@@ -121,4 +121,11 @@ struct ncclTuningLatFactor {
   int channel_saturation_point = 128; // default configuration disables latency scaling
 };
 
+// NVLS tuning constants
+struct ncclTuningNVLSCostConstants {
+  float perHeadActivationCost;
+  float perChannelActivationCost;
+  float perTotalHeadActivationCost;
+};
+
 #endif

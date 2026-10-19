@@ -11,28 +11,38 @@
 #include "../model.h"
 #include "../tuning_int.h"
 #include "pipeline_model.h"
+#include "../platforms/platforms.h"
 
 static float computeNVLSMaxBusBw(struct ncclComm* comm, ncclFunc_t func, int algo, int proto) {
   const struct ncclTopoGraph* graph = &comm->graphs[algo];
   int compCapIndex = ncclTuningGetCompCapIndex(comm);
 
-  int ctasPerChannel = comm->nvlsChannels / graph->nChannels;
-  float intraBw =
-    graph->bwIntra * nvlsEfficiency[compCapIndex] * (graph->nChannels - 1) / (graph->nChannels * ctasPerChannel);
+  float intraBw = graph->bwIntra * nvlsEfficiency[compCapIndex] * (graph->nChannels - 1);
   if (func == ncclFuncAllReduce) {
     intraBw *= 2.0f;
   } else {
     float ppn = comm->minLocalRanks;
     intraBw *= (ppn - 1) / ppn;
   }
-  float interBw = graph->bwInter * ((comm->nNodes <= 2 && algo == NCCL_ALGO_NVLS_TREE) ? 2 : 1) / ctasPerChannel;
-  intraBw = ncclTuningProtoBW(comm, algo, proto, intraBw);
-  interBw = ncclTuningProtoBW(comm, algo, proto, interBw);
-  float bw = std::min({
-    intraBw,
-    interBw,
-  });
-  return bw * graph->nChannels * ctasPerChannel;
+  if (func == ncclFuncAllReduce && comm->nNodes > 1) {
+    // The intra BW is given to you for one node; but you need to convert a one node bus BW to whole system BW
+    float onenode_ratio = 2 * (comm->minLocalRanks - 1) / (float)comm->minLocalRanks;
+    float intra_algobw = intraBw / onenode_ratio;
+    float wholesystem_ratio = 2 * (comm->nRanks - 1) / (float)comm->nRanks;
+    float wholesystem_busbw = intra_algobw * wholesystem_ratio;
+    intraBw = wholesystem_busbw;
+  }
+
+  float interBw = graph->bwInter * ((comm->nNodes <= 2 && algo == NCCL_ALGO_NVLS_TREE) ? 2 : 1) * graph->nChannels;
+
+  TRACE(NCCL_TUNING, "NVLS graph search gives intraBw=%f interBw=%f with graph->nChannels=%d", graph->bwIntra,
+        graph->bwInter, graph->nChannels);
+  TRACE(NCCL_TUNING, "NVLS intraBw=%f interBw=%f", intraBw, interBw);
+
+  float totalBusBw = std::min({intraBw, interBw});
+  float busBwPerCTA = totalBusBw / comm->nvlsChannels;
+  busBwPerCTA = ncclTuningProtoBW(comm, algo, proto, busBwPerCTA);
+  return busBwPerCTA * comm->nvlsChannels;
 }
 
 static float nvlsMaxBusBw(struct ncclTuningInput_t* const inputs, struct ncclTuningResult_t* tuning) {
@@ -41,6 +51,35 @@ static float nvlsMaxBusBw(struct ncclTuningInput_t* const inputs, struct ncclTun
 
 static int getNVLSSteps(int coll) {
   return coll == ncclFuncAllReduce ? 2 : 1;
+}
+
+static float getIntraLatScaling(struct ncclTuningInput_t* const inputs, struct ncclTuningResult_t* tuning) {
+  ncclTuningLatFactor lf;
+
+  ncclTuningPlatformGetIntraLatFactor(inputs->comm, tuning->algo, tuning->proto, &lf);
+
+  int ctas = tuning->nChannels;
+  if (ctas <= lf.channel_saturation_point)
+    return 1 + (lf.saturation_scaling - 1) / (float)lf.channel_saturation_point * ctas;
+  else return ctas / (float)lf.channel_saturation_point * lf.saturation_scaling;
+}
+
+static float getInterLatScaling(struct ncclTuningInput_t* const inputs, struct ncclTuningResult_t* tuning) {
+  ncclTuningLatFactor lf;
+
+  ncclTuningPlatformGetInterLatFactor(inputs->comm, tuning->algo, tuning->proto, &lf);
+
+  int ctas = tuning->nChannels;
+  if (ctas <= lf.channel_saturation_point)
+    return 1 + (lf.saturation_scaling - 1) / (float)lf.channel_saturation_point * ctas;
+  else return ctas / (float)lf.channel_saturation_point * lf.saturation_scaling;
+}
+
+static int ncclTuningGetNVLSActiveHeads(struct ncclTuningInput_t* const inputs, struct ncclTuningResult_t* tuning,
+                                        struct ncclTuningPipeline* pipeline) {
+  int activeHeads = DIVUP(pipeline->channelSize, pipeline->sliceSize);
+  activeHeads = std::min(activeHeads, inputs->comm->channels[0].nvls.nHeads);
+  return activeHeads;
 }
 
 static ncclResult_t ncclTuningPipelineNvlsGetAlgoStep(struct ncclTuningInput_t* const inputs,
@@ -58,13 +97,26 @@ static ncclResult_t ncclTuningPipelineNvlsGetAlgoStep(struct ncclTuningInput_t* 
   const struct ncclTopoGraph* graph = &comm->graphs[algo];
   int compCapIndex = ncclTuningGetCompCapIndex(comm);
   float intraBw = graph->bwIntra * nvlsEfficiency[compCapIndex];
-  TRACE(NCCL_TUNING, "NVLS intraBw=%f ( graphBw=%f * eff=%f [compCapIndex %d]) with graphchannels=%d", intraBw,
-        graph->bwIntra, nvlsEfficiency[compCapIndex], compCapIndex, graph->nChannels);
+  TRACE(NCCL_TUNING, "intraBw=%f ( graphBw=%f * eff=%f [compCapIndex %d]) with graphchannels=%d nHeads=%d", intraBw,
+        graph->bwIntra, nvlsEfficiency[compCapIndex], compCapIndex, graph->nChannels, comm->channels[0].nvls.nHeads);
   int intraHw, interHw;
   ncclTuningGetHwIndexes(comm, algo, &intraHw, &interHw);
-  float intraRtt = comm->tuningContext.tuningConstants.hwLatencies[intraHw][algo][proto];
+  float intraRtt =
+    comm->tuningContext.tuningConstants.hwLatencies[intraHw][algo][proto] * getIntraLatScaling(inputs, tuning);
 
-  *intra = {nSteps, intraRtt, intraBw * 1000};
+  int activeHeads = ncclTuningGetNVLSActiveHeads(inputs, tuning, pipeline);
+
+  struct ncclTuningNVLSCostConstants nvlsConstants;
+  ncclTuningGetNVLSCostConstants(inputs->comm, &nvlsConstants);
+
+  float channel_head_cost =
+    std::min(inputs->comm->nRanks, NCCL_MAX_NVLS_ARITY) * nvlsConstants.perTotalHeadActivationCost +
+    activeHeads * nvlsConstants.perHeadActivationCost + tuning->nChannels * nvlsConstants.perChannelActivationCost;
+
+  // Setting up bw multiplier to account for how many heads and CTAs are active
+  float bw_head_mult = (float)inputs->comm->channels[0].nvls.nHeads / activeHeads / tuning->nChannels;
+
+  *intra = {nSteps, channel_head_cost + intraRtt, bw_head_mult * intraBw * 1000};
   *inter = {0, 0., 1.}; // no inter traffic
 
   return ncclSuccess;
@@ -84,15 +136,16 @@ static ncclResult_t ncclTuningPipelineNvlsTreeGetAlgoStep(struct ncclTuningInput
 
   const struct ncclTopoGraph* graph = &comm->graphs[algo];
   int compCapIndex = ncclTuningGetCompCapIndex(comm);
-  float intraBw = graph->bwIntra * nvlsEfficiency[compCapIndex];
-  float interBw = ncclTuningProtoBWFactor(proto) * graph->bwInter;
+  float intraBw = graph->bwIntra * nvlsEfficiency[compCapIndex] / tuning->nChannels;
+  float interBw = ncclTuningProtoBWFactor(proto) * graph->bwInter / tuning->nChannels;
   int intraHw, interHw;
   ncclTuningGetHwIndexes(comm, algo, &intraHw, &interHw);
   float intraRtt = comm->tuningContext.tuningConstants.hwLatencies[intraHw][algo][proto];
   float interRtt = comm->tuningContext.tuningConstants.hwLatencies[interHw][algo][proto];
 
-  *intra = {nStepsNVLS, intraRtt, intraBw * 1000};
-  *inter = {(int)(2 * log2i(comm->nNodes)), interRtt, interBw * 1000}; // only allreduce
+  *intra = {nStepsNVLS, intraRtt * getIntraLatScaling(inputs, tuning), intraBw * 1000};
+  *inter = {(int)(2 * log2i(comm->nNodes)), interRtt * getInterLatScaling(inputs, tuning),
+            interBw * 1000}; // only allreduce
 
   return ncclSuccess;
 }
@@ -122,10 +175,37 @@ static int ncclTuningPipelineNVLSTreeIsValid(struct ncclTuningInput_t* const inp
 static inline ncclResult_t ncclTuningPipelineNVLSComputePipeline(struct ncclTuningInput_t* const inputs,
                                                                  struct ncclTuningResult_t* tuning,
                                                                  struct ncclTuningPipeline* pipeline /*output*/) {
-  NCCLCHECK(ncclTuningPreComputePipeline(inputs, tuning, pipeline));
+  NCCLCHECK(ncclTuningPipelineComputeChunkSize(inputs, tuning, pipeline));
 
-  // Counts the number of slices transferred through a link.
-  size_t sliceCount = (pipeline->sliceSize == 0) ? 0 : DIVUP(pipeline->channelSize, pipeline->sliceSize);
+  size_t chunkWorkSize = pipeline->channelSize;
+
+  size_t elementSize = ncclTypeSize(inputs->datatype);
+  size_t minShardingDataSize = elementSize;
+  if (inputs->func == ncclFuncAllReduce) minShardingDataSize = ncclNVLSAllReduceMinShardingSize;
+
+  size_t maxShardingHeads = inputs->comm->channels[0].nvls.nHeads;
+
+  size_t elements = DIVUP(pipeline->channelSize, elementSize);
+  size_t alignedRankElements = ncclElementAlignedDivUp(elements, maxShardingHeads, elementSize, minShardingDataSize);
+  chunkWorkSize = std::min(pipeline->channelSize, alignedRankElements * elementSize);
+
+  pipeline->chunkSize = std::min(pipeline->nominalChunkSize, chunkWorkSize);
+
+  NCCLCHECK(ncclTuningPipelineComputeSliceSize(inputs, tuning, pipeline));
+
+  int activeHeads = ncclTuningGetNVLSActiveHeads(inputs, tuning, pipeline);
+
+  TRACE(NCCL_TUNING,
+        "NVLS a/p/c/s/n %s/%s/%s/%ld/%d nominalchunksize=%ld slicesize=%ld activeHeads=%d graphchannel=%d "
+        "nvls.nHeads=%d comm.nvlsChannels=%d",
+        ncclAlgoToString(tuning->algo), ncclProtoToString(tuning->proto), ncclFuncToString(inputs->func),
+        inputs->nBytes, inputs->comm->nRanks, pipeline->nominalChunkSize, pipeline->sliceSize, activeHeads,
+        inputs->comm->graphs[tuning->algo].nChannels, inputs->comm->channels[0].nvls.nHeads,
+        inputs->comm->nvlsChannels);
+
+  // We are modeling what a single head CTA does, not the entire channel
+  size_t perHeadCTASize = DIVUP(pipeline->channelSize, activeHeads);
+  size_t sliceCount = (pipeline->sliceSize == 0) ? 0 : DIVUP(perHeadCTASize, pipeline->sliceSize);
   pipeline->nSlices = sliceCount;
 
   return ncclSuccess;
@@ -188,6 +268,19 @@ ncclResult_t ncclTuningPipelineNvlsModelInit(struct ncclComm* comm, int id, int 
   internal->pipeline.isValid = ncclTuningPipelineNVLSIsValid;
   internal->pipeline.computePipeline = ncclTuningPipelineNVLSComputePipeline;
   internal->pipeline.maxBusBw = nvlsMaxBusBw;
+  return ncclSuccess;
+}
+
+static inline ncclResult_t ncclTuningPipelineNVLSTreeComputePipeline(struct ncclTuningInput_t* const inputs,
+                                                                     struct ncclTuningResult_t* tuning,
+                                                                     struct ncclTuningPipeline* pipeline /*output*/) {
+  NCCLCHECK(ncclTuningPreComputePipeline(inputs, tuning, pipeline));
+
+  // Counts the number of slices transferred through a link.
+  size_t sliceCount = (pipeline->sliceSize == 0) ? 0 : DIVUP(pipeline->channelSize, pipeline->sliceSize);
+  sliceCount = DIVUP(sliceCount, inputs->comm->graphs[tuning->algo].nChannels);
+  pipeline->nSlices = sliceCount;
+
   return ncclSuccess;
 }
 

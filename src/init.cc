@@ -3652,9 +3652,10 @@ static ncclResult_t ncclCommInitChildComm(ncclComm_t comm, ncclComm_t* newcomm, 
   int oldDev;
   CUDACHECK(cudaGetDevice(&oldDev));
   NCCLCHECKGOTO(PtrCheck(newcomm, caller, "newcomm"), res, exit);
-  /* *newcomm should be NCCL_COMM_NULL until comm split fully complete; the callers read it on every exit. */
+  /* *newcomm should be NCCL_COMM_NULL until comm split fully completes; the callers read it on every exit. */
   *newcomm = NCCL_COMM_NULL;
   NCCLCHECKGOTO(CommCheck(comm, caller, "comm"), res, exit);
+  NCCLCHECKGOTO(ncclCommEnsureReady(comm), res, exit);
   if (isShrink) {
     NCCLCHECKGOTO(PtrCheck(excludeRanksList, caller, "excludeRanksList"), res, exit);
     NCCLCHECKGOTO(excludeRanksCount > 0 ? ncclSuccess : ncclInvalidArgument, res, exit);

@@ -1007,6 +1007,7 @@ static void profilerStopNet(void** eHandle) {
 // every loaded plugin's recordEventState as a NULL handle, as before multi-plugin support;
 // plugins are responsible for ignoring or handling NULL handles
 static void profilerRecordNet(void* eHandle, ncclProfilerEventState_t eState, ncclProfilerEventStateArgs_t* args) {
+  if (COMPILER_EXPECT(ncclProfiler == NULL, 1)) return;
   if (!eHandle) {
     for (int slot = 0; slot < profilerPluginCount; slot++) {
       ncclProfilerEventStateArgs_t slotArgs = *args;

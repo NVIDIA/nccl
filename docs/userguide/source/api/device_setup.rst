@@ -150,7 +150,7 @@ ncclDevCommRequirements
 
    .. c:member:: int* ginCustomArray
 
-      An array of length :c:member:`ginCustomArrayCount` which contains a list of peers to connect to.
+      An array of length :c:member:`ginCustomArrayCount` which contains a list peers to connect to.
       This array is only valid when :c:member:`ginConnectionType` is
       :c:enumerator:`NCCL_GIN_CONNECTION_CUSTOM_ARRAY <ncclGinConnectionType_t.NCCL_GIN_CONNECTION_CUSTOM_ARRAY>`.
       Connection requests must be bi-directional: if rank *j* appears in rank *i*'s array, rank *i* must also appear
@@ -407,102 +407,6 @@ ncclGinConnectionType_t
    .. c:enumerator:: NCCL_GIN_CONNECTION_CUSTOM_ARRAY
 
       Custom GIN connectivity. Each rank is connected to an arbitrary, user-specified set of peers. Available since NCCL 2.32.4.
-
-.. _device_api_resource_requirements:
-
-Additional Resource Requirements
-=================================
-
-Applications can request resources for custom teams or device communication sessions before calling
-:c:func:`ncclDevCommCreate`. Link resource requirements through ``resourceRequirementsList`` and team requirements
-through ``teamRequirementsList``. Keep the list entries and the objects referenced by their output pointers valid
-until communicator creation has completed. Resource handles and signal/counter ranges are ready for use after
-successful creation and remain valid until :c:func:`ncclDevCommDestroy`.
-
-.. c:type:: ncclDevResourceRequirements_t
-
-   A linked-list entry describing an additional allocation and GIN signals or counters.
-   Initialize the entry to zero before setting its fields, or use one of the requirement helpers below.
-
-   .. c:member:: ncclDevResourceRequirements_t* next
-
-      Next entry, or ``NULL`` to terminate the list.
-
-   .. c:member:: size_t bufferSize
-   .. c:member:: size_t bufferAlign
-
-      Allocation size and alignment in bytes.
-
-   .. c:member:: ncclDevResourceHandle_t* outBufferHandle
-
-      Optional output location for the allocation's resource handle.
-
-   .. c:member:: int ginSignalCount
-   .. c:member:: int ginCounterCount
-
-      Additional indexed GIN signals and counters required by the caller.
-
-   .. c:member:: ncclGinSignal_t* outGinSignalStart
-   .. c:member:: ncclGinCounter_t* outGinCounterStart
-
-      Optional output locations for the first index of each allocated range.
-
-.. c:type:: ncclTeamRequirements_t
-
-   A linked-list entry requesting resources for a team. Initialize the entry to zero before setting its fields.
-
-   .. c:member:: ncclTeamRequirements_t* next
-
-      Next entry, or ``NULL`` to terminate the list.
-
-   .. c:member:: ncclTeam_t team
-
-      Team for which resources are requested.
-
-   .. c:member:: bool multimem
-
-      Whether the team requires a multicast mapping.
-
-   .. c:member:: ncclMultimemHandle_t* outMultimemHandle
-
-      Optional output location for the multicast handle assigned during communicator creation.
-
-Barrier requirements
----------------------
-
-.. c:function:: ncclResult_t ncclLsaBarrierCreateRequirement(ncclTeam_t team, int nBarriers, ncclLsaBarrierHandle_t* outHandle, ncclDevResourceRequirements_t* outReq)
-
-   Prepares *outReq* for *nBarriers* memory barriers over *team*. All team members must be load/store accessible.
-   Link *outReq* into the resource-requirements list before creating the device communicator. Keep *outHandle*
-   valid through creation, then pass it to an explicit-team :cpp:class:`ncclLsaBarrierSession` constructor.
-
-.. c:function:: ncclResult_t ncclGinBarrierCreateRequirement(ncclComm_t comm, ncclTeam_t team, int nBarriers, ncclGinBarrierHandle_t* outHandle, ncclDevResourceRequirements_t* outReq)
-
-   Prepares *outReq* for *nBarriers* GIN barriers over *team*. Request GIN connectivity covering every member
-   of *team*. Link *outReq* into the resource-requirements list and keep *outHandle* valid through creation.
-   The resulting handle can be passed to an explicit-team :cpp:class:`ncclGinBarrierSession` constructor.
-
-These helpers initialize *outReq*, including its ``next`` field. Link entries after calling the helper.
-All output pointers must be non-NULL, barrier counts must be non-negative, and the team layout must match
-across participating ranks. These calls prepare requirements; they do not create a device communicator.
-
-Low-latency exchange requirements
-----------------------------------
-
-.. c:type:: ncclLLA2AHandle_t
-
-   A handle for resources used by :cpp:class:`ncclLLA2ASession`.
-
-.. c:function:: int ncclLLA2ACalcSlots(int maxElts, int maxEltSize)
-
-   Returns the slot count needed for up to *maxElts* elements, each at most *maxEltSize* bytes.
-   Pass this result to :c:func:`ncclLLA2ACreateRequirement`. Include all element positions that the session will use.
-
-.. c:function:: ncclResult_t ncclLLA2ACreateRequirement(int nBlocks, int nSlots, ncclLLA2AHandle_t* outHandle, ncclDevResourceRequirements_t* outReq)
-
-   Prepares resources for *nBlocks* independent low-latency sessions with *nSlots* slots per block.
-   Both output pointers must be non-NULL. Link *outReq* into the resource-requirements list after this call
-   and keep *outHandle* valid until device communicator creation completes.
 
 .. _device_api_host_functions:
 

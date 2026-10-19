@@ -8,7 +8,7 @@
 # LLVM IR generation for NCCL device APIs
 
 # Source and output configuration
-set(LLVM_SRC ${CMAKE_CURRENT_SOURCE_DIR}/src/nccl_device_ir.cu)
+set(LLVM_SRC ${CMAKE_CURRENT_SOURCE_DIR}/nccl_device_ir.cu)
 set(LLVM_IMPL_HEADERS
     ${CMAKE_CURRENT_SOURCE_DIR}/src/core.h
     ${CMAKE_CURRENT_SOURCE_DIR}/src/coop.h
@@ -98,6 +98,7 @@ add_custom_command(
     COMMAND ${CMAKE_COMMAND} -E make_directory ${OBJDIR}
     COMMAND ${CLANG_EXECUTABLE} ${CLANG_FLAGS} ${LLVM_SRC} -o ${UNOPTIMIZED_BC}
     DEPENDS ${LLVM_SRC} ${LLVM_IMPL_HEADERS} ${IR_HEADER}
+            ${CMAKE_CURRENT_SOURCE_DIR}/util.h
     COMMENT "Generating unoptimized LLVM bitcode..."
     VERBATIM
 )
@@ -181,6 +182,7 @@ add_custom_command(
         -o ${FINAL_LTO_IR}
         ${LLVM_SRC}
     DEPENDS ${LLVM_SRC} ${LLVM_IMPL_HEADERS} ${IR_HEADER}
+            ${CMAKE_CURRENT_SOURCE_DIR}/util.h
     COMMENT "Generating LTO IR..."
     VERBATIM
 )

@@ -76,19 +76,18 @@ extern "C" {
 
 /******************************* Team APIs ************************************/
 
-__device__ void ncclIrTeamWorld(ncclIrDevComm const* comm, ncclTeam* outTeam);
-__device__ void ncclIrTeamLsa(ncclIrDevComm const* comm, ncclTeam* outTeam);
-__device__ void ncclIrTeamCft(ncclIrDevComm const* comm, ncclTeam* outTeam,
-                              ncclCftTeamMode_t mode = NCCL_CFT_TEAM_FLAT);
-__device__ void ncclIrTeamCftMultimem(ncclIrDevComm const* comm, ncclTeam* outTeam);
-__device__ bool ncclIrTeamRankIsMember(ncclTeam const* a, ncclTeam const* b, int bPeer);
-__device__ int ncclIrTeamRankToTeam(ncclTeam const* a, ncclTeam const* b, int bPeer);
-__device__ int ncclIrTeamRankToWorld(ncclIrDevComm const* comm, ncclTeam const* team, int rank);
-__device__ int ncclIrTeamRankToLsa(ncclIrDevComm const* comm, ncclTeam const* team, int rank);
-__device__ void ncclIrTeamInnerFactor(ncclTeam const* parent, int innerSize, ncclTeam* outTeam);
-__device__ void ncclIrTeamOuterFactor(ncclTeam const* parent, int innerSize, ncclTeam* outTeam);
-__device__ int ncclIrTeamRankInDifference(ncclTeam const* parent, ncclTeam const* subset, int index);
-__device__ void ncclIrTeamRail(ncclIrDevComm const* comm, ncclTeam* outTeam);
+__device__ ncclTeam ncclIrTeamWorld(ncclDevComm const* comm);
+__device__ ncclTeam ncclIrTeamLsa(ncclDevComm const* comm);
+__device__ ncclTeam ncclIrTeamCft(ncclDevComm const* comm, ncclCftTeamMode_t mode = NCCL_CFT_TEAM_FLAT);
+__device__ ncclTeam ncclIrTeamCftMultimem(ncclDevComm const* comm);
+__device__ bool ncclIrTeamRankIsMember(ncclTeam a, ncclTeam b, int bPeer);
+__device__ int ncclIrTeamRankToTeam(ncclTeam a, ncclTeam b, int bPeer);
+__device__ int ncclIrTeamRankToWorld(ncclDevComm const* comm, ncclTeam team, int rank);
+__device__ int ncclIrTeamRankToLsa(ncclDevComm const* comm, ncclTeam team, int rank);
+__device__ ncclTeam ncclIrTeamInnerFactor(ncclTeam parent, int innerSize);
+__device__ ncclTeam ncclIrTeamOuterFactor(ncclTeam parent, int innerSize);
+__device__ int ncclIrTeamRankInDifference(ncclTeam parent, ncclTeam subset, int index);
+__device__ ncclTeam ncclIrTeamRail(ncclDevComm const* comm);
 
 /****************************** Window APIs ***********************************/
 
@@ -107,16 +106,14 @@ __device__ void ncclIrGetMultimemLeInfo(ncclWindow_t w, size_t offset, ncclIrDev
 /************************** Resource buffer APIs ******************************/
 
 __device__ size_t ncclIrGetResourceBufferOffset(ncclDevResourceHandle h);
-__device__ void ncclIrGetResourceBuffer(ncclIrDevComm const* comm, ncclDevResourceHandle h, ncclWindow_t* window,
-                                        size_t* offset);
-__device__ void* ncclIrGetResourceBufferLocalPointer(ncclIrDevComm const* comm, ncclDevResourceHandle h);
-__device__ void* ncclIrGetResourceBufferLsaPointer(ncclIrDevComm const* comm, ncclDevResourceHandle h, int peer);
-__device__ void* ncclIrGetResourceBufferPeerPointer(ncclIrDevComm const* comm, ncclDevResourceHandle h,
-                                                    ncclTeam const* team, int peer);
-__device__ void* ncclIrGetResourceBufferMultimemPointer(ncclIrDevComm const* comm, ncclDevResourceHandle h,
-                                                        ncclMultimemHandle const* mmHandle);
-__device__ void* ncclIrGetResourceBufferLsaMultimemPointer(ncclIrDevComm const* comm, ncclDevResourceHandle h);
-__device__ void ncclIrGetResourceBufferCftLeInfo(ncclIrDevComm const* comm, ncclDevResourceHandle h, int peerCft,
+__device__ void* ncclIrGetResourceBufferLocalPointer(ncclDevComm const* comm, ncclDevResourceHandle h);
+__device__ void* ncclIrGetResourceBufferLsaPointer(ncclDevComm const* comm, ncclDevResourceHandle h, int peer);
+__device__ void* ncclIrGetResourceBufferPeerPointer(ncclDevComm const* comm, ncclDevResourceHandle h, ncclTeam team,
+                                                    int peer);
+__device__ void* ncclIrGetResourceBufferMultimemPointer(ncclDevComm const* comm, ncclDevResourceHandle h,
+                                                        ncclMultimemHandle mmHandle);
+__device__ void* ncclIrGetResourceBufferLsaMultimemPointer(ncclDevComm const* comm, ncclDevResourceHandle h);
+__device__ void ncclIrGetResourceBufferCftLeInfo(ncclDevComm const* comm, ncclDevResourceHandle h, int peerCft,
                                                  ncclCftLeId* leId, size_t* leOffset);
 __device__ void ncclIrGetResourceBufferPeerLeInfo(ncclIrDevComm const* comm, ncclDevResourceHandle h, int peerWorld,
                                                   ncclCftLeId* leId, size_t* leOffset);
@@ -161,29 +158,29 @@ __device__ void ncclIrGinInit(ncclIrGin* net, ncclIrDevComm const* comm, int con
 
 /************************** GIN data movement APIs ****************************/
 
-__device__ void ncclIrGinPut(ncclIrGin const* net, ncclTeam const* team, int peer, ncclWindow_t dstWin,
-                             size_t dstOffset, ncclWindow_t srcWin, size_t srcOffset, size_t bytes,
-                             ncclGinSignalType signalType, ncclWindow_t signalWin, size_t signalOffset,
-                             ncclGinSignal_t signalId, bool isStrong, ncclGinSignalOp_t signalOp, uint64_t signalOpArg,
-                             bool isCounter, ncclGinCounter_t counterId, ncclIrCoop const* coop, bool isDescriptor,
+__device__ void ncclIrGinPut(ncclIrGin const* net, ncclTeam team, int peer, ncclWindow_t dstWin, size_t dstOffset,
+                             ncclWindow_t srcWin, size_t srcOffset, size_t bytes, ncclGinSignalType signalType,
+                             ncclWindow_t signalWin, size_t signalOffset, ncclGinSignal_t signalId, bool isStrong,
+                             ncclGinSignalOp_t signalOp, uint64_t signalOpArg, bool isCounter,
+                             ncclGinCounter_t counterId, ncclIrCoop const* coop, bool isDescriptor,
                              ncclGinDescriptorSmem* descriptor, cuda::thread_scope givenRelease,
                              cuda::thread_scope requiredRelease, uint32_t optFlags, ncclGinSegmentType_t segmentType);
 
-__device__ void ncclIrGinPutValue(ncclIrGin const* net, ncclTeam const* team, int peer, ncclWindow_t dstWin,
-                                  size_t dstOffset, uint64_t value, size_t size, ncclGinSignalType signalType,
-                                  ncclWindow_t signalWin, size_t signalOffset, ncclGinSignal_t signalId, bool isStrong,
+__device__ void ncclIrGinPutValue(ncclIrGin const* net, ncclTeam team, int peer, ncclWindow_t dstWin, size_t dstOffset,
+                                  uint64_t value, size_t size, ncclGinSignalType signalType, ncclWindow_t signalWin,
+                                  size_t signalOffset, ncclGinSignal_t signalId, bool isStrong,
                                   ncclGinSignalOp_t signalOp, uint64_t signalOpArg, ncclIrCoop const* coop,
                                   bool isDescriptor, ncclGinDescriptorSmem* descriptor, cuda::thread_scope givenRelease,
                                   cuda::thread_scope requiredRelease, uint32_t optFlags);
 
-__device__ void ncclIrGinGet(ncclIrGin const* net, ncclTeam const* team, int peer, ncclWindow_t remoteWnd,
-                             size_t remoteOffset, ncclWindow_t localWnd, size_t localOffset, size_t bytes,
-                             ncclIrCoop const* coop, bool isDescriptor, ncclGinDescriptorSmem* descriptor,
-                             uint32_t optFlags, ncclGinSegmentType_t segmentType);
+__device__ void ncclIrGinGet(ncclIrGin const* net, ncclTeam team, int peer, ncclWindow_t remoteWnd, size_t remoteOffset,
+                             ncclWindow_t localWnd, size_t localOffset, size_t bytes, ncclIrCoop const* coop,
+                             bool isDescriptor, ncclGinDescriptorSmem* descriptor, uint32_t optFlags,
+                             ncclGinSegmentType_t segmentType);
 
 /***************************** GIN signaling APIs *****************************/
 
-__device__ void ncclIrGinSignal(ncclIrGin const* net, ncclTeam const* team, int peer, ncclGinSignalType signalType,
+__device__ void ncclIrGinSignal(ncclIrGin const* net, ncclTeam team, int peer, ncclGinSignalType signalType,
                                 ncclWindow_t signalWin, size_t signalOffset, ncclGinSignal_t signalId, bool isStrong,
                                 ncclGinSignalOp_t signalOp, uint64_t signalOpArg, ncclIrCoop const* coop,
                                 bool isDescriptor, ncclGinDescriptorSmem* descriptor, cuda::thread_scope givenRelease,

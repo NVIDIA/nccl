@@ -1329,6 +1329,8 @@ Values accepted
 ^^^^^^^^^^^^^^^
 0 or 1. Default is 0 in 2.18 (disabled); since 2.19 this feature is auto-enabled by default if the system supports it (``NCCL_CUMEM_ENABLE`` can still be used to override the autodetection).
 
+.. _env_NCCL_CUMEM_HOST_ENABLE:
+
 NCCL_CUMEM_HOST_ENABLE
 ----------------------
 (since 2.23)
@@ -1338,7 +1340,14 @@ Use CUDA ``cuMem*`` functions to allocate host memory in NCCL. See :ref:`cuMem_h
 Values accepted
 ^^^^^^^^^^^^^^^
 0 or 1.
-Default is 0 in 2.23; since 2.24, default is 1 if CUDA driver >= 12.6, CUDA runtime >= 12.2, and ``cuMem`` host allocations are supported.
+
+Since 2.24, default is 1 (enabled) if CUDA runtime >= 12.2, ``cuMem`` host allocations are supported, and the following driver requirement is met:
+
+- NCCL 2.33 and later: installed NVIDIA driver version >= 570.
+- NCCL 2.32.6: installed NVIDIA driver version >= 560.28.03.
+- NCCL 2.24 through 2.32.3: CUDA driver API >= 12.6.
+
+Default is 0 (disabled) in 2.23.
 
 NCCL_NET_GDR_LEVEL (formerly NCCL_IB_GDR_LEVEL)
 -----------------------------------------------

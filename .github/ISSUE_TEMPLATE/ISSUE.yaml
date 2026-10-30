@@ -19,6 +19,7 @@ body:
       label: How is this issue impacting you?
       description: What best describes your issue?
       options:
+        - -- Please specify --
         - Lower performance than expected
         - Application crash
         - Data corruption
@@ -32,9 +33,16 @@ body:
       label: Share Your Debug Logs
       description: |
 
-        The logs and topo-files are a great tool to pin down issues. You can create them by setting these environment variables before the run.
-        * `NCCL_DEBUG=INFO` and `NCCL_DEBUG_FILE=ncclDebug.%h.%p` to produce one file per rank
-        * `NCCL_TOPO_DUMP_FILE=ncclSystem.txt`
+        The logs, diagnostics, and topo-files are a great tool to pin down issues. You can create them by setting these environment variables before the run:
+
+        ```
+        export NCCL_DEBUG=INFO
+        export NCCL_TOPO_DUMP_FILE=ncclSystem.xml
+        export NCCL_RUN_DIAGNOSTICS=1
+        export NCCL_RUN_RAS_DIAGNOSTICS=1
+        ```
+
+        You can also use `NCCL_DEBUG_FILE=ncclDebug.%h.%p` to print the debug output into one log file per rank in case the output is cluttered.
 
   - type: textarea
     id: repro

@@ -237,24 +237,20 @@ ncclCommGetAsyncError
 .. c:function:: ncclResult_t ncclCommGetAsyncError(ncclComm_t comm, ncclResult_t* asyncError)
 
 Queries the progress and potential errors of asynchronous NCCL operations.
-The communicator state is written to *asyncError*; the function's return value reports whether the query itself succeeded.
-Operations which do not require a stream argument (e.g. :c:func:`ncclCommFinalize`) can be considered complete as soon
-as the function returns :c:enumerator:`ncclSuccess <ncclResult_t.ncclSuccess>`; operations with a stream argument (e.g. :c:func:`ncclAllReduce`) will return
-:c:enumerator:`ncclSuccess <ncclResult_t.ncclSuccess>` as soon as the operation is posted on the stream but may also report errors through
-:c:func:`ncclCommGetAsyncError` until they are completed. If the return code of any NCCL function is :c:enumerator:`ncclInProgress <ncclResult_t.ncclInProgress>`,
-it means the operation is in the process of being enqueued in the background. Users must poll the communicator
-states, checking the return value of each query before using its *asyncError* output. If the query itself fails,
-stop polling and handle that error.
+Operations which do not require a stream argument (e.g. ncclCommFinalize) can be considered complete as soon
+as the function returns *ncclSuccess*; operations with a stream argument (e.g. ncclAllReduce) will return
+*ncclSuccess* as soon as the operation is posted on the stream but may also report errors through
+ncclCommGetAsyncError() until they are completed. If the return code of any NCCL function is *ncclInProgress*,
+it means the operation is in the process of being enqueued in the background, and users must query the states
+of the communicators until all the states become *ncclSuccess* before calling another NCCL function.
 
-Continue polling only while *asyncError* is :c:enumerator:`ncclInProgress <ncclResult_t.ncclInProgress>`.
-If the query succeeds but *asyncError* is neither :c:enumerator:`ncclSuccess <ncclResult_t.ncclSuccess>` nor
-:c:enumerator:`ncclInProgress <ncclResult_t.ncclInProgress>`, it reports a terminal error: stop polling and
-call :c:func:`ncclCommAbort` on the affected communicator instead of waiting for it to become successful.
-
-All communicator states must become :c:enumerator:`ncclSuccess <ncclResult_t.ncclSuccess>` before issuing further
-NCCL operations or launching CUDA kernels on the streams being used by NCCL.
 If an error occurs on the communicator, nothing can be assumed about the completion or correctness of operations
-enqueued on that communicator.
+enqueued on that communicator. Communicators which are in an error state are not permitted to call *ncclCommFinalize* or
+*ncclCommDestroy*, instead they should finalize with :c:func:`ncclCommRevoke` and :c:func:`ncclCommAbort`.  See also
+:ref:`ft`.
+
+*ncclCommGetAsyncError* returns *ncclSuccess* when it was able to complete the health queries, regardless of the result
+of the query, or the health of the communicator.
 
 ncclCommCount
 -------------

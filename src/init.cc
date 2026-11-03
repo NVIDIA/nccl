@@ -1037,6 +1037,24 @@ NCCL_PARAM(CollNetNodeThreshold, "COLLNET_NODE_THRESHOLD", 2);
 NCCL_PARAM(NvbPreconnect, "NVB_PRECONNECT", 1);
 NCCL_PARAM(AllocP2pNetLLBuffers, "ALLOC_P2P_NET_LL_BUFFERS", 0);
 
+// Decide once per resource family, before any connection, whether its connections carry the LL128 buffer.
+// Communicators that share the connections inherit the decision.
+static ncclResult_t initLL128Buffers(struct ncclComm* comm) {
+  struct ncclSharedResources* sharedRes = comm->sharedRes;
+  if (sharedRes->owner == comm) {
+    int ll128Env;
+    NCCLCHECK(ncclTopoLL128Possible(comm->topo, &sharedRes->ll128IntraBuffers, &sharedRes->ll128NetBuffers));
+    // NCCL_PROTO overrides the hardware rule: naming LL128 keeps the buffers, excluding it everywhere drops them.
+    // A graph file sets the path types that the LL128 rule reads: keep the buffers.
+    NCCLCHECK(ncclTuningLL128ProtoEnv(&ll128Env));
+    if (ll128Env < 0 && ncclGetEnv("NCCL_GRAPH_FILE")) ll128Env = 1;
+    if (ll128Env >= 0) sharedRes->ll128IntraBuffers = sharedRes->ll128NetBuffers = ll128Env;
+  }
+  INFO(NCCL_INIT, "LL128 buffers: intra-node connections %d, network connections %d%s", sharedRes->ll128IntraBuffers,
+       sharedRes->ll128NetBuffers, sharedRes->owner == comm ? "" : " (inherited)");
+  return ncclSuccess;
+}
+
 // MNNVL: Flag to indicate whether to enable Multi-Node NVLink
 NCCL_PARAM(MNNVLEnable, "MNNVL_ENABLE", 2);
 
@@ -1238,6 +1256,8 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
     int localCollNetCount;
     int collNetUBDirect;
     int isAllNvlink;
+    int ll128IntraBuffers;
+    int ll128NetBuffers;
   };
 
   int nChannelsOrig;
@@ -1441,6 +1461,8 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
   NCCLCHECKGOTO(ncclTopoGetSystem(comm, &comm->topo), ret, fail);
   // Compute paths between GPUs and NICs
   NCCLCHECKGOTO(ncclTopoComputePaths(comm->topo, comm), ret, fail);
+  // Before the trim: the LL128 buffer decision covers every GPU of this host that a sharing communicator can pair
+  NCCLCHECKGOTO(initLL128Buffers(comm), ret, fail);
   // Remove inaccessible GPUs and unused NICs
   NCCLCHECKGOTO(ncclTopoTrimSystem(comm->topo, comm), ret, fail);
   // Recompute paths after trimming
@@ -1588,6 +1610,8 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
 
   NCCLCHECK(ncclTopoPathAllNVLink(comm->topo, &comm->isAllNvlink));
   allGather3Data[rank].isAllNvlink = comm->isAllNvlink;
+  allGather3Data[rank].ll128IntraBuffers = comm->sharedRes->ll128IntraBuffers;
+  allGather3Data[rank].ll128NetBuffers = comm->sharedRes->ll128NetBuffers;
 
   comm->nChannels = std::min(treeGraph->nChannels, ringGraph->nChannels);
   NCCLCHECKGOTO(ncclTopoPreset(comm, graphs, &allGather3Data[rank].topoRanks), ret, fail);
@@ -1767,6 +1791,14 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
     comm->minNetBw = std::min(comm->minNetBw, allGather3Data[i].minNetBw);
     comm->maxDevsPerNic = std::max(comm->maxDevsPerNic, allGather3Data[i].maxDevsPerNic);
   }
+  // LL128 may run only if every rank has the LL128 buffer on the connections this communicator uses
+  comm->ll128Buffers = 1;
+  for (int i = 0; i < nranks; i++) {
+    if (comm->nodeRanks[comm->rankToNode[i]].localRanks > 1 && !allGather3Data[i].ll128IntraBuffers)
+      comm->ll128Buffers = 0;
+    if (comm->nNodes > 1 && !allGather3Data[i].ll128NetBuffers) comm->ll128Buffers = 0;
+  }
+  if (!comm->ll128Buffers) INFO(NCCL_INIT, "LL128 protocol not available: no LL128 buffer on some connection");
   if (graphs[NCCL_ALGO_COLLNET_CHAIN]->nChannels == 0) comm->config.collnetEnable = 0;
   if (graphs[NCCL_ALGO_NVLS]->nChannels == 0) comm->nvlsSupport = comm->nvlsChannels = 0;
   ncclCommSetDefaultAlgoMask(comm);

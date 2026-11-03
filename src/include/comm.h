@@ -158,6 +158,9 @@ struct ncclSharedResources {
   int tpNChannels;
   int tpP2pNChannels;
   int tpP2pChunkSize;
+  // Whether the intra-node (P2P, SHM) and the network connections of the family carry the LL128 buffer
+  int ll128IntraBuffers;
+  int ll128NetBuffers;
   uint64_t magic;
 
   // top parent rank to localRank translation table
@@ -914,6 +917,7 @@ struct ncclComm {
   // buffer registration cache
   struct ncclRegCache regCache;
   int isAllNvlink;
+  int ll128Buffers; // every rank has the LL128 buffer on the connections of this communicator
   bool isAllDirectP2p; // Subject to NCCL_P2P_LEVEL (for local ranks only).
   bool isAllCudaP2p; // Raw CUDA capability (for local ranks only).
   bool isAllDirectNvlink; // All GPUs are directly connected to each other through NVLink.

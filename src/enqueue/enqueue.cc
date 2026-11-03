@@ -2786,7 +2786,7 @@ static ncclResult_t p2pTaskAppend(struct ncclComm* comm, struct ncclInfo* info, 
                     comm->config.maxCTAs, 1, MAXCHANNELS);
     planner->p2pCollNeedsIsolation |= p2p->maxCTAs < MAXCHANNELS;
   }
-  p2p->launchCompletionEvent = info->collConfig.size == 0 ? nullptr : info->collConfig.launchCompletionEvent;
+  p2p->launchCompletionEvent = ncclCollConfigGetLaunchCompletionEvent(&info->collConfig);
   p2p->eActivationMask = ncclProfilerApiState.eActivationMask;
   p2p->groupApiEventHandle = ncclProfilerApiState.groupApiEventHandle;
   p2p->apiEventHandle = ncclProfilerApiState.p2pApiEventHandle;
@@ -3328,6 +3328,8 @@ static ncclResult_t rawTaskAppend(struct ncclComm* comm, struct ncclInfo* info) 
     t->sendRecv.stream = info->stream;
     t->sendRecv.launchCompletionEvent = nullptr;
     t->sendRecv.allowUB = true;
+    t->sendRecv.maxCTAs = MAXCHANNELS;
+    t->sendRecv.collOpCount = 0;
     ncclIntruQueueEnqueue(&rtq->genericQueue, t);
   } else if (info->coll == ncclFuncPutSignal || info->coll == ncclFuncSignal || info->coll == ncclFuncWaitSignal) {
     if (!comm->hostRmaSupport) {

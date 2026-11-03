@@ -1431,8 +1431,6 @@ ncclResult_t ncclProfilerStartTaskEvents(struct ncclKernelPlan* plan) {
         eDescr.coll.root = ct->root;
         eDescr.coll.datatype = ncclDatatypeToString(ct->datatype);
         eDescr.coll.nChannels = ct->nChannels;
-        if (plan->isSymColl && ct == ncclIntruQueueHead(&plan->collTaskQueue))
-          eDescr.coll.nChannels = (uint8_t)countOneBits(plan->channelMask);
         eDescr.coll.nWarps = ct->nWarps;
         eDescr.coll.isSymColl = plan->isSymColl;
         if (plan->isSymColl) {

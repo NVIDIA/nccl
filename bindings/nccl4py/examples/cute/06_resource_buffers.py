@@ -66,20 +66,13 @@ def resource_buffers_kernel(
     dev_comm: nccl_cute.DevComm,
     lsa_handle: nccl_cute.LsaBarrierHandle,
     mm_handle: nccl_cute.MultimemHandle,
-    buf_handle: cutlass.Uint32,
-    n_barriers: cutlass.Int32,
-    addrs: cute.Tensor,
 ):
     """Translate one resource handle through every addressing mode.
 
     Args:
         dev_comm: CuTeDSL view of the NCCL device communicator.
-        lsa_handle: LSA barrier handle used by the session.
+        lsa_handle: LSA barrier handle whose ``buf_handle`` is translated.
         mm_handle: the LSA team's host-passed multimem handle.
-        buf_handle: buffer offset read from the host LSA handle.
-        n_barriers: barrier count read from the host LSA handle.
-        addrs: five ``Int64`` slots the host checks: local, LSA, peer,
-            multimem and LSA-multimem addresses.
     """
     tidx, _, _ = cute.arch.thread_idx()
     coop = nccl_cute.Coop.cta()
@@ -95,8 +88,12 @@ def resource_buffers_kernel(
             cutlass.Int8, buf_handle, dev_comm.team_lsa, me
         ).toint()
         # Multicast addresses: one store reaches every peer's copy.
-        mm = dev_comm.resource_buffer_multimem_pointer(cutlass.Int8, buf_handle, mm_handle).toint()
-        lsa_mm = dev_comm.resource_buffer_lsa_multimem_pointer(cutlass.Int8, buf_handle).toint()
+        mm = cute.make_ptr(
+            cutlass.Int8,
+            dev_comm.resource_buffer_multimem_pointer(handle, mm_handle)).toint()
+        lsa_mm = cute.make_ptr(
+            cutlass.Int8,
+            dev_comm.resource_buffer_lsa_multimem_pointer(handle)).toint()
 
         cute.printf(f"resource buffer local={local} lsa={lsa} peer={peer}")
         cute.printf(f"resource buffer multimem={mm} lsa_multimem={lsa_mm}")
@@ -125,21 +122,15 @@ def resource_buffers(
     dev_comm: nccl_cute.DevComm,
     lsa_handle: nccl_cute.LsaBarrierHandle,
     mm_handle: nccl_cute.MultimemHandle,
-    buf_handle: cutlass.Uint32,
-    n_barriers: cutlass.Int32,
-    addrs: cute.Tensor,
 ):
     """Launch :func:`resource_buffers_kernel` on a single CTA.
 
     Args:
         dev_comm: CuTeDSL view of the NCCL device communicator.
-        lsa_handle: LSA barrier handle used by the session.
+        lsa_handle: LSA barrier handle whose ``buf_handle`` is translated.
         mm_handle: the LSA team's host-passed multimem handle.
-        buf_handle: buffer offset read from the host LSA handle.
-        n_barriers: barrier count read from the host LSA handle.
-        addrs: five ``Int64`` slots the kernel fills with the translated addresses.
     """
-    resource_buffers_kernel(dev_comm, lsa_handle, mm_handle, buf_handle, n_barriers, addrs).launch(
+    resource_buffers_kernel(dev_comm, lsa_handle, mm_handle).launch(
         grid=[1, 1, 1],
         block=[THREADS, 1, 1],
         cooperative=True,
@@ -213,12 +204,9 @@ def main():
 
     addrs = cp.zeros(5, dtype="int64")
     resource_buffers(
-        nccl_cute.runtime.to_cute(dev_comm_resource),
-        nccl_cute.runtime.to_cute(lsa_handle),
-        nccl_cute.runtime.to_cute(mm_handle),
-        lsa_handle.buf_handle,
-        lsa_handle.n_barriers,
-        from_dlpack(addrs),
+        nccl_cute.DevComm(dev_comm_resource),
+        nccl_cute.LsaBarrierHandle(lsa_handle),
+        nccl_cute.MultimemHandle(mm_handle),
     )
     device.sync()
     comm_mpi.Barrier()

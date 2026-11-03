@@ -108,10 +108,14 @@ def test_nccl_put_kernel(
                 coop,
                 team,
                 DST_RANK,
-                recv_ptr,
-                send_ptr,
-                NUM_ELEMS,
-                remote_action=nccl_cute.GinSignalInc(signal_id, strong=False),
+                recv_win, recv,   # destination window + tensor (lives on the peer)
+                send_win, send,   # source window + tensor (local)
+                coop,
+                is_signal=True,
+                is_strong=False,  # Completion covers only this put.
+                signal_id=signal_id,
+                signal_op=0,
+                signal_op_arg=1,
             )
         if 1 == team.rank:
             gin.wait_signal(coop, signal_id=signal_id, least=1)

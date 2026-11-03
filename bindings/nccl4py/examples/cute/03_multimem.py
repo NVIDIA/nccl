@@ -53,7 +53,7 @@ BARRIER_INDEX = 0
 def multimem_kernel(
     dev_comm: nccl_cute.DevComm,
     win: nccl_cute.Window,
-    mm_handle: nccl_cute.MultimemHandle,
+    host_mm: nccl_cute.MultimemHandle,
     lsa_handle: nccl_cute.LsaBarrierHandle,
 ):
     """Report multimem addresses and run a multimem-arrive LSA barrier.
@@ -61,11 +61,11 @@ def multimem_kernel(
     Args:
         dev_comm: CuTeDSL view of the NCCL device communicator.
         win: registered window covered by the multimem mapping.
-        mm_handle: the LSA team's multimem handle, passed from the host.
+        host_mm: the LSA team's multimem handle, passed from the host.
         lsa_handle: separately requested LSA barrier handle.
     """
     tidx, _, _ = cute.arch.thread_idx()
-    coop = nccl_cute.Coop.cta()
+    coop = nccl_cute.cta()
 
     if 0 == tidx:
         # multimem_pointer takes an explicit handle, so it addresses non-LSA
@@ -77,22 +77,17 @@ def multimem_kernel(
 
     # multimem=True publishes the barrier flag with one multicast store
     # instead of one per peer, using the communicator's default LSA mapping.
-    bar = nccl_cute.LsaBarrierSession.lsa(coop, dev_comm, index=BARRIER_INDEX, multimem=True)
-    bar.sync()
-    bar.close()
+    bar = nccl_cute.lsa_default(
+        coop, dev_comm, index=BARRIER_INDEX, multimem=True)
+    bar.sync(coop, nccl_cute.MemoryOrder.ACQ_REL)
+    bar.destroy()
 
     # Explicit resources: mm_handle must cover the barrier's team.
-    explicit = nccl_cute.LsaBarrierSession(
-        coop,
-        dev_comm,
-        dev_comm.team_lsa,
-        lsa_handle,
-        index=BARRIER_INDEX,
-        multimem=True,
-        mm_handle=mm_handle,
-    )
-    explicit.sync()
-    explicit.close()
+    explicit = nccl_cute.lsa_session(
+        coop, dev_comm, dev_comm.team_lsa, lsa_handle,
+        index=BARRIER_INDEX, multimem=True, mm_handle=host_mm)
+    explicit.sync(coop, nccl_cute.MemoryOrder.ACQ_REL)
+    explicit.destroy()
 
     if 0 == tidx:
         cute.printf(f"rank {dev_comm.rank}: multimem barriers passed")
@@ -102,7 +97,7 @@ def multimem_kernel(
 def multimem_demo(
     dev_comm: nccl_cute.DevComm,
     win: nccl_cute.Window,
-    mm_handle: nccl_cute.MultimemHandle,
+    host_mm: nccl_cute.MultimemHandle,
     lsa_handle: nccl_cute.LsaBarrierHandle,
 ):
     """Launch :func:`multimem_kernel` on a single CTA.
@@ -110,10 +105,10 @@ def multimem_demo(
     Args:
         dev_comm: CuTeDSL view of the NCCL device communicator.
         win: registered window covered by the multimem mapping.
-        mm_handle: the LSA team's multimem handle.
+        host_mm: the LSA team's multimem handle.
         lsa_handle: separately requested LSA barrier handle.
     """
-    multimem_kernel(dev_comm, win, mm_handle, lsa_handle).launch(
+    multimem_kernel(dev_comm, win, host_mm, lsa_handle).launch(
         grid=[1, 1, 1],
         block=[THREADS, 1, 1],
         cooperative=True,
@@ -188,10 +183,10 @@ def main():
     print(f"[rank {rank}] host mc_base_pointer=0x{mm_handle.mc_base_pointer:x}")
 
     multimem_demo(
-        nccl_cute.runtime.to_cute(dev_comm_resource),
-        nccl_cute.runtime.to_cute(win_resource),
-        nccl_cute.runtime.to_cute(mm_handle),
-        nccl_cute.runtime.to_cute(lsa_handle),
+        nccl_cute.DevComm(dev_comm_resource),
+        nccl_cute.Window(win_resource),
+        nccl_cute.MultimemHandle(mm_handle),
+        nccl_cute.LsaBarrierHandle(lsa_handle),
     )
     device.sync()
 

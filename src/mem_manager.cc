@@ -46,6 +46,7 @@ ncclResult_t ncclMemManagerInit(struct ncclComm* comm) {
   mgr->numEntries = 0;
   mgr->released = 0;
   mgr->refCount = 1;
+  mgr->cuMemHandleType = comm->cuMemHandleType;
   mgr->totalPersist = 0;
   mgr->totalImported = 0;
   mgr->totalScratch = 0;

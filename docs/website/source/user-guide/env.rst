@@ -1335,6 +1335,8 @@ NCCL_CUMEM_HOST_ENABLE
 
 Use CUDA ``cuMem*`` functions to allocate host memory in NCCL. See :ref:`cuMem_host_allocations` for more information.
 
+Cross-host P2P copy-engine connections (``NCCL_P2P_USE_CUDA_MEMCPY=1``) require host cuMem allocations with FABRIC handle support on both peers. If this is unavailable, set ``NCCL_P2P_USE_CUDA_MEMCPY=0`` to use regular P2P.
+
 Values accepted
 ^^^^^^^^^^^^^^^
 0 or 1.
@@ -2060,13 +2062,20 @@ NCCL_MNNVL_ENABLE
 Enable NCCL to use Multi-Node NVLink (MNNVL) when available. If the system or driver are not Multi-Node NVLink capable then MNNVL will automatically be disabled. This feature also requires NCCL CUMEM support (``NCCL_CUMEM_ENABLE``) to be enabled.
 MNNVL requires a fully configured and operational IMEX domain for all the nodes that form the NVLink domain. See the CUDA documentation for more details on IMEX domains.
 
+By default, NCCL enables MNNVL when it is available and the initialization checks pass on all ranks.
+Otherwise, the communicator initializes without MNNVL.
+
+Child communicators that share resources with their parent (for example, using ``ncclCommSplit``
+with ``splitShare=1`` on the parent) inherit the parent's memory handle policy. A child that
+inherits POSIX handles cannot enable MNNVL.
+
 Values accepted
 ^^^^^^^^^^^^^^^
 0: Disable MNNVL support.
 
-1: Enable MNNVL support. NCCL initialization will fail if MNNVL is not supported or cannot be enabled.
+1: Enable MNNVL support. NCCL initialization will fail if MNNVL is supported but cannot be enabled.
 
-2: Automatic detection of MNNVL support. Will *not* fail if MNNVL is unsupported or if MNNVL resources cannot be allocated.
+2: (Default) Automatic detection of MNNVL support. Will *not* fail if MNNVL is unsupported or if MNNVL resources cannot be allocated.
 
 NCCL_MNNVL_UUID
 ---------------

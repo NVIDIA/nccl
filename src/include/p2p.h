@@ -30,6 +30,7 @@ typedef union {
   struct {
     ncclCuDesc cuDesc;
     CUmemGenericAllocationHandle memHandle;
+    CUmemAllocationHandleType cuMemHandleType;
   };
 } ncclIpcDesc;
 
@@ -52,8 +53,9 @@ struct ncclIpcRegInfo {
   struct ncclIpcImpInfo impInfo;
 };
 
-ncclResult_t ncclP2pAllocateShareableBuffer(size_t size, int directMap, ncclIpcDesc* ipcDesc, void** ptr,
-                                            int peerRank = -1, struct ncclMemManager* manager = nullptr,
+ncclResult_t ncclP2pAllocateShareableBuffer(size_t size, CUmemAllocationHandleType cuMemHandleType, int refcount,
+                                            ncclIpcDesc* ipcDesc, void** ptr, int peerRank = -1,
+                                            struct ncclMemManager* manager = nullptr,
                                             ncclMemType_t memtype = ncclMemOffload, unsigned flags = ncclMemPersistHint,
                                             bool skipLegacyIpcExport = false);
 ncclResult_t ncclP2pFreeShareableBuffer(ncclIpcDesc* ipcDesc);

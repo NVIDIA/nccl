@@ -119,6 +119,7 @@ typedef struct ncclMemManager {
   int suspendMode; // 0, NCCL_SUSPEND_MEM, NCCL_SUSPEND_GPU
   int initialized;
   int refCount;
+  CUmemAllocationHandleType cuMemHandleType;
 
   size_t totalPersist; // Legacy public statistic: owned bytes retained during MEM.
   size_t totalImported;

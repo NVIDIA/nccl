@@ -11,6 +11,6 @@
 #include "nccl.h"
 #include "comm.h"
 
-ncclResult_t ncclMnnvlCheck(struct ncclComm* comm);
+ncclResult_t ncclMnnvlCheck(struct ncclComm* comm, bool sharedMemManager);
 
 #endif

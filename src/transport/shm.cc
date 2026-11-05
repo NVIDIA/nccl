@@ -12,7 +12,6 @@
 #include "compiler.h"
 
 #define SHM_PATH_MAX 128
-#define SHM_HANDLE_TYPE ncclCuMemHandleType
 
 struct shmBuffInfo {
   void* hptr;
@@ -303,8 +302,8 @@ static void initShmLocality() {
 }
 
 // legacy is the final allocation mode (proxy callers must set it to true when proxyState->cuMemHostEnabled is false)
-ncclResult_t ncclShmAllocateShareableBuffer(size_t size, bool legacy, ncclShmIpcDesc_t* desc, void** hptr,
-                                            void** dptr) {
+ncclResult_t ncclShmAllocateShareableBuffer(size_t size, bool legacy, ncclShmIpcDesc_t* desc, void** hptr, void** dptr,
+                                            CUmemAllocationHandleType type) {
   if (desc == NULL || hptr == NULL) {
     WARN("Invalid argument desc %p, hptr %p", desc, hptr);
     return ncclInvalidArgument;
@@ -312,10 +311,9 @@ ncclResult_t ncclShmAllocateShareableBuffer(size_t size, bool legacy, ncclShmIpc
 #if CUDART_VERSION >= 12020
   if (!legacy) {
     // cuMem API support
-    CUmemAllocationHandleType type = SHM_HANDLE_TYPE;
     CUmemGenericAllocationHandle handle;
 
-    NCCLCHECK(ncclCuMemHostAlloc(hptr, &handle, size));
+    NCCLCHECK(ncclCuMemHostAllocWithType(hptr, &handle, size, type));
     if (type == CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR) {
       // Return the native cuMem handle for later Export/Import via UDS
       memcpy(&desc->shmci.data, &handle, sizeof(handle));
@@ -324,6 +322,7 @@ ncclResult_t ncclShmAllocateShareableBuffer(size_t size, bool legacy, ncclShmIpc
     }
     desc->shmci.size = size;
     desc->shmci.ptr = *hptr;
+    desc->shmci.cuMemHandleType = type;
     if (dptr) *dptr = *hptr;
     desc->legacy = false;
     INFO(NCCL_SHM, "CUMEM allocated shareable buffer %p size %zi", desc->shmci.ptr, desc->shmci.size);
@@ -341,6 +340,7 @@ ncclResult_t ncclShmAllocateShareableBuffer(size_t size, bool legacy, ncclShmIpc
     INFO(NCCL_SHM, "MMAP allocated shareable host buffer %s size %zi ptr %p", shmPath, desc->shmli.shmSize, *hptr);
   }
 #else /* CUDART_VERSION >= 12020 */
+  (void)type;
   char shmPath[SHM_PATH_MAX] = {'\0'};
   desc->shmli.shmSize = size;
   NCCLCHECK(ncclShmOpen(shmPath, sizeof(shmPath), size, hptr, dptr, 1, &desc->shmli.handle));
@@ -366,7 +366,7 @@ ncclResult_t ncclShmImportShareableBuffer(struct ncclComm* comm, int proxyRank, 
   if (!desc->legacy) {
     // cuMem API support
     CUdeviceptr hostptr = 0;
-    CUmemAllocationHandleType type = SHM_HANDLE_TYPE;
+    CUmemAllocationHandleType type = desc->shmci.cuMemHandleType;
     CUmemGenericAllocationHandle handle;
     int cudaDev;
     CUdevice currentDev;
@@ -416,11 +416,13 @@ ncclResult_t ncclShmImportShareableBuffer(struct ncclComm* comm, int proxyRank, 
     accessDesc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
     CUCHECK(cuMemSetAccess(hostptr, size, &accessDesc, 1));
 
-    // Allow access by the local numa
-    accessDesc.location.type = CU_MEM_LOCATION_TYPE_HOST_NUMA;
-    accessDesc.location.id = cpuNumaNodeId;
-    accessDesc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-    CUCHECK(cuMemSetAccess(hostptr, size, &accessDesc, 1));
+    // Allow access by the host CPU, unless this is a FABRIC handle, which indicates
+    // a cross-host CE import that is only accessed by the receiving GPU.
+    if (type == CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR) {
+      accessDesc.location.type = CU_MEM_LOCATION_TYPE_HOST_NUMA;
+      accessDesc.location.id = cpuNumaNodeId;
+      CUCHECK(cuMemSetAccess(hostptr, size, &accessDesc, 1));
+    }
 
     descOut->shmci.ptr = *hptr = (void*)hostptr;
     descOut->legacy = false;

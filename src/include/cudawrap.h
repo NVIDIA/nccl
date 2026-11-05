@@ -18,13 +18,15 @@
 // Is cuMem API usage enabled
 extern int ncclCuMemEnable();
 extern bool ncclCuMemHostEnable();
+enum ncclCuMemFabricStatus : int {
+  ncclCuMemFabricUnsupported = 0,
+  ncclCuMemFabricUsable,
+  ncclCuMemFabricProbeFailed
+};
+ncclCuMemFabricStatus ncclCuMemFabricProbe(CUdevice dev, bool host = false);
 
 #if CUDART_VERSION >= 11030
 #include <cudaTypedefs.h>
-
-// Handle type used for cuMemCreate()
-extern CUmemAllocationHandleType ncclCuMemHandleType;
-
 #endif
 
 #define CUPFN(symbol) pfn_##symbol

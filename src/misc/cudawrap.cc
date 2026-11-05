@@ -18,10 +18,84 @@
 // This env var (NCCL_CUMEM_ENABLE) toggles cuMem API usage
 NCCL_PARAM(CuMemEnable, "CUMEM_ENABLE", -2);
 NCCL_PARAM(CuMemHostEnable, "CUMEM_HOST_ENABLE", -1);
-// Handle type used for cuMemCreate()
-CUmemAllocationHandleType ncclCuMemHandleType = CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
 
 static int ncclCuMemSupported = 0;
+// Both caches are indexed by CUDA device ordinal, not by NCCL local rank.
+static constexpr int ncclCuMemProbeCacheSize = 144;
+
+static ncclResult_t ncclCuMemFabricProbeImpl(CUdevice dev, bool host, bool* supported) {
+  *supported = false;
+#if CUDART_VERSION >= 11030 && !defined(NCCL_OS_WINDOWS)
+  ncclResult_t ret = ncclSuccess;
+  int flag = 0;
+  CUmemAllocationProp prop = {};
+  CUmemGenericAllocationHandle handle = 0;
+  CUmemGenericAllocationHandle importHandle = 0;
+  CUmemFabricHandle fabricHandle = {};
+  size_t granularity = 0;
+  size_t size = 1;
+
+  if (CUPFN(cuMemExportToShareableHandle) == NULL || CUPFN(cuMemImportFromShareableHandle) == NULL) {
+    INFO(NCCL_INIT, "CUDA FABRIC handle APIs are unavailable");
+    return ncclSuccess;
+  }
+
+  CUCHECKGOTO(cuDeviceGetAttribute(&flag, CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED, dev), ret, exit);
+  if (!flag) {
+    INFO(NCCL_INIT, "CUDA FABRIC handles are not supported on this device");
+    return ncclSuccess;
+  }
+
+  prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+  prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+  prop.location.id = dev;
+#if CUDART_VERSION >= 12020
+  *supported = true;
+  if (host) {
+    prop.location.type = CU_MEM_LOCATION_TYPE_HOST_NUMA;
+    CUCHECKGOTO(cuDeviceGetAttribute(&prop.location.id, CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID, dev), ret, exit);
+    if (prop.location.id < 0) prop.location.id = 0;
+  }
+#else
+  if (host) return ncclSuccess;
+  *supported = true;
+#endif
+  prop.requestedHandleTypes = CU_MEM_HANDLE_TYPE_FABRIC;
+  CUCHECKGOTO(cuMemGetAllocationGranularity(&granularity, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM), ret, exit);
+  ALIGN_SIZE(size, granularity);
+  CUCHECKGOTO(cuMemCreate(&handle, size, &prop, 0), ret, exit);
+  CUCHECKGOTO(cuMemExportToShareableHandle(&fabricHandle, handle, CU_MEM_HANDLE_TYPE_FABRIC, 0), ret, exit);
+  CUCHECKGOTO(cuMemImportFromShareableHandle(&importHandle, &fabricHandle, CU_MEM_HANDLE_TYPE_FABRIC), ret, exit);
+exit:
+  if (importHandle) CUCHECKIGNORE(cuMemRelease(importHandle));
+  if (handle) CUCHECKIGNORE(cuMemRelease(handle));
+  return ret;
+#else
+  (void)dev;
+  (void)host;
+  return ncclSuccess;
+#endif
+}
+
+ncclCuMemFabricStatus ncclCuMemFabricProbe(CUdevice dev, bool host) {
+  if (dev < 0) return ncclCuMemFabricUnsupported;
+  struct ProbeEntry {
+    bool valid;
+    ncclCuMemFabricStatus status;
+  };
+  static std::mutex probeMutex;
+  // Index 0 stores device probe results; index 1 stores host probe results.
+  static ProbeEntry probeResults[2][ncclCuMemProbeCacheSize];
+  std::lock_guard<std::mutex> lock(probeMutex);
+  ProbeEntry* cached = dev < ncclCuMemProbeCacheSize ? &probeResults[host][dev] : nullptr;
+  if (cached && cached->valid) return cached->status;
+  bool supported;
+  ncclResult_t ret = ncclCuMemFabricProbeImpl(dev, host, &supported);
+  ncclCuMemFabricStatus status =
+    !supported ? ncclCuMemFabricUnsupported : (ret == ncclSuccess ? ncclCuMemFabricUsable : ncclCuMemFabricProbeFailed);
+  if (cached && ret == ncclSuccess) *cached = {true, status};
+  return status;
+}
 
 // Determine whether CUMEM & VMM RDMA is supported on this platform
 int ncclIsCuMemSupported() {
@@ -71,9 +145,7 @@ enum ncclCuMemHostState {
   ncclCuMemHostDisabled = 1,
   ncclCuMemHostEnabled = 2
 };
-// This cache is indexed by CUDA device ordinal, not by NCCL local rank.
-static constexpr int ncclCuMemHostProbeCacheSize = 144;
-static int ncclCuMemHostProbeCache[ncclCuMemHostProbeCacheSize] = {};
+static int ncclCuMemHostProbeCache[ncclCuMemProbeCacheSize] = {};
 #endif
 
 // Return whether the CUDA version and NCCL_CUMEM_HOST_ENABLE policy allow
@@ -101,7 +173,7 @@ bool ncclCuMemHostEnable() {
 #else
   int cudaDev;
   if (!CUDASUCCESS(cudaGetDevice(&cudaDev))) return false;
-  if (cudaDev < 0 || cudaDev >= ncclCuMemHostProbeCacheSize) return false;
+  if (cudaDev < 0 || cudaDev >= ncclCuMemProbeCacheSize) return false;
   int state = COMPILER_ATOMIC_LOAD(&ncclCuMemHostProbeCache[cudaDev], std::memory_order_relaxed);
   if (state != ncclCuMemHostUninitialized) return state == ncclCuMemHostEnabled;
   // ret is only used by CHECKGOTO and is not returned.
@@ -124,7 +196,7 @@ bool ncclCuMemHostEnable() {
     if (cpuNumaNodeId < 0) cpuNumaNodeId = 0;
     prop.location.type = CU_MEM_LOCATION_TYPE_HOST_NUMA;
     prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
-    prop.requestedHandleTypes = ncclCuMemHandleType;
+    prop.requestedHandleTypes = CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
     prop.location.id = cpuNumaNodeId;
     CUCHECKGOTO(cuMemGetAllocationGranularity(&granularity, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM), ret, error);
     size = 1;

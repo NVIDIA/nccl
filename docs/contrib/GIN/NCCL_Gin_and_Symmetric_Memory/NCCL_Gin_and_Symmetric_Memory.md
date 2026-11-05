@@ -260,7 +260,7 @@ Step by step: derive CUmemAllocationProp from memHandle → fill msg->type (DEVI
 msg->segmentSize = segmentSize.
 
 * POSIX fd mode: drop memHandle itself in (the receiver fetches the fd through proxy).
-* FABRIC mode: call cuMemExportToShareableHandle(&msg->fabricHandle, memHandle, ncclCuMemHandleType, 0) to export a fabric handle.
+* FABRIC mode: call cuMemExportToShareableHandle(&msg->fabricHandle, memHandle, comm->cuMemHandleType, 0) to export a fabric handle.
 
 Then an LSA-team allgather synchronizes the messages, and every node maps each peer's physical
 segment to the corresponding VA:

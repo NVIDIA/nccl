@@ -81,6 +81,8 @@ NCCL_PARAM(RasDeviceEnable, "RAS_DEVICE_ENABLE", 0);
 extern int64_t ncclParamRasDiagnostics();
 extern int64_t ncclParamDiagnostics();
 extern int64_t ncclParamRasEnable();
+extern int64_t ncclParamMNNVLEnable();
+extern int64_t ncclParamP2pUseCudaMemcpy();
 
 static bool ctaPolicyIsValid(int ctaPolicy) {
   int availCtaPolicies[3] = {NCCL_CTA_POLICY_DEFAULT, NCCL_CTA_POLICY_EFFICIENCY, NCCL_CTA_POLICY_ZERO};
@@ -854,7 +856,7 @@ static const char* mnnvlDegradedBwStr(unsigned int healthMask) {
   }
 }
 
-static ncclResult_t fillInfo(struct ncclComm* comm, struct ncclPeerInfo* info, uint64_t commHash) {
+static ncclResult_t fillInfo(struct ncclComm* comm, struct ncclPeerInfo* info, uint64_t commHash, int p2pLevel) {
   cudaDeviceProp prop;
   info->rank = comm->rank;
   info->cudaDev = comm->cudaDev;
@@ -866,13 +868,11 @@ static ncclResult_t fillInfo(struct ncclComm* comm, struct ncclPeerInfo* info, u
   info->pidHash = getPidHash() + commHash;
   info->cuMemSupport = ncclCuMemEnable();
   info->cuMemHostSupport = info->cuMemSupport && ncclCuMemHostEnable();
-  info->fabricHandleSupport = 0;
+  info->cuMemFabricSupport = ncclCuMemFabricUnsupported;
+  info->cuMemHostFabricSupport = false;
   CUdevice currentDev;
   CUCHECK(cuDeviceGet(&currentDev, comm->cudaDev));
   NCCLCHECK(ncclGpuGetCliqueIds(currentDev, &info->cftUnicastCliqueId, &info->cftMulticastCliqueId));
-  // Ignore the error when CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED is unavailable.
-  (void)CUPFN(cuDeviceGetAttribute(&info->fabricHandleSupport, CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED,
-                                   currentDev));
   CUDACHECK(cudaGetDeviceProperties(&prop, comm->cudaDev));
   info->totalGlobalMem = ROUNDUP(prop.totalGlobalMem, (1ULL << 32));
   NCCLCHECK(ncclCudaDriverVersion(&info->cudaDriverVersion));
@@ -900,6 +900,7 @@ static ncclResult_t fillInfo(struct ncclComm* comm, struct ncclPeerInfo* info, u
   info->cudaCompCap = comm->minCompCap = comm->maxCompCap = comm->compCap;
 
   // MNNVL support
+  bool fabricReady = false;
   {
     // MNNVL: Request the fabric UUID and partition info
     char busId[NVML_DEVICE_PCI_BUS_ID_BUFFER_SIZE];
@@ -919,6 +920,7 @@ static ncclResult_t fillInfo(struct ncclComm* comm, struct ncclPeerInfo* info, u
       }
       memcpy(&uuid0, info->fabricInfo.clusterUuid, sizeof(uuid0));
       memcpy(&uuid1, info->fabricInfo.clusterUuid + sizeof(uuid0), sizeof(uuid1));
+      fabricReady = info->fabricInfo.state == NVML_GPU_FABRIC_STATE_COMPLETED && (uuid0 | uuid1) != 0;
       if (ncclParamMNNVLCliqueId() == -2) {
         nvmlPlatformInfo_t platformInfo = {0};
         NCCLCHECK(ncclNvmlDeviceGetPlatformInfo(nvmlDev, &platformInfo));
@@ -939,6 +941,15 @@ static ncclResult_t fillInfo(struct ncclComm* comm, struct ncclPeerInfo* info, u
              info->fabricInfo.healthMask);
       }
     }
+  }
+  int mnnvlEnable = ncclParamMNNVLEnable();
+  if (info->cuMemSupport && fabricReady && (mnnvlEnable == 1 || (mnnvlEnable != 0 && p2pLevel != 0))) {
+    NOWARN(info->cuMemFabricSupport = ncclCuMemFabricProbe(currentDev), NCCL_INIT);
+  }
+  if (info->cuMemFabricSupport == ncclCuMemFabricUsable && info->cuMemHostSupport && p2pLevel != 0 &&
+      ncclParamP2pUseCudaMemcpy()) {
+    NOWARN(info->cuMemHostFabricSupport = ncclCuMemFabricProbe(currentDev, /*host=*/true) == ncclCuMemFabricUsable,
+           NCCL_INIT);
   }
 
   NCCLCHECK(ncclTopoCheckCrossNicSupport(&info->crossNicSupport));
@@ -1270,7 +1281,8 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
   timers[TIMER_INIT_ALLGATHER] = clockNano();
   // AllGather1 - begin
   NCCLCHECKGOTO(ncclCalloc(&comm->peerInfo, nranks + 1), ret, fail); // Extra rank to represent CollNet root
-  NCCLCHECKGOTO(fillInfo(comm, comm->peerInfo + rank, comm->commHash), ret, fail);
+  NCCLCHECKGOTO(ncclGetUserP2pLevel(&p2pLevel), ret, fail);
+  NCCLCHECKGOTO(fillInfo(comm, comm->peerInfo + rank, comm->commHash, p2pLevel), ret, fail);
   NCCLCHECKGOTO(bootstrapAllGather(comm->bootstrap, comm->peerInfo, sizeof(struct ncclPeerInfo)), ret, fail);
   COMPILER_ATOMIC_STORE(&comm->peerInfoValid, true, std::memory_order_release);
 
@@ -1364,9 +1376,9 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
   timers[TIMER_INIT_ALLGATHER] = clockNano() - timers[TIMER_INIT_ALLGATHER];
 
   // Check for MNNVL support
-  NCCLCHECKGOTO(ncclGetUserP2pLevel(&p2pLevel), ret, fail);
   if ((nNodes > 1 && ncclParamMNNVLEnable() != 0 && p2pLevel != 0) || ncclParamMNNVLEnable() == 1) {
-    NCCLCHECKGOTO(ncclMnnvlCheck(comm), ret, fail);
+    bool sharedMemManager = comm->memManager && parent && comm->memManager == parent->memManager;
+    NCCLCHECKGOTO(ncclMnnvlCheck(comm, sharedMemManager), ret, fail);
   }
 
   do {
@@ -3035,6 +3047,7 @@ static ncclResult_t ncclCommInitRankDev(ncclComm_t* newcomm, int nranks, int nId
   }
 
   NCCLCHECKGOTO(ncclCalloc(&comm, 1), res, fail);
+  comm->cuMemHandleType = CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
   NCCLCHECKGOTO(ncclCalloc(&comm->abortFlag, 1), res, fail);
   NCCLCHECKGOTO(ncclCudaHostCalloc(&comm->abortFlagDev, 1), res, fail);
   NCCLCHECKGOTO(ncclCalloc(&comm->abortFlagRefCount, 1), res, fail);
@@ -3753,12 +3766,14 @@ static ncclResult_t ncclCommInitChildComm(ncclComm_t comm, ncclComm_t* newcomm, 
       !comm->revokedFlag &&
       (isShrink ? (!(flags & NCCL_SHRINK_ABORT) && comm->config.shrinkShare) : comm->config.splitShare);
     if (comm->shareResources) {
+      childComm->cuMemHandleType = comm->cuMemHandleType;
       childComm->abortFlag = comm->abortFlag;
       childComm->abortFlagDev = comm->abortFlagDev;
       childComm->abortFlagRefCount = comm->abortFlagRefCount;
       comm->childAbortFlag = NULL;
       ncclAtomicRefCountIncrement(comm->abortFlagRefCount);
     } else {
+      childComm->cuMemHandleType = CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
       NCCLCHECKGOTO(ncclCalloc(&childComm->abortFlag, 1), res, fail);
       NCCLCHECKGOTO(ncclCudaHostCalloc(&childComm->abortFlagDev, 1), res, fail);
       NCCLCHECKGOTO(ncclCalloc(&childComm->abortFlagRefCount, 1), res, fail);
@@ -3965,6 +3980,7 @@ ncclResult_t ncclCommGrow(ncclComm_t comm, int nRanks, const ncclUniqueId* uniqu
 
   // All ranks allocate a NEW comm structure for the grown communicator
   NCCLCHECKGOTO(ncclCalloc(&newComm, 1), res, fail);
+  newComm->cuMemHandleType = CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
   newComm->startMagic = newComm->endMagic = NCCL_MAGIC;
   for (int i = 0; i < ncclGroupTaskTypeNum; i++) {
     newComm->groupNext[i] = reinterpret_cast<struct ncclComm*>(NCCL_COMM_GROUP_INVALID);

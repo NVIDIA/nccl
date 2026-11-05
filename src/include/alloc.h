@@ -55,10 +55,19 @@ using ncclUniquePtr = std::unique_ptr<T, ncclDeleterFree>;
 template <typename T>
 using ncclUniqueArrayPtr = std::unique_ptr<T[], ncclDeleterFree>;
 
+static inline CUmemAllocationHandleType ncclCuMemHandleTypeForManager(struct ncclMemManager* manager) {
+#if CUDART_VERSION >= 11030
+  return manager ? manager->cuMemHandleType : CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
+#else
+  return (CUmemAllocationHandleType)0;
+#endif
+}
+
 #if CUDART_VERSION >= 12020
 
 static inline ncclResult_t ncclCuMemHostAllocDebug(void** ptr, CUmemGenericAllocationHandle* handlep, size_t size,
-                                                   const char* file, int line, const char* callerFunc) {
+                                                   CUmemAllocationHandleType type, const char* file, int line,
+                                                   const char* callerFunc) {
   ncclResult_t result = ncclSuccess;
   size_t granularity = 0;
   CUdevice currentDev;
@@ -67,7 +76,6 @@ static inline ncclResult_t ncclCuMemHostAllocDebug(void** ptr, CUmemGenericAlloc
   CUmemGenericAllocationHandle handle;
   int cudaDev;
   int cpuNumaNodeId = -1;
-  CUmemAllocationHandleType type = ncclCuMemHandleType;
 
   CUDACHECK(cudaGetDevice(&cudaDev));
   CUCHECK(cuDeviceGet(&currentDev, cudaDev));
@@ -103,8 +111,10 @@ static inline ncclResult_t ncclCuMemHostAllocDebug(void** ptr, CUmemGenericAlloc
               cpuNumaNodeId, cudaDev, granularity);
   return result;
 }
+#define ncclCuMemHostAllocWithType(ptr, handlep, size, type) \
+  ncclCuMemHostAllocDebug((ptr), (handlep), (size), (type), __FILE__, __LINE__, __func__)
 #define ncclCuMemHostAlloc(ptr, handlep, size) \
-  ncclCuMemHostAllocDebug((ptr), (handlep), (size), __FILE__, __LINE__, __func__)
+  ncclCuMemHostAllocWithType((ptr), (handlep), (size), CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR)
 
 static inline ncclResult_t ncclCuMemHostFree(void* ptr) {
   if (ptr == NULL) return ncclSuccess;
@@ -480,8 +490,8 @@ ncclResult_t ncclCudaMallocDebug(T** ptr, size_t nelem, const char* file, int li
   CUDACHECK(cudaThreadExchangeStreamCaptureMode(&mode));
   if (nelem > 0) {
     if (ncclCuMemEnable()) {
-      NCCLCHECKGOTO(ncclCuMemAlloc((void**)ptr, NULL, ncclCuMemHandleType, nelem * ncclSizeOfT<T>(), manager, memType,
-                                   flags),
+      NCCLCHECKGOTO(ncclCuMemAlloc((void**)ptr, NULL, ncclCuMemHandleTypeForManager(manager), nelem * ncclSizeOfT<T>(),
+                                   manager, memType, flags),
                     result, finish);
     } else {
       CUDACHECKGOTO(cudaMalloc(ptr, nelem * ncclSizeOfT<T>()), result, finish);
@@ -510,8 +520,8 @@ ncclResult_t ncclCudaCallocDebug(T** ptr, size_t nelem, const char* file, int li
     cudaStream_t stream;
     CUDACHECKGOTO(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), result, finish);
     if (ncclCuMemEnable()) {
-      NCCLCHECKGOTO(ncclCuMemAlloc((void**)ptr, NULL, ncclCuMemHandleType, nelem * ncclSizeOfT<T>(), manager, memType,
-                                   flags),
+      NCCLCHECKGOTO(ncclCuMemAlloc((void**)ptr, NULL, ncclCuMemHandleTypeForManager(manager), nelem * ncclSizeOfT<T>(),
+                                   manager, memType, flags),
                     result, finish);
     } else {
       CUDACHECKGOTO(cudaMalloc(ptr, nelem * ncclSizeOfT<T>()), result, finish);
@@ -540,8 +550,8 @@ ncclResult_t ncclCudaCallocAsyncDebug(T** ptr, size_t nelem, cudaStream_t stream
   CUDACHECK(cudaThreadExchangeStreamCaptureMode(&mode));
   if (nelem > 0) {
     if (ncclCuMemEnable()) {
-      NCCLCHECKGOTO(ncclCuMemAlloc((void**)ptr, NULL, ncclCuMemHandleType, nelem * ncclSizeOfT<T>(), manager, memType,
-                                   flags),
+      NCCLCHECKGOTO(ncclCuMemAlloc((void**)ptr, NULL, ncclCuMemHandleTypeForManager(manager), nelem * ncclSizeOfT<T>(),
+                                   manager, memType, flags),
                     result, finish);
     } else {
       CUDACHECKGOTO(cudaMalloc(ptr, nelem * ncclSizeOfT<T>()), result, finish);

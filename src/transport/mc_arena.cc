@@ -33,7 +33,7 @@ ncclResult_t ncclMcArenaInit(struct ncclComm* comm, struct ncclMcArena* arena,
   prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
   prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
   prop.location.id = comm->cudaDev;
-  prop.requestedHandleTypes = ncclCuMemHandleType;
+  prop.requestedHandleTypes = comm->cuMemHandleType;
   CUCHECK(cuMemGetAllocationGranularity(&arena->ucGranularity, &prop, CU_MEM_ALLOC_GRANULARITY_RECOMMENDED));
 
   ncclSpaceConstruct(&arena->space);

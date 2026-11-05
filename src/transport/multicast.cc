@@ -19,7 +19,7 @@
 
 static ncclResult_t mcCreate(struct ncclComm* comm, CUmulticastObjectProp* prop, int rank, unsigned int nranks,
                              CUmemGenericAllocationHandle* mcHandle, char* shareableHandle) {
-  CUmemAllocationHandleType type = ncclCuMemHandleType;
+  CUmemAllocationHandleType type = comm->cuMemHandleType;
   size_t size = prop->size;
 
   // Create a Multicast group
@@ -28,7 +28,7 @@ static ncclResult_t mcCreate(struct ncclComm* comm, CUmulticastObjectProp* prop,
 
   if (type == CU_MEM_HANDLE_TYPE_FABRIC) {
     // Get a handle to pass to other ranks
-    CUCHECK(cuMemExportToShareableHandle(shareableHandle, *mcHandle, ncclCuMemHandleType, 0));
+    CUCHECK(cuMemExportToShareableHandle(shareableHandle, *mcHandle, comm->cuMemHandleType, 0));
   } else {
     memcpy(shareableHandle, mcHandle, sizeof(CUmemGenericAllocationHandle));
   }
@@ -40,7 +40,7 @@ static ncclResult_t mcCreate(struct ncclComm* comm, CUmulticastObjectProp* prop,
 
 static ncclResult_t mcImport(struct ncclComm* comm, char* shareableHandle, int rank,
                              CUmemGenericAllocationHandle* mcHandle) {
-  CUmemAllocationHandleType type = ncclCuMemHandleType;
+  CUmemAllocationHandleType type = comm->cuMemHandleType;
   ncclIpcFd fd = NCCL_INVALID_IPC_FD;
   ncclResult_t ret = ncclSuccess;
   INFO(NCCL_NVLS, "NVLS importing shareableHandle %p from rank %d", shareableHandle, rank);
@@ -93,7 +93,7 @@ ncclResult_t ncclMcGroupBuildPartitions(struct ncclComm* comm, const struct nccl
   *outGroup = NULL;
 
   mcprop.numDevices = ranks->nRanks;
-  mcprop.handleTypes = ncclCuMemHandleType;
+  mcprop.handleTypes = comm->cuMemHandleType;
   mcprop.flags = 0;
   mcprop.size = 0;
   for (int i = 0; i < nRequests; i++) mcprop.size += requests[i].size;

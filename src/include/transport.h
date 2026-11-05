@@ -12,6 +12,7 @@
 #include "graph.h"
 #include "nvmlwrap.h"
 #include "core.h"
+#include "cudawrap.h"
 #include "multicast.h"
 #include "nvls_ub.h"
 
@@ -59,7 +60,7 @@ struct ncclPeerInfo {
   size_t totalGlobalMem;
   // MNNVL support
   nvmlGpuFabricInfoV_t fabricInfo;
-  int fabricHandleSupport;
+  ncclCuMemFabricStatus cuMemFabricSupport;
   int cuMemSupport;
   int version;
   uint64_t supportedGinTypeBitMask;
@@ -75,6 +76,7 @@ struct ncclPeerInfo {
   bool cuMemHostSupport;
   uint32_t cftUnicastCliqueId;
   uint32_t cftMulticastCliqueId;
+  bool cuMemHostFabricSupport;
 };
 
 #define CONNECT_SIZE 256

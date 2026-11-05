@@ -327,7 +327,7 @@ static ncclResult_t nvlsAllocBindUc(struct ncclComm* comm, const struct ncclMcPa
   ucprop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
   ucprop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
   ucprop.location.id = comm->cudaDev;
-  ucprop.requestedHandleTypes = ncclCuMemHandleType;
+  ucprop.requestedHandleTypes = comm->cuMemHandleType;
   CUCHECKGOTO(cuMemGetAllocationGranularity(&ucgran, &ucprop, CU_MEM_ALLOC_GRANULARITY_RECOMMENDED), ret, fail);
   ALIGN_SIZE(ucsize, ucgran);
   // Map a VA for UC memory with MC alignment and size
@@ -339,7 +339,7 @@ static ncclResult_t nvlsAllocBindUc(struct ncclComm* comm, const struct ncclMcPa
   CUCHECKGOTO(cuMemSetAccess((CUdeviceptr)ucptr, ucsize, &comm->nvlsResources->accessDesc, 1), ret, fail3);
   NCCLCHECKGOTO(ncclCudaMemsetSync(ucptr, 0, ucsize, stream), ret, fail3);
   // Retain NVLS backing during MEM; its multicast lifecycle remains separate.
-  NCCLCHECKGOTO(ncclMemTrack(comm->memManager, ucptr, ucsize, ucHandle, ncclCuMemHandleType, ncclMemOffload,
+  NCCLCHECKGOTO(ncclMemTrack(comm->memManager, ucptr, ucsize, ucHandle, comm->cuMemHandleType, ncclMemOffload,
                              ncclMemPersistHint),
                 ret, fail3);
 

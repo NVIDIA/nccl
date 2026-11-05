@@ -263,7 +263,7 @@ ncclResult_t ncclDevrInitOnce(struct ncclComm* comm) {
   CUmemAllocationProp memProp = {};
   memProp.type = CU_MEM_ALLOCATION_TYPE_PINNED;
   memProp.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-  memProp.requestedHandleTypes = ncclCuMemHandleType;
+  memProp.requestedHandleTypes = comm->cuMemHandleType;
   memProp.location.id = comm->cudaDev;
   CUCHECKGOTO(cuMemGetAllocationGranularity(&devr->granularity, &memProp, CU_MEM_ALLOC_GRANULARITY_RECOMMENDED), ret,
               fail_lsaRankList);
@@ -373,10 +373,10 @@ static ncclResult_t symMemoryExportSegmentHandle(struct ncclComm* comm, symLsaMe
   CUCHECKGOTO(cuMemGetAllocationPropertiesFromHandle(&prop, memHandle), ret, fail);
   msg->type = prop.location.type;
   msg->segmentSize = segmentSize;
-  if (ncclCuMemHandleType == CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR) {
+  if (comm->cuMemHandleType == CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR) {
     msg->memHandle = memHandle;
   } else {
-    CUCHECKGOTO(cuMemExportToShareableHandle(&msg->fabricHandle, memHandle, ncclCuMemHandleType, 0), ret, fail);
+    CUCHECKGOTO(cuMemExportToShareableHandle(&msg->fabricHandle, memHandle, comm->cuMemHandleType, 0), ret, fail);
   }
 fail:
   return ret;
@@ -408,17 +408,17 @@ static ncclResult_t symMemoryImportAndMapSegmentHandle(struct ncclComm* comm, in
   if (reuseLocal) {
     impHandle = memHandle;
   } else {
-    if (ncclCuMemHandleType == CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR) {
+    if (comm->cuMemHandleType == CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR) {
       NCCLCHECKGOTO(ncclProxyClientGetFdBlocking(comm, comm->devrState.lsaDomainRankList[r], msg, &fd), ret, fail);
       CUCHECKGOTO(cuMemImportFromShareableHandle(&impHandle, reinterpret_cast<void*>((uintptr_t)fd),
-                                                 ncclCuMemHandleType),
+                                                 comm->cuMemHandleType),
                   ret, fail);
       imported = true;
       ncclIpcFd importedFd = fd;
       fd = NCCL_INVALID_IPC_FD;
       SYSCHECKGOTO(ncclIpcFdClose(importedFd), "close", ret, fail);
     } else {
-      CUCHECKGOTO(cuMemImportFromShareableHandle(&impHandle, (void*)&msg->fabricHandle, ncclCuMemHandleType), ret,
+      CUCHECKGOTO(cuMemImportFromShareableHandle(&impHandle, (void*)&msg->fabricHandle, comm->cuMemHandleType), ret,
                   fail);
       imported = true;
     }
@@ -2082,7 +2082,7 @@ ncclResult_t ncclDevrCommCreateInternal(struct ncclComm* comm, struct ncclDevCom
   } else {
     // Give the memory manager a primary mapping independent of the LSA aliases.
     // Owned device resources remain in place for MEM and CUDA Checkpoint.
-    NCCLCHECKGOTO(ncclCuMemAlloc(&resourceBacking, nullptr, ncclCuMemHandleType, bufSizeTotal, comm->memManager,
+    NCCLCHECKGOTO(ncclCuMemAlloc(&resourceBacking, nullptr, comm->cuMemHandleType, bufSizeTotal, comm->memManager,
                                  ncclMemOffload, ncclMemPersistHint),
                   ret, fail_stream_mem);
     CUCHECKGOTO(cuMemRetainAllocationHandle(&memHandle, resourceBacking), ret, fail_stream_mem);

@@ -120,8 +120,8 @@ static int ncclDiagP2pHandleType(struct ncclComm* comm, int srcRank, int dstRank
   if (ncclDiagP2pSameProcess(comm, srcRank, dstRank)) return ncclDiagP2pHandleDirect;
   if (!ncclCuMemEnable()) return ncclDiagP2pHandleLegacyIpc;
 #if CUDART_VERSION >= 11030
-  if (ncclCuMemHandleType == CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR) return ncclDiagP2pHandleCuMemPosixFd;
-  if (ncclCuMemHandleType == CU_MEM_HANDLE_TYPE_FABRIC) return ncclDiagP2pHandleCuMemFabric;
+  if (comm->cuMemHandleType == CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR) return ncclDiagP2pHandleCuMemPosixFd;
+  if (comm->cuMemHandleType == CU_MEM_HANDLE_TYPE_FABRIC) return ncclDiagP2pHandleCuMemFabric;
 #endif
   return ncclDiagP2pHandleCuMemOther;
 }
@@ -701,9 +701,9 @@ setup_complete:
   memDescs[p2pRank].bytes = inPeerCount == 0 ? 0 : localBytes;
   if (inPeerCount > 0 && cudaUsable && stream != nullptr) {
     // A single owner-held reference is shared by all same-process mappings.
-    ncclResult_t allocRet =
-      ncclP2pAllocateShareableBuffer(localBytes, needsLocalHandle ? 1 : 0, &memDescs[p2pRank].ipcDesc,
-                                     (void**)&localSlots, -1, comm->memManager, ncclMemScratch, ncclMemNoFlags);
+    ncclResult_t allocRet = ncclP2pAllocateShareableBuffer(localBytes, comm->cuMemHandleType, needsLocalHandle ? 1 : 0,
+                                                           &memDescs[p2pRank].ipcDesc, (void**)&localSlots, -1,
+                                                           comm->memManager, ncclMemScratch, ncclMemNoFlags);
     if (ncclDiagP2pNcclSuccess(allocRet, "allocate local slots")) {
       localHandleRetained = needsLocalHandle;
       ncclResult_t ranksAllocRet =

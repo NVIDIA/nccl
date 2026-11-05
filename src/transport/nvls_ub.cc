@@ -136,7 +136,7 @@ static bool ubRegistrationBindable(struct ncclComm* comm, const void* buff, cons
   if (CUPFN(cuPointerGetAttribute((void*)&handleTypes, CU_POINTER_ATTRIBUTE_ALLOWED_HANDLE_TYPES, (CUdeviceptr)buff)) !=
       CUDA_SUCCESS)
     return false;
-  if ((handleTypes & ncclCuMemHandleType) == 0) return false;
+  if ((handleTypes & comm->cuMemHandleType) == 0) return false;
   if (reg->begAddr % ubRangeAlignment(arena) != 0) return false;
   // The bind covers the UC-rounded extent, so backing must exist up to the rounding,
   // which an allocation created at a finer granularity can lack.

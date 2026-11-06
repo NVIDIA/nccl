@@ -310,9 +310,12 @@ static ncclResult_t tuningComputeForMask(struct ncclTuningInput_t* const input,
       node = tunings.head;
       int nMaxChannels = 0;
       size_t nBytes = ncclTuningGeneralBytes(input);
+      // Consumed by this call, so retries and fallbacks reusing the input don't let the tuner use OOB collectives.
+      int oobAllowed = input->tunerOobAllowed;
+      input->tunerOobAllowed = 0;
       NCCLCHECKGOTO(input->comm->tuner->getCollInfo(input->comm->tunerContext, input->func, nBytes, input->numPipeOps,
                                                     (float**)generalTable, NCCL_NUM_ALGORITHMS, NCCL_NUM_PROTOCOLS,
-                                                    input->regBuff, /*oobAllowed=*/0, &nMaxChannels),
+                                                    input->regBuff, oobAllowed, &nMaxChannels),
                     ret, exit);
       while (node != nullptr) {
         struct ncclTuningResult_t& tuning = node->result;
@@ -393,6 +396,7 @@ static ncclResult_t tuningComputeForMask(struct ncclTuningInput_t* const input,
         bestNonSymkInput.tuningMask = NCCL_TUNING_MASK_GENERAL_KERNELS;
         bestNonSymkInput.algSelection = 0;
         bestNonSymkInput.forceAlgSelection = 0;
+        bestNonSymkInput.tunerOobAllowed = 0;
 
         NOWARN(ncclTuningCompute(&bestNonSymkInput, &bestNonSymkTuning), NCCL_TUNING);
 
@@ -481,12 +485,15 @@ ncclResult_t ncclTuningCompute(struct ncclTuningInput_t* const input, struct ncc
     narrowed.tuningMask &= selection;
     ncclResult_t ret;
     NOWARN(ret = tuningComputeForMask(&narrowed, result), NCCL_TUNING);
+    input->tunerOobAllowed = narrowed.tunerOobAllowed;
     if (ret == ncclSuccess) return ncclSuccess;
   }
 
   struct ncclTuningInput_t automatic = *input;
   automatic.forceAlgSelection = 0;
-  NCCLCHECK(tuningComputeForMask(&automatic, result));
+  ncclResult_t ret = tuningComputeForMask(&automatic, result);
+  input->tunerOobAllowed = automatic.tunerOobAllowed;
+  NCCLCHECK(ret);
   if (input->forceAlgSelection) {
     WARN("algSelection: no algorithm in the selected set is available for %s", ncclFuncToString(input->func));
     return ncclInvalidArgument;

@@ -130,6 +130,10 @@ struct ncclTuningInput_t {
   int CTAPolicy;   // resolved effective CTAPolicy (per-call)
   int chunkSteps;
   int sliceSteps;
+  // 1 when every rank of the communicator makes this tuning request, in the same order, so the tuner plugin may
+  // use OOB collectives in getCollInfo. Only the first getCollInfo call of the request gets it: retries and
+  // fallbacks may not happen on every rank. Callers set it only when they guarantee it.
+  int tunerOobAllowed;
 };
 
 struct ncclTuningContext_t {

@@ -27,6 +27,7 @@
 #define NCCL_TUNER_OOB_TAG_BASE (1 << 26)
 
 struct ncclTunerOobContext {
+  ncclOob_t view; // What the tuner gets; stable for the lifetime of the context
   void* bootstrap; // NULL for single-rank communicators
   int rank;
   int nRanks;
@@ -177,11 +178,23 @@ ncclResult_t ncclTunerOobRecv(void* context, int peer, int tag, void* data, int 
   return ncclSuccess;
 }
 
+static const ncclOobOps_t tunerOobOps = {
+  /*size=*/sizeof(ncclOobOps_t),
+  /*version=*/NCCL_OOB_OPS_VERSION,
+  /*allgather=*/ncclTunerOobAllGather,
+  /*send=*/ncclTunerOobSend,
+  /*recv=*/ncclTunerOobRecv,
+  /*barrier=*/ncclTunerOobBarrier,
+  /*broadcast=*/ncclTunerOobBroadcast,
+};
+
 ncclResult_t ncclTunerOobCreate(struct ncclComm* comm) {
   ncclResult_t ret = ncclSuccess;
   struct ncclTunerOobContext* ctx = NULL;
   if (comm->tunerOob != NULL) return ncclSuccess;
   NEW_NOTHROW(ctx, ncclTunerOobContext);
+  ctx->view.ops = &tunerOobOps;
+  ctx->view.context = ctx;
   ctx->rank = comm->rank;
   ctx->nRanks = comm->nRanks;
   ctx->abortFlag = &comm->tunerOobAbortFlag;
@@ -198,6 +211,10 @@ ncclResult_t ncclTunerOobCreate(struct ncclComm* comm) {
   INFO(NCCL_INIT | NCCL_TUNING, "TUNER/OOB: comm %p rank %d nRanks %d - tuner OOB collectives ready", comm, comm->rank,
        comm->nRanks);
   return ncclSuccess;
+}
+
+const ncclOob_t* ncclTunerOobGet(struct ncclComm* comm) {
+  return comm->tunerOob ? &comm->tunerOob->view : NULL;
 }
 
 void ncclTunerOobAbort(struct ncclComm* comm) {

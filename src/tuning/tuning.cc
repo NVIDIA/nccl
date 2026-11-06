@@ -50,8 +50,11 @@ ncclResult_t ncclTuningInit(struct ncclComm* comm) {
 
   NCCLCHECKGOTO(ncclTunerPluginLoad(comm), ret, fail);
   if (comm->tuner) {
-    NCCLCHECKGOTO(comm->tuner->init(&comm->tunerContext, comm->commHash, comm->nRanks, comm->nNodes, ncclDebugLog,
-                                    &comm->nvlDomainInfo, &comm->tuningContext.tuningConstants),
+    // Only tuners implementing the OOB-aware API get OOB collectives.
+    if (comm->tunerOobCapable) NCCLCHECKGOTO(ncclTunerOobCreate(comm), ret, fail);
+    NCCLCHECKGOTO(comm->tuner->init(&comm->tunerContext, comm->commHash, comm->rank, comm->nRanks, comm->nNodes,
+                                    ncclDebugLog, ncclTunerOobGet(comm), &comm->nvlDomainInfo,
+                                    &comm->tuningContext.tuningConstants),
                   ret, fail);
   }
 
@@ -115,9 +118,13 @@ ncclResult_t ncclTuningFinalize(struct ncclComm* comm) {
   ncclResult_t ret = ncclSuccess;
   NCCLCHECKGOTO(ncclTuningCostModelFinalize(comm), ret, fail);
   if (comm->tuner != NULL) {
+    // Make pending and future OOB operations fail, so that the tuner can join the threads using them.
+    ncclTunerOobAbort(comm);
     NCCLCHECKGOTO(comm->tuner->finalize(comm->tunerContext), ret, fail);
     NCCLCHECKGOTO(ncclTunerPluginUnload(comm), ret, fail);
   }
+  // The tuner no longer uses the OOB collectives.
+  NCCLCHECKGOTO(ncclTunerOobDestroy(comm), ret, fail);
 exit:
   return ret;
 fail:
@@ -305,7 +312,7 @@ static ncclResult_t tuningComputeForMask(struct ncclTuningInput_t* const input,
       size_t nBytes = ncclTuningGeneralBytes(input);
       NCCLCHECKGOTO(input->comm->tuner->getCollInfo(input->comm->tunerContext, input->func, nBytes, input->numPipeOps,
                                                     (float**)generalTable, NCCL_NUM_ALGORITHMS, NCCL_NUM_PROTOCOLS,
-                                                    input->regBuff, &nMaxChannels),
+                                                    input->regBuff, /*oobAllowed=*/0, &nMaxChannels),
                     ret, exit);
       while (node != nullptr) {
         struct ncclTuningResult_t& tuning = node->result;

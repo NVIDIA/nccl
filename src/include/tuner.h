@@ -26,6 +26,8 @@ ncclResult_t ncclTunerPluginUnload(struct ncclComm* comm);
 // can be used concurrently with NCCL's own bootstrap traffic. Operations on one context are serialized, except send.
 // Collective call: creates comm->tunerOob, using comm->bootstrap to exchange the connection information.
 ncclResult_t ncclTunerOobCreate(struct ncclComm* comm);
+// The OOB view handed to the tuner, or NULL if comm->tunerOob was not created.
+const ncclOob_t* ncclTunerOobGet(struct ncclComm* comm);
 // Makes every pending and future operation on comm->tunerOob fail. Idempotent and safe from any thread.
 void ncclTunerOobAbort(struct ncclComm* comm);
 // Releases comm->tunerOob. The tuner must not use it anymore.

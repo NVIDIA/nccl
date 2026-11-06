@@ -14,15 +14,23 @@
 static ncclTuner_v4_t* ncclTuner_v4;
 static ncclTuner_t ncclTuner;
 
+static ncclResult_t ncclTuner_getCollInfo(void* context, ncclFunc_t collType, size_t nBytes, int numPipeOps,
+                                          float** collCostTable, int numAlgo, int numProto, int regBuff,
+                                          int oobAllowed __attribute__((unused)), int* nChannels) {
+  NCCLCHECK(ncclTuner_v4->getCollInfo(context, collType, nBytes, numPipeOps, collCostTable, numAlgo, numProto, regBuff,
+                                      nChannels));
+  return ncclSuccess;
+}
+
 static ncclResult_t ncclTuner_finalize(void* ctx) {
   return ncclTuner_v4->destroy(ctx);
 }
 
-static ncclResult_t ncclTuner_init(void** context, uint64_t commId, size_t nRanks, size_t nNodes,
-                                   ncclDebugLogger_t logfn, ncclNvlDomainInfo_v5_t* nvlDomainInfo,
-                                   ncclTunerConstants_t* /*constants*/) {
+static ncclResult_t ncclTuner_init(void** context, uint64_t commId, size_t /*rank*/, size_t nRanks, size_t nNodes,
+                                   ncclDebugLogger_t logfn, const ncclOob_t* /*oob*/,
+                                   ncclNvlDomainInfo_t* nvlDomainInfo, ncclTunerConstants_t* /*constants*/) {
   NCCLCHECK(ncclTuner_v4->init(nRanks, nNodes, logfn, context));
-  ncclTuner.getCollInfo = ncclTuner_v4->getCollInfo;
+  ncclTuner.getCollInfo = ncclTuner_getCollInfo;
   ncclTuner.getChunkSize = NULL;
   ncclTuner.finalize = ncclTuner_finalize;
   return ncclSuccess;

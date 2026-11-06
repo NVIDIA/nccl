@@ -861,6 +861,68 @@ int test_tuner_constants() {
   TEST_PASS();
 }
 
+// Mock OOB for a 2-rank communicator in which the test plays rank 0. The allgather fills the other rank's entry
+// with a copy of rank 0's, or with a different value when mock_oob_mismatch is set.
+static int mock_oob_mismatch = 0;
+static int mock_oob_allgathers = 0;
+
+static ncclResult_t mock_oob_allgather(void* context, const int* ranks, int rank, int nranks, void* allData, int size) {
+  (void)context;
+  (void)ranks;
+  mock_oob_allgathers++;
+  char* data = (char*)allData;
+  for (int r = 0; r < nranks; r++) {
+    if (r == rank) continue;
+    memcpy(data + r * size, data + rank * size, size);
+    if (mock_oob_mismatch) data[r * size] ^= 1;
+  }
+  return ncclSuccess;
+}
+
+static const ncclOobOps_v8_t mock_oob_ops = {
+  .size = sizeof(ncclOobOps_v8_t),
+  .version = NCCL_OOB_OPS_VERSION_V8,
+  .allgather = mock_oob_allgather,
+};
+static const ncclOob_v8_t mock_oob = {.ops = &mock_oob_ops, .context = NULL};
+
+static int run_v8_config_check(int mismatch) {
+  const char* test_config = "allreduce,0,65536,tree,simple,8,-1,-1,-1,-1\n";
+  create_test_config("test_oob.conf", test_config);
+  setenv("NCCL_TUNER_CONFIG_FILE", "test_oob.conf", 1);
+  mock_oob_mismatch = mismatch;
+  mock_oob_allgathers = 0;
+
+  void* context = NULL;
+  ncclResult_t result = pluginInit_v8(&context, 0, /*rank=*/0, /*nRanks=*/2, 1, mock_logger, &mock_oob, NULL, NULL);
+  unlink("test_oob.conf");
+  unsetenv("NCCL_TUNER_CONFIG_FILE");
+  if (result != ncclSuccess || mock_oob_allgathers != 1) return -1;
+
+  float cost_table[NCCL_NUM_ALGORITHMS][NCCL_NUM_PROTOCOLS];
+  for (int i = 0; i < NCCL_NUM_ALGORITHMS; i++) {
+    for (int j = 0; j < NCCL_NUM_PROTOCOLS; j++) cost_table[i][j] = 1.0;
+  }
+  int nChannels = 0;
+  result = pluginGetCollInfo_v8(context, ncclFuncAllReduce, 32768, 1, (float**)cost_table, NCCL_NUM_ALGORITHMS,
+                                NCCL_NUM_PROTOCOLS, 0, /*oobAllowed=*/1, &nChannels);
+  int applied = cost_table[NCCL_ALGO_TREE][NCCL_PROTO_SIMPLE] == 0.0 && nChannels == 8;
+  pluginFinalize(context);
+  return result == ncclSuccess ? applied : -1;
+}
+
+// Test: v8 init checks across ranks that the configurations are the same
+int test_v8_config_consistent() {
+  TEST_ASSERT(run_v8_config_check(/*mismatch=*/0) == 1, "Configuration should apply when all ranks have it");
+  TEST_PASS();
+}
+
+// Test: when ranks loaded different configurations, all of them ignore their configuration
+int test_v8_config_mismatch() {
+  TEST_ASSERT(run_v8_config_check(/*mismatch=*/1) == 0, "Configuration should be ignored when ranks differ");
+  TEST_PASS();
+}
+
 // Test runner function pointer type
 typedef int (*TestFunction)(void);
 
@@ -888,6 +950,8 @@ TestCase test_cases[] = {
   {"empty-config", test_empty_config, "Empty configuration file handling"},
   {"nvl-domain", test_nvl_domain_info, "NVL domain info handling"},
   {"constants", test_tuner_constants, "Tuner constants initialization"},
+  {"v8-config-consistent", test_v8_config_consistent, "V8 configuration check, same configuration on all ranks"},
+  {"v8-config-mismatch", test_v8_config_mismatch, "V8 configuration check, different configurations"},
   {NULL, NULL, NULL} // End marker
 };
 

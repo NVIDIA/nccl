@@ -24,6 +24,7 @@ ncclResult_t buildMlx5dvSymbols(struct ncclMlx5dvSymbols* mlx5dvSymbols) {
   ASSIGN_SYM(mlx5dvSymbols, mlx5dv_devx_obj_create, mlx5dv_internal_devx_obj_create);
   ASSIGN_SYM(mlx5dvSymbols, mlx5dv_devx_obj_query, mlx5dv_internal_devx_obj_query);
   ASSIGN_SYM(mlx5dvSymbols, mlx5dv_devx_obj_destroy, mlx5dv_internal_devx_obj_destroy);
+  ASSIGN_SYM(mlx5dvSymbols, mlx5dv_devx_qp_query, mlx5dv_internal_devx_qp_query);
   return ncclSuccess;
 }
 
@@ -86,6 +87,8 @@ ncclResult_t buildMlx5dvSymbols(struct ncclMlx5dvSymbols* mlx5dvSymbols) {
   LOAD_SYM_VERSION(mlx5dvhandle, "mlx5dv_devx_obj_query", mlx5dvSymbols->mlx5dv_internal_devx_obj_query, "MLX5_1.7");
   LOAD_SYM_VERSION(mlx5dvhandle, "mlx5dv_devx_obj_destroy", mlx5dvSymbols->mlx5dv_internal_devx_obj_destroy,
                    "MLX5_1.7");
+  // mlx5dv_devx_qp_query is versioned at MLX5_1.8
+  LOAD_SYM_VERSION(mlx5dvhandle, "mlx5dv_devx_qp_query", mlx5dvSymbols->mlx5dv_internal_devx_qp_query, "MLX5_1.8");
 
   return ncclSuccess;
 
@@ -98,6 +101,7 @@ teardown:
   mlx5dvSymbols->mlx5dv_internal_devx_obj_create = NULL;
   mlx5dvSymbols->mlx5dv_internal_devx_obj_query = NULL;
   mlx5dvSymbols->mlx5dv_internal_devx_obj_destroy = NULL;
+  mlx5dvSymbols->mlx5dv_internal_devx_qp_query = NULL;
 
   if (mlx5dvhandle != NULL) dlclose(mlx5dvhandle);
   return ncclSystemError;

@@ -32,6 +32,7 @@ struct ncclMlx5dvSymbols {
   int (*mlx5dv_internal_devx_obj_query)(struct mlx5dv_devx_obj* obj, const void* in, size_t inlen, void* out,
                                         size_t outlen);
   int (*mlx5dv_internal_devx_obj_destroy)(struct mlx5dv_devx_obj* obj);
+  int (*mlx5dv_internal_devx_qp_query)(struct ibv_qp* qp, const void* in, size_t inlen, void* out, size_t outlen);
 };
 
 /* Constructs MLX5 direct verbs symbols per rdma-core linking or dynamic loading mode */

@@ -10,6 +10,7 @@ This example plugin shows a practical example of a CSV file-based tuning approac
 - **Optional Channels Configuration**: Set specific channel counts or use -1 to keep NCCL's default
 - **Environment Variable Support**: Specify config file location via `NCCL_TUNER_CONFIG_FILE`
 - **Fallback Behavior**: Gracefully handles missing config files and invalid entries
+- **Cross-rank Consistency Check**: With NCCL versions supporting tuner API v8, ranks compare the configurations they loaded using the OOB collectives NCCL provides to the tuner, and all ignore them if they differ
 
 ## Building
 
@@ -161,3 +162,4 @@ When channels is set to `-1`, NCCL's default channel selection logic is preserve
 4. **No effect on performance**: Check that NCCL is actually using the tuner plugin with `NCCL_DEBUG=INFO`
 5. **Topology mismatch**: Verify that nNodes and nRanks match your actual setup, or use -1 for wildcards
 6. **CSV parsing errors**: Ensure no spaces after commas, or quote fields containing spaces
+7. **Configurations ignored on all ranks**: A warning reports that ranks loaded different tuning configurations. Every rank reads `NCCL_TUNER_CONFIG_FILE` on its own: make sure all ranks of a communicator read the same file content, since mismatched decisions across ranks would make collectives hang

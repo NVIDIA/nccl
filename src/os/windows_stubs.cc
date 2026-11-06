@@ -524,6 +524,10 @@ ncclResult_t ncclTunerPluginUnload(struct ncclComm* comm) {
   return ncclSuccess;
 }
 
+void ncclTunerOobAbort(struct ncclComm* comm) {
+  (void)comm;
+}
+
 /* --------------------------------------------------------------------------
  * GIN (Linux-only) stubs
  * -------------------------------------------------------------------------- */

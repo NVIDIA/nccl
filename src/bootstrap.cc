@@ -552,9 +552,9 @@ struct bootstrapState {
 #define STATE_LISTEN(s, f) (s->listen.f)
 
 // helper functions
-static ncclResult_t createListenSocket(struct ncclComm* comm, uint64_t magic, struct ncclSocket* socket,
+static ncclResult_t createListenSocket(volatile uint32_t* abortFlag, uint64_t magic, struct ncclSocket* socket,
                                        union ncclSocketAddress* addr, ncclSocketType type) {
-  NCCLCHECK(ncclSocketInit(socket, &bootstrapNetIfAddr, magic, type, comm->abortFlag));
+  NCCLCHECK(ncclSocketInit(socket, &bootstrapNetIfAddr, magic, type, abortFlag));
   NCCLCHECK(ncclSocketListen(socket));
   NCCLCHECK(ncclSocketGetAddr(socket, addr));
   return ncclSuccess;
@@ -735,7 +735,7 @@ static ncclResult_t ringAllInfo(struct ncclComm* comm, struct bootstrapState* st
 
 exit:
   free(ringData);
-  return ncclSuccess;
+  return res;
 }
 
 static ncclResult_t sendToRoot(struct ncclBootstrapHandle* handle, struct ncclComm* comm, struct extInfo* info) {
@@ -808,7 +808,7 @@ ncclResult_t bootstrapInit(int nHandles, void* handles, struct ncclComm* comm, s
     memcpy(info.connectInfo.handle, STATE_LISTEN(state, net.handle), NCCL_NET_HANDLE_MAXSIZE);
   } else {
     // create socket for ring neightbor to contact mee
-    NCCLCHECK(createListenSocket(comm, comm->magic, &STATE_LISTEN(state, socket), &info.connectInfo.addr,
+    NCCLCHECK(createListenSocket(comm->abortFlag, comm->magic, &STATE_LISTEN(state, socket), &info.connectInfo.addr,
                                  ncclSocketTypeBootstrap));
   }
   // Create socket for root to contact me using the root's magic
@@ -829,7 +829,7 @@ ncclResult_t bootstrapInit(int nHandles, void* handles, struct ncclComm* comm, s
   }
   int curr_root = rootIdFromRank(rank, nranks, nHandles, offset);
   if (curr_root >= 0) {
-    NCCLCHECK(createListenSocket(comm, BOOTSTRAP_HANDLE(handles, curr_root)->magic, &listenSockRoot,
+    NCCLCHECK(createListenSocket(comm->abortFlag, BOOTSTRAP_HANDLE(handles, curr_root)->magic, &listenSockRoot,
                                  &info.listenRootAddress, ncclSocketTypeBootstrap));
   }
   BOOTSTRAP_PROF_CLOSE(timers[BOOTSTRAP_INIT_TIME_CREATE]);
@@ -901,7 +901,7 @@ ncclResult_t bootstrapInit(int nHandles, void* handles, struct ncclComm* comm, s
   // in case of failure, those resources will be free'd when calling bootstrapDestroy, so we can return immediatly
   NCCLCHECK(ncclCalloc(&state->peerProxyAddresses, nranks));
   NCCLCHECK(ncclCalloc(&proxySocket, 1));
-  NCCLCHECKGOTO(createListenSocket(comm, comm->magic, proxySocket, state->peerProxyAddresses + rank,
+  NCCLCHECKGOTO(createListenSocket(comm->abortFlag, comm->magic, proxySocket, state->peerProxyAddresses + rank,
                                    ncclSocketTypeProxy),
                 result, fail);
 
@@ -910,7 +910,7 @@ ncclResult_t bootstrapInit(int nHandles, void* handles, struct ncclComm* comm, s
 
   // create a socket for others to reach out (P2P)
   union ncclSocketAddress peerSocketAddress;
-  NCCLCHECKGOTO(createListenSocket(comm, comm->magic, &STATE_LISTEN(state, peerSocket), &peerSocketAddress,
+  NCCLCHECKGOTO(createListenSocket(comm->abortFlag, comm->magic, &STATE_LISTEN(state, peerSocket), &peerSocketAddress,
                                    ncclSocketTypeBootstrap),
                 result, fail);
   NCCLCHECKGOTO(ncclCalloc(&state->peerP2pAddresses, nranks), result, fail);
@@ -971,26 +971,30 @@ fail:
   goto exit;
 }
 
-ncclResult_t bootstrapSplit(uint64_t magic, struct ncclComm* comm, struct ncclComm* parent, int color, int key,
-                            int* parentRanks) {
+// Build a bootstrap state connecting the ranks of comm. The connection information is exchanged over parentState,
+// in which rank i of comm is parentRanks[i]. comm is not modified. When peerProxy and peerUDS are not NULL, their
+// local entries are shared in the same allgather as the P2P addresses.
+// *outState is set as soon as the state is allocated, so the caller owns it (and closes it) even on failure.
+static ncclResult_t bootstrapSplitState(uint64_t magic, struct ncclComm* comm, void* parentState, int* parentRanks,
+                                        volatile uint32_t* abortFlag, union ncclSocketAddress* peerProxy,
+                                        uint64_t* peerUDS, struct bootstrapState** outState) {
   ncclResult_t ret = ncclSuccess;
   int rank = comm->rank;
   int nranks = comm->nRanks;
   int prev, next;
   union ringConnectInfo info;
   union ringConnectInfo nextPeer;
-  struct ncclSocket* proxySocket = NULL;
   struct bootstrapState* state;
 
   NEW_NOTHROW_GOTO(state, bootstrapState, ret, fail);
+  *outState = state;
   ncclIntruQueueConstruct(&state->asyncSendQueue);
   state->rank = rank;
   state->nranks = nranks;
   state->cudaDev = comm->cudaDev;
-  state->abortFlag = comm->abortFlag;
+  state->abortFlag = abortFlag;
   state->net = comm->ncclNet;
-  comm->bootstrap = state;
-  comm->magic = state->magic = magic;
+  state->magic = magic;
 
   prev = parentRanks[(rank - 1 + nranks) % nranks];
   next = parentRanks[(rank + 1) % nranks];
@@ -1004,18 +1008,17 @@ ncclResult_t bootstrapSplit(uint64_t magic, struct ncclComm* comm, struct ncclCo
     memcpy(info.handle, STATE_LISTEN(state, net.handle), NCCL_NET_HANDLE_MAXSIZE);
   } else {
     // create socket for ring neightbor to contact mee
-    NCCLCHECK(createListenSocket(comm, comm->magic, &STATE_LISTEN(state, socket), &info.addr, ncclSocketTypeBootstrap));
+    NCCLCHECK(createListenSocket(abortFlag, magic, &STATE_LISTEN(state, socket), &info.addr, ncclSocketTypeBootstrap));
   }
   // create a socket for others to reach out (P2P)
   union ncclSocketAddress peerSocketAddress;
-  NCCLCHECK(createListenSocket(comm, comm->magic, &STATE_LISTEN(state, peerSocket), &peerSocketAddress,
+  NCCLCHECK(createListenSocket(abortFlag, magic, &STATE_LISTEN(state, peerSocket), &peerSocketAddress,
                                ncclSocketTypeBootstrap));
 
   // Get addr from next rank using the parent's connections
-  NCCLCHECKGOTO(bootstrapSend(parent->bootstrap, prev, BOOTSTRAP_TAG_COMMSPLIT, &info, sizeof(union ringConnectInfo)),
-                ret, fail);
-  NCCLCHECKGOTO(bootstrapRecv(parent->bootstrap, next, BOOTSTRAP_TAG_COMMSPLIT, &nextPeer,
-                              sizeof(union ringConnectInfo)),
+  NCCLCHECKGOTO(bootstrapSend(parentState, prev, BOOTSTRAP_TAG_COMMSPLIT, &info, sizeof(union ringConnectInfo)), ret,
+                fail);
+  NCCLCHECKGOTO(bootstrapRecv(parentState, next, BOOTSTRAP_TAG_COMMSPLIT, &nextPeer, sizeof(union ringConnectInfo)),
                 ret, fail);
   if (ncclParamBootstrapNetEnable()) {
     NCCLCHECKGOTO(netRingConnect(comm->netContext, state->net, &state->listen, nextPeer.handle,
@@ -1025,40 +1028,89 @@ ncclResult_t bootstrapSplit(uint64_t magic, struct ncclComm* comm, struct ncclCo
                   ret, fail);
   } else {
     NCCLCHECK(socketRingConnect(&nextPeer.addr, &STATE_RING(state, socket.send), &STATE_LISTEN(state, socket),
-                                &STATE_RING(state, socket.recv), comm->magic, state->abortFlag));
+                                &STATE_RING(state, socket.recv), magic, state->abortFlag));
   }
 
   NCCLCHECKGOTO(ncclCalloc(&state->peerP2pAddresses, nranks), ret, fail);
   memcpy(state->peerP2pAddresses + rank, &peerSocketAddress, sizeof(union ncclSocketAddress));
+  NCCLCHECKGOTO(ringAllInfo(comm, state, state->peerP2pAddresses, peerProxy, peerUDS, NULL), ret, fail);
+
+  TRACE(NCCL_BOOTSTRAP, "bootstrapSplitState: comm %p rank %d nranks %d prev %d next %d - DONE", comm, rank, nranks,
+        prev, next);
+
+exit:
+  return ret;
+fail:
+  goto exit;
+}
+
+ncclResult_t bootstrapSplit(uint64_t magic, struct ncclComm* comm, struct ncclComm* parent, int color, int key,
+                            int* parentRanks) {
+  ncclResult_t ret = ncclSuccess;
+  int rank = comm->rank;
+  int nranks = comm->nRanks;
+  struct ncclSocket* proxySocket = NULL;
+  union ncclSocketAddress* peerProxyAddresses = NULL;
+  uint64_t* peerProxyAddressesUDS = NULL;
+  struct bootstrapState* state = NULL;
+
+  comm->magic = magic;
+
   if (parent->shareResources) {
     /* map local rank to top parent local rank. */
     for (int i = 0; i < nranks; ++i) {
       comm->topParentRanks[i] = parent->topParentRanks[parentRanks[i]];
     }
-    NCCLCHECKGOTO(ringAllInfo(comm, state, state->peerP2pAddresses, NULL, NULL, NULL), ret, fail);
   } else {
-    NCCLCHECKGOTO(ncclCalloc(&state->peerProxyAddresses, nranks), ret, fail);
-    NCCLCHECKGOTO(ncclCalloc(&state->peerProxyAddressesUDS, nranks), ret, fail);
+    NCCLCHECKGOTO(ncclCalloc(&peerProxyAddresses, nranks), ret, fail);
+    NCCLCHECKGOTO(ncclCalloc(&peerProxyAddressesUDS, nranks), ret, fail);
     // Create the service proxy and get the UDS
     NCCLCHECKGOTO(ncclCalloc(&proxySocket, 1), ret, fail);
-    NCCLCHECKGOTO(getUDS(state->peerProxyAddressesUDS + rank), ret, fail);
-    NCCLCHECKGOTO(createListenSocket(comm, comm->magic, proxySocket, state->peerProxyAddresses + rank,
+    NCCLCHECKGOTO(getUDS(peerProxyAddressesUDS + rank), ret, fail);
+    NCCLCHECKGOTO(createListenSocket(comm->abortFlag, magic, proxySocket, peerProxyAddresses + rank,
                                      ncclSocketTypeProxy),
                   ret, fail);
-    NCCLCHECKGOTO(ringAllInfo(comm, state, state->peerP2pAddresses, state->peerProxyAddresses,
-                              state->peerProxyAddressesUDS, NULL),
-                  ret, fail);
+  }
+
+  ret = bootstrapSplitState(magic, comm, parent->bootstrap, parentRanks, comm->abortFlag, peerProxyAddresses,
+                            peerProxyAddressesUDS, &state);
+  if (state != NULL) {
+    // The state owns the proxy addresses from now on, even on failure
+    comm->bootstrap = state;
+    state->peerProxyAddresses = peerProxyAddresses;
+    state->peerProxyAddressesUDS = peerProxyAddressesUDS;
+    peerProxyAddresses = NULL;
+    peerProxyAddressesUDS = NULL;
+  }
+  NCCLCHECKGOTO(ret, ret, fail);
+
+  if (!parent->shareResources) {
     NCCLCHECKGOTO(ncclProxyInit(comm, proxySocket, state->peerProxyAddresses, state->peerProxyAddressesUDS), ret, fail);
   }
 
-  TRACE(NCCL_BOOTSTRAP, "bootstrapSplit: comm %p parent %p rank %d nranks %d color %d key %d prev %d next %d - DONE",
-        comm, parent, rank, nranks, color, key, prev, next);
+  TRACE(NCCL_BOOTSTRAP, "bootstrapSplit: comm %p parent %p rank %d nranks %d color %d key %d - DONE", comm, parent,
+        rank, nranks, color, key);
 
 exit:
   return ret;
 fail:
   free(proxySocket);
+  free(peerProxyAddresses);
+  free(peerProxyAddressesUDS);
   goto exit;
+}
+
+ncclResult_t bootstrapDup(struct ncclComm* comm, uint64_t magic, void** commState) {
+  ncclResult_t ret = ncclSuccess;
+  struct bootstrapState* state = NULL;
+  int* ranks = NULL;
+
+  NCCLCHECK(ncclCalloc(&ranks, comm->nRanks));
+  for (int i = 0; i < comm->nRanks; i++) ranks[i] = i;
+  ret = bootstrapSplitState(magic, comm, comm->bootstrap, ranks, &comm->tunerOobAbortFlag, NULL, NULL, &state);
+  free(ranks);
+  *commState = state;
+  return ret;
 }
 
 struct socketAckInfo {

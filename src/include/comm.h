@@ -859,6 +859,10 @@ struct ncclComm {
   int tunerPluginLoaded;
   ncclTuner_t* tuner;
   void* tunerContext;
+  // OOB collectives offered to the tuner plugin, on a bootstrap state private to the tuner.
+  struct ncclTunerOobContext* tunerOob;
+  // Sticky abort flag of the tuner OOB state: set on comm abort/revoke and before tuner finalize, never reset.
+  uint32_t tunerOobAbortFlag;
 
   // Profiler plugin
   void* profilerContext;

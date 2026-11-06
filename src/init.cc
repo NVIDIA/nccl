@@ -10,6 +10,7 @@
 #include "nvmlwrap.h"
 #include "gdrwrap.h"
 #include "bootstrap.h"
+#include "tuner.h"
 #include "transport.h"
 #include "group.h"
 #include "net.h"
@@ -3538,6 +3539,8 @@ static ncclResult_t setCommAbortFlags(ncclComm_t comm, int value) {
   }
   COMPILER_ATOMIC_STORE(comm->abortFlag, uval, std::memory_order_release);
   COMPILER_ATOMIC_STORE(comm->abortFlagDev, uval, std::memory_order_release);
+  // The tuner OOB state is not reused after an abort, so its flag is only ever set.
+  if (value) ncclTunerOobAbort(comm);
   return ncclSuccess;
 }
 

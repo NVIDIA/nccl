@@ -54,6 +54,7 @@ ncclResult_t ncclTunerPluginLoad(struct ncclComm* comm) {
   if (tunerPluginLoadSuccess == status) {
     comm->tuner = tunerSymbol;
     ++tunerPluginRefCount;
+    comm->tunerPluginLoaded = 1;
     goto exit;
   }
 
@@ -114,14 +115,15 @@ fail:
 
 ncclResult_t ncclTunerPluginUnload(struct ncclComm* comm) {
   std::lock_guard<std::mutex> lock(tunerPluginMutex);
-  if (comm->tunerPluginLoaded && 0 == (--tunerPluginRefCount)) {
+  if (!comm->tunerPluginLoaded) return ncclSuccess;
+  comm->tunerPluginLoaded = 0;
+  comm->tuner = nullptr;
+  if (0 == (--tunerPluginRefCount)) {
     INFO(NCCL_DESTROY | NCCL_TUNING, "TUNER/Plugin: Closing tuner: '%s'", tunerSymbol->name);
     NCCLCHECK(ncclClosePluginLib(tunerPluginLib, ncclPluginTypeTuner));
     tunerPluginLib = nullptr;
     tunerSymbol = nullptr;
-    comm->tuner = nullptr;
     status = tunerPluginLoadReady;
-    comm->tunerPluginLoaded = 0;
   }
   return ncclSuccess;
 }

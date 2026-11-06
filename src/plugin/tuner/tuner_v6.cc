@@ -29,6 +29,7 @@ static ncclResult_t ncclTuner_init(void** context, uint64_t commId, size_t nRank
 ncclTuner_t* getNcclTuner_v6(void* lib) {
   ncclTuner_v6 = (ncclTuner_v6_t*)dlsym(lib, "ncclTunerPlugin_v6");
   if (ncclTuner_v6) {
+    ncclTuner.name = ncclTuner_v6->name;
     ncclTuner.init = ncclTuner_init;
     INFO(NCCL_INIT | NCCL_TUNING, "TUNER/Plugin: Using %s (v6)", ncclTuner_v6->name);
     return &ncclTuner;

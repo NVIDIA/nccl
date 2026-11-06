@@ -857,6 +857,7 @@ struct ncclComm {
 
   // Tuning plugin
   int tunerPluginLoaded;
+  int tunerOobCapable; // The tuner plugin implements an API version that receives OOB collectives
   ncclTuner_t* tuner;
   void* tunerContext;
   // OOB collectives offered to the tuner plugin, on a bootstrap state private to the tuner.

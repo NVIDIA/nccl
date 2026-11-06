@@ -524,8 +524,23 @@ ncclResult_t ncclTunerPluginUnload(struct ncclComm* comm) {
   return ncclSuccess;
 }
 
+ncclResult_t ncclTunerOobCreate(struct ncclComm* comm) {
+  (void)comm;
+  return ncclSuccess;
+}
+
+const ncclOob_t* ncclTunerOobGet(struct ncclComm* comm) {
+  (void)comm;
+  return NULL;
+}
+
 void ncclTunerOobAbort(struct ncclComm* comm) {
   (void)comm;
+}
+
+ncclResult_t ncclTunerOobDestroy(struct ncclComm* comm) {
+  (void)comm;
+  return ncclSuccess;
 }
 
 /* --------------------------------------------------------------------------

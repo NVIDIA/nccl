@@ -21,11 +21,14 @@ extern ncclTuner_t* getNcclTuner_v4(void* lib);
 extern ncclTuner_t* getNcclTuner_v5(void* lib);
 extern ncclTuner_t* getNcclTuner_v6(void* lib);
 extern ncclTuner_t* getNcclTuner_v7(void* lib);
+extern ncclTuner_t* getNcclTuner_v8(void* lib);
 
 static std::mutex tunerPluginMutex;
 static int tunerPluginRefCount;
 static void* tunerPluginLib = nullptr;
 static ncclTuner_t* tunerSymbol = nullptr;
+// Whether tunerSymbol is a native v8+ plugin, which receives OOB collectives.
+static int tunerSymbolOobCapable = 0;
 
 enum {
   tunerPluginLoadFailed = -1,
@@ -53,6 +56,7 @@ ncclResult_t ncclTunerPluginLoad(struct ncclComm* comm) {
 
   if (tunerPluginLoadSuccess == status) {
     comm->tuner = tunerSymbol;
+    comm->tunerOobCapable = tunerSymbolOobCapable;
     ++tunerPluginRefCount;
     comm->tunerPluginLoaded = 1;
     goto exit;
@@ -74,7 +78,11 @@ ncclResult_t ncclTunerPluginLoad(struct ncclComm* comm) {
     tunerName = ncclPluginLibPaths[ncclPluginTypeTuner];
   }
 
-  tunerSymbol = getNcclTuner_v7(tunerPluginLib);
+  tunerSymbol = getNcclTuner_v8(tunerPluginLib);
+  tunerSymbolOobCapable = (tunerSymbol != NULL);
+  if (tunerSymbol == NULL) {
+    tunerSymbol = getNcclTuner_v7(tunerPluginLib);
+  }
   if (tunerSymbol == NULL) {
     tunerSymbol = getNcclTuner_v6(tunerPluginLib);
   }
@@ -100,6 +108,7 @@ ncclResult_t ncclTunerPluginLoad(struct ncclComm* comm) {
   if (tunerName) INFO(NCCL_INIT | NCCL_TUNING, "Successfully loaded external tuner plugin %s", tunerName);
 
   comm->tuner = tunerSymbol;
+  comm->tunerOobCapable = tunerSymbolOobCapable;
   ++tunerPluginRefCount;
   status = tunerPluginLoadSuccess;
   comm->tunerPluginLoaded = 1;
@@ -118,11 +127,13 @@ ncclResult_t ncclTunerPluginUnload(struct ncclComm* comm) {
   if (!comm->tunerPluginLoaded) return ncclSuccess;
   comm->tunerPluginLoaded = 0;
   comm->tuner = nullptr;
+  comm->tunerOobCapable = 0;
   if (0 == (--tunerPluginRefCount)) {
     INFO(NCCL_DESTROY | NCCL_TUNING, "TUNER/Plugin: Closing tuner: '%s'", tunerSymbol->name);
     NCCLCHECK(ncclClosePluginLib(tunerPluginLib, ncclPluginTypeTuner));
     tunerPluginLib = nullptr;
     tunerSymbol = nullptr;
+    tunerSymbolOobCapable = 0;
     status = tunerPluginLoadReady;
   }
   return ncclSuccess;

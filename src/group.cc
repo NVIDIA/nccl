@@ -705,10 +705,18 @@ static void ncclGroupSymmetricJobFree(void* _job) {
   delete job;
 }
 
+// A tuner with OOB collectives can block in getCollInfo until the other ranks of the communicator reach the same
+// call. When this thread drives several ranks of the clique, they must be prepared concurrently.
+static bool cliqueNeedsConcurrentPrepare(struct ncclComm* cliqueHead) {
+  if (!cliqueHead->tunerOobCapable) return false;
+  struct ncclComm* next = cliqueHead->groupNext[ncclGroupTaskTypeCollective];
+  return next != nullptr && next->intraComm0 == cliqueHead->intraComm0;
+}
+
 static ncclResult_t ncclPrepareTasksAndCollPreconnect(
-  struct ncclComm* comm, ncclSimInfo_t* simInfo,
+  struct ncclComm* comm, ncclSimInfo_t* simInfo, bool concurrentPrepare,
   struct ncclIntruQueue<struct ncclAsyncJob, &ncclAsyncJob::next>* asyncCollJobs) {
-  if (ncclParamSingleProcMemRegEnable()) {
+  if (concurrentPrepare || ncclParamSingleProcMemRegEnable()) {
     struct ncclPrepareTasksAndCollPreconnectJob* job;
     NEW_NOTHROW(job, ncclPrepareTasksAndCollPreconnectJob);
     job->base.func = ncclPrepareTasksAndCollPreconnectFunc;
@@ -836,8 +844,9 @@ static ncclResult_t groupLaunchLegacy(struct ncclAsyncJob* job_, ncclSimInfo_t* 
       // race condition for split shared comms which can connect the same connections
       // at the same time.
       comm = cliqueHead;
+      bool concurrentPrepare = cliqueNeedsConcurrentPrepare(cliqueHead);
       do {
-        NCCLCHECKGOTO(ncclPrepareTasksAndCollPreconnect(comm, simInfo, &asyncCollJobs), ret, fail);
+        NCCLCHECKGOTO(ncclPrepareTasksAndCollPreconnect(comm, simInfo, concurrentPrepare, &asyncCollJobs), ret, fail);
         comm = comm->groupNext[ncclGroupTaskTypeCollective];
       } while (comm != nullptr && comm->intraComm0 == cliqueHead->intraComm0);
       // connect

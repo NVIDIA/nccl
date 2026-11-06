@@ -69,6 +69,9 @@ NCCL_PARAM(GinGdakiCqType, "GIN_GDAKI_CQ_TYPE", 0);
 NCCL_PARAM(GinErrorQuerySec, "GIN_ERROR_QUERY_SEC", 10);
 // Allocate a dedicated GIN-owned Q counter set and attach every GIN QP to it (diagnostic-only).
 // Set to 0 to disable, leaving GIN QPs on the device default counter set (behavior unchanged).
+// Set to 2 to attach GIN QPs to the counter set the kernel gives this port's verbs QPs instead, for stacks where DevX
+// cannot allocate a Q counter set. That set is shared with those QPs; read it in
+// /sys/class/infiniband/<dev>/ports/<port>/hw_counters.
 NCCL_PARAM(GinGdakiQCounter, "GIN_GDAKI_Q_COUNTER", 1);
 USE_NCCL_PARAM(ncclParamIbTimeout, uint8_t);
 USE_NCCL_PARAM(ncclParamIbRetryCnt, uint8_t);
@@ -380,6 +383,10 @@ struct gdaki_context {
    * object outlives every GIN QP since a Q counter set cannot be deallocated while a QP still references it. */
   struct mlx5dv_devx_obj* ginQCounter;
   uint32_t ginCounterSetId;
+  /* With NCCL_GIN_GDAKI_Q_COUNTER=2, ginCounterSetId is the kernel's set of this verbs QP; ginQCounter stays NULL.
+   * The QP outlives every GIN QP since, in rdma counter auto mode, the kernel frees that set with its last QP. */
+  struct ibv_qp* ginBorrowQp;
+  struct ibv_cq* ginBorrowCq;
 
   GdakiGlobalGPUBufferTable<uint64_t>* counters_table;
   GdakiGlobalGPUBufferTable<uint64_t>* signals_table;
@@ -444,11 +451,70 @@ static void gdakiQCounterCreate(struct gdaki_context* ctx, struct ibv_context* c
        ctx->port_num, ctx->ginCounterSetId);
 }
 
+// The kernel programs the counter set of the port into a verbs QP when the QP moves to INIT.
+static ncclResult_t gdakiQCounterBorrowQuery(struct gdaki_context* ctx, struct ibv_context* context, struct ibv_pd* pd,
+                                             uint32_t* counterSetId) {
+  NCCLCHECK(wrap_ibv_create_cq(&ctx->ginBorrowCq, context, 1, nullptr, nullptr, 0));
+  struct ibv_qp_init_attr initAttr = {};
+  initAttr.send_cq = ctx->ginBorrowCq;
+  initAttr.recv_cq = ctx->ginBorrowCq;
+  initAttr.qp_type = IBV_QPT_RC;
+  initAttr.cap.max_send_wr = 1;
+  initAttr.cap.max_recv_wr = 1;
+  initAttr.cap.max_send_sge = 1;
+  initAttr.cap.max_recv_sge = 1;
+  NCCLCHECK(wrap_ibv_create_qp(&ctx->ginBorrowQp, pd, &initAttr));
+
+  struct ibv_qp_attr attr = {};
+  attr.qp_state = IBV_QPS_INIT;
+  attr.pkey_index = ctx->pkey_index;
+  attr.port_num = ctx->port_num;
+  NCCLCHECK(wrap_ibv_modify_qp(ctx->ginBorrowQp, &attr,
+                               IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS));
+
+  uint32_t in[MLX5_ST_SZ_DW(query_qp_in)] = {};
+  uint32_t out[MLX5_ST_SZ_DW(query_qp_out)] = {};
+  DEVX_SET(query_qp_in, in, opcode, MLX5_CMD_OP_QUERY_QP);
+  DEVX_SET(query_qp_in, in, qpn, ctx->ginBorrowQp->qp_num);
+  NCCLCHECK(wrap_mlx5dv_devx_qp_query(ctx->ginBorrowQp, in, sizeof(in), out, sizeof(out)));
+  *counterSetId = DEVX_GET(query_qp_out, out, qpc.counter_set_id);
+  return ncclSuccess;
+}
+
+static void gdakiQCounterBorrowRelease(struct gdaki_context* ctx) {
+  if (ctx->ginBorrowQp) wrap_ibv_destroy_qp(ctx->ginBorrowQp);
+  if (ctx->ginBorrowCq) wrap_ibv_destroy_cq(ctx->ginBorrowCq);
+  ctx->ginBorrowQp = nullptr;
+  ctx->ginBorrowCq = nullptr;
+}
+
+// Best-effort: on failure GIN QPs stay on the device default counter set. The kernel owns the borrowed set, so NCCL
+// neither queries nor frees it.
+static void gdakiQCounterBorrow(struct gdaki_context* ctx, struct ibv_context* context, struct ibv_pd* pd) {
+  uint32_t counterSetId = 0;
+  if (gdakiQCounterBorrowQuery(ctx, context, pd, &counterSetId) != ncclSuccess || counterSetId == 0) {
+    INFO(NCCL_NET,
+         "[%d] GIN GDAKI could not borrow the kernel's counter set (counterSetId=%u); GIN QPs will use the default "
+         "counter set",
+         ctx->rank, counterSetId);
+    gdakiQCounterBorrowRelease(ctx);
+    return;
+  }
+  ctx->ginCounterSetId = counterSetId;
+  INFO(NCCL_NET, "GIN GDAKI counter set: rank=%d dev=%s port=%u counterSetId=%u (the kernel's, shared with verbs QPs)",
+       ctx->rank, ctx->ib_dev_name, ctx->port_num, ctx->ginCounterSetId);
+}
+
 // Returns the totals of the GIN Q counter set as " counterSetTotals: name=value ...", or an empty string when GIN QPs
-// are not attached to it or it cannot be queried.
+// are not attached to it or it cannot be queried. For the kernel's set, it returns where to read the totals instead.
 static const char* gdakiQCounterString(struct gdaki_context* ctx, char* buf, size_t size) {
   buf[0] = '\0';
   if (ctx->ginCounterSetId == 0) return buf;
+  if (ctx->ginQCounter == nullptr) {
+    snprintf(buf, size, " counterSetTotals: /sys/class/infiniband/%s/ports/%u/hw_counters (shared with verbs QPs)",
+             ctx->ib_dev_name, ctx->port_num);
+    return buf;
+  }
 
   uint32_t in[MLX5_ST_SZ_DW(query_q_counter_in)] = {};
   uint32_t out[MLX5_ST_SZ_DW(query_q_counter_out)] = {};
@@ -1021,8 +1087,12 @@ ncclResult_t ncclGinGdakiCreateContext(void* collComm, ncclGinConfig_t* config, 
   }
   NCCLCHECKGOTO(gdakiCreateVerbsAh(gdaki_ctx, ib_sl, ib_tc, ib_gid_index), status, out);
 
-  if (ncclParamGinGdakiQCounter() && gdaki_ctx->gdev->type == DOCA_GPU_LIB_TYPE_OPEN) {
-    gdakiQCounterCreate(gdaki_ctx, cComm->ib.context);
+  if (gdaki_ctx->gdev->type == DOCA_GPU_LIB_TYPE_OPEN) {
+    if (ncclParamGinGdakiQCounter() == 2) {
+      gdakiQCounterBorrow(gdaki_ctx, cComm->ib.context, cComm->ib.pd);
+    } else if (ncclParamGinGdakiQCounter()) {
+      gdakiQCounterCreate(gdaki_ctx, cComm->ib.context);
+    }
   }
 
   gdaki_ctx->qp_sq_size =
@@ -1443,6 +1513,7 @@ out:
       if (gdaki_ctx->companion_gqps) free(gdaki_ctx->companion_gqps);
 
       if (gdaki_ctx->ginQCounter) wrap_mlx5dv_devx_obj_destroy(gdaki_ctx->ginQCounter);
+      gdakiQCounterBorrowRelease(gdaki_ctx);
 
       if (gdaki_ctx->ndev) {
         doca_verbs_dev_close(gdaki_ctx->ndev);
@@ -1553,6 +1624,7 @@ ncclResult_t ncclGinGdakiDestroyContext(void* ginCtx) {
   if (gdaki_ctx->companion_gqps) free(gdaki_ctx->companion_gqps);
 
   if (gdaki_ctx->ginQCounter) wrap_mlx5dv_devx_obj_destroy(gdaki_ctx->ginQCounter);
+  gdakiQCounterBorrowRelease(gdaki_ctx);
 
   if (gdaki_ctx->counters_table) {
     NCCLCHECK(gdaki_ctx->counters_table->deregister_mr());

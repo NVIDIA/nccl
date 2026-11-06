@@ -61,6 +61,9 @@ ncclResult_t ncclTaskPrepare(struct ncclComm* comm, ncclSimInfo_t* simInfo) {
 
   tInfo = ncclIntruQueueHead(&taskTuningInfoQueue.queue);
   for (; tInfo != nullptr; tInfo = tInfo->next) {
+    // All ranks tune the same tasks in the same order, so the tuner may synchronize, unless simulating:
+    // ncclGroupSimulateEnd is local to this rank.
+    tInfo->tuningIn.tunerOobAllowed = (simInfo == nullptr);
     NCCLCHECK(ncclTuningCompute(&tInfo->tuningIn, &tInfo->tuningOut));
   }
 

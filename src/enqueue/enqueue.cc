@@ -519,7 +519,10 @@ ncclResult_t ncclPrepareTasks(struct ncclComm* comm, bool* algoNeedConnect, bool
         aggEnd = aggEnd->next;
       }
 
-      NCCLCHECK(ncclGetAlgoInfo(comm, &agg, collNetSupport, nvlsTransportEnabled, nTasksPerChannel, simInfo));
+      // All ranks bin the same collectives in the same order, so the tuner may synchronize, unless simulating:
+      // ncclGroupSimulateEnd is local to this rank.
+      NCCLCHECK(ncclGetAlgoInfo(comm, &agg, collNetSupport, nvlsTransportEnabled, nTasksPerChannel, simInfo,
+                                /*tunerOobAllowed=*/simInfo == nullptr));
       agg.devFuncId = ncclDevFuncId(agg.func, agg.opDev.op, agg.datatype, agg.algorithm, agg.protocol);
 
       int isCollnet = 0, isNvls = 0;
@@ -2250,7 +2253,7 @@ ncclResult_t ncclGetRegBuff(struct ncclComm* comm, struct ncclTaskColl* info, in
 // Then, topoGetAlgoInfo will set algo/proto if not set, then nChannels and nThreads based on algo/proto.
 // Finally, nChannels will be overriden by the plugin setting.
 ncclResult_t ncclGetAlgoInfo(struct ncclComm* comm, struct ncclTaskColl* info, int collNetSupport, int nvlsSupport,
-                             int numPipeOps, ncclSimInfo_t* simInfo /* = NULL*/
+                             int numPipeOps, ncclSimInfo_t* simInfo /* = NULL*/, bool tunerOobAllowed /* = false*/
 ) {
   size_t elementSize = ncclTypeSize(info->datatype);
   size_t nBytes = elementSize * info->count;
@@ -2283,6 +2286,7 @@ ncclResult_t ncclGetAlgoInfo(struct ncclComm* comm, struct ncclTaskColl* info, i
   input.sliceSteps = info->sliceSteps;
   input.minCTAs = info->minCTAs;
   input.maxCTAs = info->maxCTAs;
+  input.tunerOobAllowed = tunerOobAllowed;
   NCCLCHECK(ncclGetRegBuff(comm, info, &input.regBuff));
   struct ncclTuningResult_t bestTuning = NCCL_TUNING_RESULT_INIT;
   bestTuning.maxChannels = 0;

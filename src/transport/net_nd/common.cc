@@ -29,7 +29,6 @@ static constexpr LONG ncclNdConnectionFailed = 2;
 // Return whether shutdown statistics contain an operational anomaly worth reporting.
 static bool ncclNdStatsRequireReport(const struct ncclNdStats* stats) {
   return stats->fatalErrorCount.load(std::memory_order_relaxed) != 0 ||
-         stats->commBackpressure.load(std::memory_order_relaxed) != 0 ||
          stats->requestBackpressure.load(std::memory_order_relaxed) != 0 ||
          stats->mrAdmissionFailures.load(std::memory_order_relaxed) != 0 ||
          stats->connectionFailures.load(std::memory_order_relaxed) != 0 ||
@@ -126,7 +125,7 @@ void ncclNdLogStats(struct ncclNdDev* dev) {
        "NET/ND : Device %d stats active=%d/%d/%d/%d/%d "
        "peak=%d/%d/%d/%d/%d connection=%llu/%llu/%llu timeout=%llu "
        "fatal=%d dataTimeout=%llu disconnect=%llu cqError=%llu regFailure=%llu "
-       "backpressure=%llu/%llu mrAdmission=%llu inlineWrites=%llu health=%llu "
+       "backpressure=%llu mrAdmission=%llu inlineWrites=%llu health=%llu "
        "provider=%llu adapterHealth=%llu linkEvents=%llu rail=%llu/%llu replay=%llu/%llu",
        dev->device, activeComms, activeQps, activeCqs, activeMrs, activeRequests,
        stats->peakComms.load(std::memory_order_relaxed), stats->peakQps.load(std::memory_order_relaxed),
@@ -141,7 +140,6 @@ void ncclNdLogStats(struct ncclNdDev* dev) {
        (unsigned long long)stats->peerDisconnects.load(std::memory_order_relaxed),
        (unsigned long long)stats->cqErrors.load(std::memory_order_relaxed),
        (unsigned long long)stats->registrationFailures.load(std::memory_order_relaxed),
-       (unsigned long long)stats->commBackpressure.load(std::memory_order_relaxed),
        (unsigned long long)stats->requestBackpressure.load(std::memory_order_relaxed),
        (unsigned long long)stats->mrAdmissionFailures.load(std::memory_order_relaxed),
        (unsigned long long)stats->inlineWrites.load(std::memory_order_relaxed),
@@ -157,7 +155,6 @@ void ncclNdLogStats(struct ncclNdDev* dev) {
 
 // Track communicator ownership for diagnostics; the provider enforces resource capacity.
 ncclResult_t ncclNdTrackComm(struct ncclNdNetCommBase* base) {
-  if (base->admissionMask != 0) return ncclSuccess;
   if (base->vProps.ndevs <= 0 || base->vProps.ndevs > NCCL_ND_MAX_DEVS_PER_NIC || base->vProps.ndevs > 32)
     return ncclInternalError;
   // Validate every rail before updating resource accounting.

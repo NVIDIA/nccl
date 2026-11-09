@@ -115,7 +115,6 @@ struct ncclNdStats {
   std::atomic<int> peakMrs;
   std::atomic<int> activeRequests;
   std::atomic<int> peakRequests;
-  std::atomic<uint64_t> commBackpressure;
   std::atomic<uint64_t> requestBackpressure;
   std::atomic<uint64_t> mrAdmissionFailures;
   std::atomic<uint64_t> inlineWrites;
@@ -531,7 +530,6 @@ static inline ncclResult_t ncclNdStatsInit(struct ncclNdStats* stat) {
   stat->peakMrs.store(0, std::memory_order_relaxed);
   stat->activeRequests.store(0, std::memory_order_relaxed);
   stat->peakRequests.store(0, std::memory_order_relaxed);
-  stat->commBackpressure.store(0, std::memory_order_relaxed);
   stat->requestBackpressure.store(0, std::memory_order_relaxed);
   stat->mrAdmissionFailures.store(0, std::memory_order_relaxed);
   stat->inlineWrites.store(0, std::memory_order_relaxed);

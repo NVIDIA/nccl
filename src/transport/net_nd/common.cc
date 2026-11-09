@@ -155,51 +155,28 @@ void ncclNdLogStats(struct ncclNdDev* dev) {
        (unsigned long long)stats->failoverFailures.load(std::memory_order_relaxed));
 }
 
-// Reserve one communicator slot on a physical adapter.
-static bool ncclNdTryAcquireDeviceComm(struct ncclNdDev* dev) {
-  int current = dev->stats.activeComms.load(std::memory_order_relaxed);
-  while (current < dev->maxComms) {
-    if (dev->stats.activeComms.compare_exchange_weak(current, current + 1, std::memory_order_acq_rel)) {
-      int peak = dev->stats.peakComms.load(std::memory_order_relaxed);
-      while (current + 1 > peak &&
-             !dev->stats.peakComms.compare_exchange_weak(peak, current + 1, std::memory_order_relaxed)) {
-      }
-      return true;
-    }
-  }
-  dev->stats.commBackpressure.fetch_add(1, std::memory_order_relaxed);
-  return false;
-}
-
-// Reserve communicator capacity on every rail, rolling back partial admission.
-bool ncclNdTryAcquireComm(struct ncclNdNetCommBase* base) {
-  if (base->admissionMask != 0) return true;
-  uint32_t acquired = 0;
+// Track communicator ownership for diagnostics; the provider enforces resource capacity.
+ncclResult_t ncclNdTrackComm(struct ncclNdNetCommBase* base) {
+  if (base->admissionMask != 0) return ncclSuccess;
+  if (base->vProps.ndevs <= 0 || base->vProps.ndevs > NCCL_ND_MAX_DEVS_PER_NIC || base->vProps.ndevs > 32)
+    return ncclInternalError;
+  // Validate every rail before updating resource accounting.
   for (int i = 0; i < base->vProps.ndevs; i++) {
     int devIndex = base->vProps.devs[i];
-    if (devIndex < 0 || devIndex >= ncclNNdDevs || i >= 32 || !ncclNdTryAcquireDeviceComm(&ncclNdDevs[devIndex])) {
-      for (int rollback = 0; rollback < i; rollback++) {
-        if (acquired & (1u << rollback)) {
-          ncclNdStatsRemoveResource(&ncclNdDevs[base->vProps.devs[rollback]].stats.activeComms);
-        }
-      }
-      return false;
-    }
-    acquired |= 1u << i;
+    if (devIndex < 0 || devIndex >= ncclNNdDevs) return ncclInternalError;
   }
-  base->admissionMask = acquired;
+  for (int i = 0; i < base->vProps.ndevs; i++) {
+    struct ncclNdDev* dev = &ncclNdDevs[base->vProps.devs[i]];
+    ncclNdStatsAddResource(&dev->stats.activeComms, &dev->stats.peakComms);
+    base->admissionMask |= 1u << i;
+    base->linkFailureGenerations[i] = InterlockedCompareExchange64(&dev->linkFailureGeneration, 0, 0);
+  }
   base->primaryDev = base->vProps.devs[0];
   base->stats = &ncclNdDevs[base->primaryDev].stats;
-
-  // Snapshot each rail's failure generation so later link events are detectable.
-  for (int i = 0; i < base->vProps.ndevs; i++) {
-    base->linkFailureGenerations[i] =
-      InterlockedCompareExchange64(&ncclNdDevs[base->vProps.devs[i]].linkFailureGeneration, 0, 0);
-  }
-  return true;
+  return ncclSuccess;
 }
 
-// Release every physical-rail slot held by a communicator.
+// Release communicator accounting on every tracked physical rail.
 void ncclNdReleaseComm(struct ncclNdNetCommBase* base) {
   uint32_t acquired = base->admissionMask;
   base->admissionMask = 0;

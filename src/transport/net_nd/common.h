@@ -54,7 +54,6 @@ enum ncclNdMemType {
 #define NCCL_ND_MAX_CQ_POLL_BATCH 256
 #define NCCL_ND_CONNECT_TIMEOUT_SECONDS 60
 #define NCCL_ND_DATA_TIMEOUT_SECONDS 60
-#define NCCL_ND_MAX_COMMS 128
 #define NCCL_ND_MAX_MRS 4096
 #define NCCL_ND_CQ_POLL_BATCH 64
 #define NCCL_ND_PROVIDER_CHECK_INTERVAL_MS 100
@@ -161,7 +160,6 @@ struct alignas(64) ncclNdDev {
   char pciPath[PATH_MAX];
   int speed;
   int port;
-  int maxComms;
   int maxMrs;
   float latency;
   struct ncclNdMrCache mrCache;
@@ -561,7 +559,7 @@ void ncclNdStatsConnectionStart(struct ncclNdNetCommBase* base, int dev);
 void ncclNdStatsConnectionComplete(struct ncclNdNetCommBase* base);
 void ncclNdStatsConnectionFailed(struct ncclNdNetCommBase* base, bool timedOut);
 void ncclNdLogStats(struct ncclNdDev* dev);
-bool ncclNdTryAcquireComm(struct ncclNdNetCommBase* base);
+ncclResult_t ncclNdTrackComm(struct ncclNdNetCommBase* base);
 void ncclNdReleaseComm(struct ncclNdNetCommBase* base);
 void ncclNdNotifyPeerClosing(struct ncclNdNetCommBase* base);
 ncclResult_t ncclNdHandleRailFailure(struct ncclNdNetCommBase* base, int devIndex, const char* reason);

@@ -472,12 +472,9 @@ static ncclResult_t ncclNdInitDevices() {
       dev->adapter = NULL;
       continue;
     }
-    // ND2 does not report adapter-wide object counts. Use explicit software
-    // admission limits and enforce them when communicators and cached MRs are created.
-    int64_t configuredMaxComms = NCCL_ND_MAX_COMMS;
+    // ND2 exposes per-object queue limits, but no adapter-wide object counts.
+    // Let the provider enforce connection capacity when allocating resources.
     int64_t configuredMaxMrs = NCCL_ND_MAX_MRS;
-    // A loopback pair consumes one send and one receive communicator.
-    dev->maxComms = (int)std::max<int64_t>(2, std::min<int64_t>(configuredMaxComms, INT_MAX));
     dev->maxMrs = (int)std::max<int64_t>(1, std::min<int64_t>(configuredMaxMrs, INT_MAX));
     dev->port = 1;
     dev->latency = 0.0f; // ND2 exposes no latency metric; zero means unspecified.
@@ -501,10 +498,10 @@ static ncclResult_t ncclNdInitDevices() {
     char addrLine[SOCKET_NAME_MAXLEN + 1];
     INFO(NCCL_NET,
          "NET/ND : Device [%d] %s addr=%s interface=%s pciPath=%s "
-         "flags=0x%x speed=%d maxComms=%d maxMrs=%d maxInline=%lu",
+         "flags=0x%x speed=%d maxMrs=%d maxInline=%lu",
          dev->device, dev->devName, ncclSocketToString(&dev->addr, addrLine),
          interfaceAlias[0] ? interfaceAlias : "unknown", dev->pciPath[0] ? dev->pciPath : "unknown",
-         dev->adapterInfo.AdapterFlags, dev->speed, dev->maxComms, dev->maxMrs, dev->adapterInfo.MaxInlineDataSize);
+         dev->adapterInfo.AdapterFlags, dev->speed, dev->maxMrs, dev->adapterInfo.MaxInlineDataSize);
 
     ncclNNdDevs++;
   }
@@ -593,6 +590,7 @@ ncclResult_t ncclNdGetProperties(int dev, ncclNetProperties_t* props) {
   // and hash adapter IDs into a stable virtual-device GUID.
   int gpuDirectSupported = 1;
   int forceFlush = 0;
+  // No software-imposed connection limit; allocation failures are returned by the provider.
   props->maxComms = INT_MAX;
   props->maxP2pBytes = (size_t)INT_MAX;
   uint64_t guid = UINT64_C(1469598103934665603);
@@ -605,7 +603,6 @@ ncclResult_t ncclNdGetProperties(int dev, ncclNetProperties_t* props) {
     NCCLCHECK(ncclNdGetGpuDirectSupport(physical, &physicalGdr, &physicalFlush));
     gpuDirectSupported &= physicalGdr;
     forceFlush |= physicalFlush;
-    props->maxComms = std::min(props->maxComms, physical->maxComms);
     size_t maxTransfer = physical->adapterInfo.MaxTransferLength < (ULONG)INT_MAX ?
                            physical->adapterInfo.MaxTransferLength :
                            (size_t)INT_MAX;

@@ -18,12 +18,14 @@
 #include "diagnostics.h"
 #include "diagnostics_log.h"
 #include "graph.h"
+#include "net.h"
 #include "param.h"
 #include "transport.h"
 #include "utils.h"
 
 #include <algorithm>
 #include <vector>
+#include <arpa/inet.h>
 #include <limits.h>
 #include <math.h>
 #include <stdio.h>
@@ -31,7 +33,13 @@
 #include <string.h>
 #include <unistd.h>
 
+USE_NCCL_PARAM(ncclParamIbGidIndex, int32_t);
 USE_NCCL_PARAM(ncclParamIbQpsPerConn, int32_t);
+USE_NCCL_PARAM(ncclParamIbRoceVersionNum, int32_t);
+USE_NCCL_PARAM(ncclParamIbSl, int32_t);
+USE_NCCL_PARAM(ncclParamIbTc, int32_t);
+extern int64_t ncclParamIbOooRq();
+extern int64_t ncclParamIbPciRelaxedOrdering();
 
 NCCL_PARAM(DiagIbBwTimeout, "DIAGNOSTICS_IB_BW_TIMEOUT", 5);
 
@@ -56,8 +64,15 @@ namespace {
 struct LocalInfo {
   int deviceCount; // distinct devices this rank's channels use; only `device` is measured
   int port; // physical port of `device`, from the plugin's properties
+  int gidIndex; // GID index NCCL connects with on `device`, when `hasGidIndex`
+  int sl; // service level and traffic class of NCCL's connections, or AUTO when unset
+  int tc;
   bool cuda;
   bool dmabuf;
+  bool dataDirect; // NCCL uses the Data Direct variant of `device`
+  bool hasGidIndex;
+  bool strictOrdering; // NCCL_IB_PCI_RELAXED_ORDERING is off, and the tool can turn relaxed ordering off
+  bool inOrderRecv; // NCCL_IB_OOO_RQ is off, and the tool can turn out-of-order receive off
   bool setupFailed;
   char hostname[IB_BW_HOSTNAME_SIZE];
   char device[IB_BW_NAME_SIZE];
@@ -185,8 +200,10 @@ static bool ibDeviceExists(const char* name) {
 }
 
 // Resolves one segment of a (possibly merged) device name, cutting a "_dma" suffix that sysfs
-// does not know. False when the name is malformed or not present in sysfs.
-static bool resolveDeviceName(const char* start, size_t length, char out[IB_BW_NAME_SIZE]) {
+// does not know: NCCL's name for the Data Direct variant of a device, reported in `dataDirect`.
+// False when the name is malformed or not present in sysfs.
+static bool resolveDeviceName(const char* start, size_t length, char out[IB_BW_NAME_SIZE], bool& dataDirect) {
+  dataDirect = false;
   if (length == 0 || length >= IB_BW_NAME_SIZE) return false;
   memcpy(out, start, length);
   out[length] = '\0';
@@ -194,7 +211,8 @@ static bool resolveDeviceName(const char* start, size_t length, char out[IB_BW_N
   const size_t suffixLength = sizeof(IB_BW_DMA_SUFFIX) - 1;
   if (length <= suffixLength || strcmp(out + length - suffixLength, IB_BW_DMA_SUFFIX) != 0) return false;
   out[length - suffixLength] = '\0';
-  return ibDeviceExists(out);
+  dataDirect = ibDeviceExists(out);
+  return dataDirect;
 }
 
 // Physical devices in a (possibly merged) device name: its '+'-separated segments.
@@ -210,7 +228,141 @@ static int probeCapabilities(LocalInfo* local) {
   int exitCode = ncclDiagChildRun("ib_write_bw --help", IB_BW_TIMEOUT_SEC, output, IB_BW_TOOL_OUTPUT_BYTES);
   local->cuda = strstr(output, "--use_cuda") != nullptr;
   local->dmabuf = local->cuda && strstr(output, "--use_cuda_dmabuf") != nullptr;
+  local->dataDirect = local->dmabuf && strstr(output, "--use_data_direct") != nullptr;
+  local->strictOrdering = strstr(output, "--disable_pcie_relaxed") != nullptr;
+  local->inOrderRecv = strstr(output, "--no_enhanced_reorder") != nullptr;
   return exitCode;
+}
+
+// NCCL takes the service level and the traffic class of its connections from the environment
+// first, then from the communicator's traffic class.
+static int connectionSetting(int param, int trafficClass) {
+  if (param != NCCL_PARAM_VAL_AUTO) return param;
+  return trafficClass == NCCL_CONFIG_UNDEF_INT ? NCCL_PARAM_VAL_AUTO : trafficClass;
+}
+
+// One entry of a port's GID table.
+struct GidEntry {
+  struct in6_addr gid;
+  int roceVersion; // 1 or 2; -1 when sysfs does not report it
+};
+
+// NCCL_IB_ADDR_RANGE as a prefix. An IPv4 address fills the first four bytes; 0 bits is no range.
+struct GidRange {
+  uint8_t address[16];
+  int bits;
+};
+
+// Reads entry `index` of one of a port's GID attributes in sysfs. False past the end of the table and
+// for an entry without a value; both are expected, so nothing is logged.
+static bool readGidAttribute(const char* portPath, const char* attribute, int index, char line[64]) {
+  char path[PATH_MAX];
+  int length = snprintf(path, sizeof(path), "%s/%s/%d", portPath, attribute, index);
+  FILE* file = length > 0 && length < static_cast<int>(sizeof(path)) ? fopen(path, "r") : nullptr;
+  if (file == nullptr) return false;
+  bool ok = fscanf(file, "%63[^\n]", line) == 1;
+  fclose(file);
+  return ok;
+}
+
+// A port's GID table. Sysfs lists every index of the table and reports the unused ones as empty.
+static std::vector<GidEntry> readGidTable(const char* portPath) {
+  std::vector<GidEntry> table;
+  char line[64];
+  for (int index = 0; readGidAttribute(portPath, "gids", index, line); index++) {
+    GidEntry entry = {{}, -1};
+    if (inet_pton(AF_INET6, line, &entry.gid) != 1) entry.gid = {};
+    if (readGidAttribute(portPath, "gid_attrs/types", index, line)) {
+      if (strstr(line, "RoCE v1") != nullptr) entry.roceVersion = 1;
+      if (strstr(line, "RoCE v2") != nullptr) entry.roceVersion = 2;
+    }
+    table.push_back(entry);
+  }
+  return table;
+}
+
+// A GID that carries an IPv4 address, unicast (::ffff:a.b.c.d) or multicast (ff0e::ffff:a.b.c.d).
+static bool gidIsIpv4(const struct in6_addr& gid) {
+  static const uint8_t multicast[12] = {0xff, 0x0e, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+  return IN6_IS_ADDR_V4MAPPED(&gid) || memcmp(gid.s6_addr, multicast, sizeof(multicast)) == 0;
+}
+
+// A GID that is neither empty nor link-local (fe80::/64).
+static bool gidIsValid(const struct in6_addr& gid) {
+  static const uint8_t linkLocal[8] = {0xfe, 0x80};
+  return !IN6_IS_ADDR_UNSPECIFIED(&gid) && memcmp(gid.s6_addr, linkLocal, sizeof(linkLocal)) != 0;
+}
+
+// True when the address of `gid` is within `range`.
+static bool gidInRange(const GidRange& range, const struct in6_addr& gid, bool ipv6) {
+  if (range.bits < 0) return false; // NCCL selects nothing with a negative prefix length
+  const uint8_t* address = ipv6 ? gid.s6_addr : gid.s6_addr + 12; // an IPv4 address is the GID's last four bytes
+  for (int byte = 0, bits = range.bits; bits > 0; byte++, bits -= 8) {
+    const uint8_t mask = bits >= 8 ? 0xff : static_cast<uint8_t>(0xff << (8 - bits));
+    if ((address[byte] ^ range.address[byte]) & mask) return false;
+  }
+  return true;
+}
+
+// Parses NCCL_IB_ADDR_RANGE, an "address/prefix length" of the requested address family. A missing
+// or malformed value is no range.
+static GidRange parseGidRange(const char* text, bool ipv6) {
+  GidRange range = {};
+  char address[64];
+  if (text == nullptr || sscanf(text, "%63[^/]/%d", address, &range.bits) != 2) return {};
+  if (range.bits > (ipv6 ? 128 : 32)) return {};
+  if (inet_pton(ipv6 ? AF_INET6 : AF_INET, address, range.address) != 1) return {};
+  return range;
+}
+
+// The GID index NCCL selects on a RoCE port when NCCL_IB_GID_INDEX is not set. From index 0, it
+// moves to the first entry of the requested address family, then to the first valid entry of that
+// family with the requested RoCE version. Entries outside `range` are passed over. This is the
+// selection of the built-in IB plugin (ncclIbGetGidIndex) and has to stay in step with it.
+static int selectGidIndex(const std::vector<GidEntry>& table, bool ipv6, int roceVersion, const GidRange& range) {
+  int selected = 0;
+  for (int candidate = 1; candidate < static_cast<int>(table.size()); candidate++) {
+    const GidEntry& current = table[selected];
+    const GidEntry& next = table[candidate];
+    if (gidIsIpv4(next.gid) == ipv6 || !gidInRange(range, next.gid, ipv6)) continue;
+    const bool currentWanted = gidIsValid(current.gid) && current.roceVersion == roceVersion;
+    const bool nextWanted = gidIsValid(next.gid) && next.roceVersion == roceVersion;
+    if (gidIsIpv4(current.gid) == ipv6 || (nextWanted && !currentWanted)) selected = candidate;
+  }
+  return selected;
+}
+
+// The GID index NCCL connects with on a RoCE port: NCCL_IB_GID_INDEX, or else, with `selectFromTable`,
+// the one selected in the port's GID table. False on InfiniBand ports, which are addressed by LID and
+// need no GID index, when there is no index to pass, and when sysfs cannot be read.
+static bool roceGidIndex(const char* device, int port, bool selectFromTable, int* gidIndex) {
+  char portPath[PATH_MAX];
+  char linkLayer[32];
+  snprintf(portPath, sizeof(portPath), "/sys/class/infiniband/%s/ports/%d", device, port);
+  (void)ncclOsTopoGetStrFromSys(portPath, "link_layer", linkLayer, sizeof(linkLayer));
+  if (strcmp(linkLayer, "Ethernet") != 0) return false;
+  *gidIndex = ncclParamIbGidIndex();
+  if (*gidIndex != NCCL_PARAM_VAL_AUTO) return true;
+  if (!selectFromTable) return false;
+  const std::vector<GidEntry> table = readGidTable(portPath);
+  if (table.empty()) return false;
+  const char* family = ncclGetEnv("NCCL_IB_ADDR_FAMILY");
+  const bool ipv6 = family != nullptr && strcmp(family, "AF_INET6") == 0;
+  const GidRange range = parseGidRange(ncclGetEnv("NCCL_IB_ADDR_RANGE"), ipv6);
+  *gidIndex = selectGidIndex(table, ipv6, ncclParamIbRoceVersionNum(), range);
+  return true;
+}
+
+// NCCL's settings for its own connections on the measured device, so that the tool takes the same
+// path. Settings the user sets apply with every plugin; the built-in IB plugin's defaults and its GID
+// selection apply only with that plugin, and other plugins keep the tool's defaults.
+static void discoverConnection(const ncclComm* comm, LocalInfo* local) {
+  const bool builtIn = comm->ncclNet == &ncclNetIb;
+  local->sl = connectionSetting(ncclParamIbSl(), comm->config.trafficClass);
+  local->tc = connectionSetting(ncclParamIbTc(), comm->config.trafficClass);
+  local->strictOrdering &= ncclParamIbPciRelaxedOrdering() == 0;
+  local->inOrderRecv &= (builtIn || ncclGetEnv("NCCL_IB_OOO_RQ") != nullptr) && ncclParamIbOooRq() == 0;
+  local->hasGidIndex = roceGidIndex(local->device, local->port, /*selectFromTable=*/builtIn, &local->gidIndex);
 }
 
 static void discoverLocal(ncclComm* comm, LocalInfo* local) {
@@ -222,7 +374,7 @@ static void discoverLocal(ncclComm* comm, LocalInfo* local) {
     return;
   }
 
-  int probeExit = probeCapabilities(local); // also sets local->cuda / local->dmabuf
+  int probeExit = probeCapabilities(local); // also sets the tool's capabilities in `local`
   if (probeExit == 127) {
     DIAG_PRINT("NCCL DIAG [INFO] net bw: required external tool missing in comm 0x%lx", (unsigned long)comm->commHash);
     local->setupFailed = true;
@@ -233,8 +385,6 @@ static void discoverLocal(ncclComm* comm, LocalInfo* local) {
     local->setupFailed = true;
     return;
   }
-  local->cuda &= comm->cudaDev >= 0;
-  local->dmabuf &= local->cuda && comm->dmaBufSupport;
 
   if (comm->ncclNet == nullptr || !pluginSupportsIb(comm->ncclNet->name)) {
     DIAG_PRINT("NCCL DIAG [INFO] net bw: failed: selected network plugin does not support IB in comm 0x%lx",
@@ -263,7 +413,8 @@ static void discoverLocal(ncclComm* comm, LocalInfo* local) {
 
   // Only channel 0's device is validated strictly: its name is what reaches ib_write_bw.
   int device = -1;
-  if (ncclTopoGetLocalNet(comm->topo, comm->rank, /*channelId=*/0, nullptr, &device) != ncclSuccess) {
+  int64_t netId = -1;
+  if (ncclTopoGetLocalNet(comm->topo, comm->rank, /*channelId=*/0, &netId, &device) != ncclSuccess) {
     DIAG_PRINT("NCCL DIAG [INFO] net bw: cannot select a local network device in comm 0x%lx",
                (unsigned long)comm->commHash);
     local->setupFailed = true;
@@ -285,7 +436,8 @@ static void discoverLocal(ncclComm* comm, LocalInfo* local) {
   size_t segmentLength = properties.name == nullptr ?
                            0 :
                            (segmentEnd ? static_cast<size_t>(segmentEnd - properties.name) : strlen(properties.name));
-  if (!resolveDeviceName(properties.name, segmentLength, local->device)) {
+  bool dataDirect = false;
+  if (!resolveDeviceName(properties.name, segmentLength, local->device, dataDirect)) {
     DIAG_PRINT("NCCL DIAG [INFO] net bw: failed: cannot resolve the selected IB device in comm 0x%lx",
                (unsigned long)comm->commHash);
     local->setupFailed = true;
@@ -295,21 +447,43 @@ static void discoverLocal(ncclComm* comm, LocalInfo* local) {
   // Merged members beyond the first are not measured; the count feeds the untested-devices line.
   local->deviceCount = segmentCount(properties.name);
   local->port = properties.port;
+
+  // Measure the memory path NCCL uses with this device: GPU memory only where it enables GPU Direct
+  // RDMA (checked for sends, the stricter direction), Data Direct only on a Data Direct device.
+  enum ncclTopoGdrMode gdrMode = ncclTopoGdrModeDisable;
+  NOWARN(ncclTopoCheckGdr(comm->topo, comm->rank, netId, /*read=*/1, &gdrMode), NCCL_GRAPH);
+  local->cuda &= comm->cudaDev >= 0 && gdrMode != ncclTopoGdrModeDisable;
+  local->dmabuf &= local->cuda && comm->dmaBufSupport;
+  local->dataDirect &= local->dmabuf && dataDirect;
+  discoverConnection(comm, local);
 }
 
 // Builds the ib_write_bw command line; the client form appends the server hostname (the connect
-// target). Returns false on unsafe names or truncation.
+// target). The message size and receive ordering default to the tool's own. Returns false on
+// unsafe names or truncation.
 static bool buildCommand(char* out, int outSize, bool server, const LocalInfo& local, const LocalInfo& serverInfo,
-                         bool cudaEnabled, bool dmabufEnabled, int cudaDev, int port, int qps) {
+                         bool cudaEnabled, bool dmabufEnabled, int cudaDev, int port, int qps,
+                         int size = IB_BW_PAYLOAD_BYTES, bool inOrderRecv = false) {
   if (!isSafeShellArgument(local.device, sizeof(local.device)) ||
       (!server && !isSafeShellArgument(serverInfo.hostname, sizeof(serverInfo.hostname))))
     return false;
   char cuda[80] = "";
   if (cudaEnabled) {
-    snprintf(cuda, sizeof(cuda), " --use_cuda=%d%s", cudaDev, dmabufEnabled ? " --use_cuda_dmabuf" : "");
+    snprintf(cuda, sizeof(cuda), " --use_cuda=%d%s%s", cudaDev, dmabufEnabled ? " --use_cuda_dmabuf" : "",
+             dmabufEnabled && local.dataDirect ? " --use_data_direct" : "");
   }
-  int n = snprintf(out, outSize, "ib_write_bw -d %s -i %d -s %d --report_gbits -q %d -p %d -n %d%s", local.device,
-                   local.port, IB_BW_PAYLOAD_BYTES, qps, port, IB_BW_ITERS, cuda);
+  // NCCL's connection settings; the buffer holds all of them at their longest.
+  char settings[128] = "";
+  int used = 0;
+  if (local.hasGidIndex) used += snprintf(settings + used, sizeof(settings) - used, " -x %d", local.gidIndex);
+  // Only the low four bits of a service level reach the hardware, and the tool rejects larger values.
+  const int sl = local.sl > 0 ? local.sl & 0xf : 0;
+  if (sl > 0) used += snprintf(settings + used, sizeof(settings) - used, " -S %d", sl);
+  if (local.tc > 0) used += snprintf(settings + used, sizeof(settings) - used, " --tclass=%d", local.tc);
+  if (local.strictOrdering) used += snprintf(settings + used, sizeof(settings) - used, " --disable_pcie_relaxed");
+  if (inOrderRecv) used += snprintf(settings + used, sizeof(settings) - used, " --no_enhanced_reorder");
+  int n = snprintf(out, outSize, "ib_write_bw -d %s -i %d -s %d --report_gbits -q %d -p %d -n %d%s%s", local.device,
+                   local.port, size, qps, port, IB_BW_ITERS, settings, cuda);
   if (!server && n > 0 && n < outSize) {
     n += snprintf(out + n, outSize - n, " %s", serverInfo.hostname);
   }
@@ -425,6 +599,10 @@ static double runPair(ncclComm* comm, const LocalInfo* rankInfo, int serverRank,
 
   bool cudaEnabled = serverInfo.cuda && clientInfo.cuda;
   bool dmabufEnabled = cudaEnabled && serverInfo.dmabuf && clientInfo.dmabuf;
+  // The tool needs the same receive ordering and message size on both endpoints. NCCL splits a P2P
+  // chunk across the devices of a merged device, so the measured device carries only its share.
+  bool inOrderRecv = serverInfo.inOrderRecv && clientInfo.inOrderRecv;
+  int size = DIVUP(comm->p2pChunkSize, std::max(1, std::max(serverInfo.deviceCount, clientInfo.deviceCount)));
 
   const LocalInfo& local = rankInfo[comm->rank];
   int port = benchmarkPort(comm, comm->peerInfo[serverRank].nvmlDev);
@@ -437,7 +615,7 @@ static double runPair(ncclComm* comm, const LocalInfo* rankInfo, int serverRank,
   const char* detail = nullptr;
   double sample = -1;
   if (!buildCommand(command, sizeof(command), isServer, local, serverInfo, cudaEnabled, dmabufEnabled, comm->cudaDev,
-                    port, (int)ncclParamIbQpsPerConn())) {
+                    port, (int)ncclParamIbQpsPerConn(), size, inOrderRecv)) {
     detail = "cannot build command";
   }
 
@@ -475,13 +653,15 @@ static double runPair(ncclComm* comm, const LocalInfo* rankInfo, int serverRank,
       // Successful measurements only feed the per-rank aggregates reported on rank 0.
       sample = average;
     } else {
+      // Each endpoint enables Data Direct for itself; name it when either one did.
+      const char* memory = "host";
+      if (dmabufEnabled) memory = serverInfo.dataDirect || clientInfo.dataDirect ? "cuda+data_direct" : "cuda+dmabuf";
+      else if (cudaEnabled) memory = "cuda";
       DIAG_PRINT("NCCL DIAG [INFO] net bw: mode=%s server_rank=%d server_host=%s server_device=%s client_rank=%d "
                  "client_host=%s client_device=%s "
                  "memory=%s %s in comm 0x%lx",
                  cross ? "cross" : "same", serverRank, serverInfo.hostname, serverInfo.device, clientRank,
-                 clientInfo.hostname, clientInfo.device,
-                 cudaEnabled ? (dmabufEnabled ? "cuda+dmabuf" : "cuda") : "host", detail,
-                 (unsigned long)comm->commHash);
+                 clientInfo.hostname, clientInfo.device, memory, detail, (unsigned long)comm->commHash);
     }
   }
   if (!syncPair(comm, isServer, peer, sample)) {

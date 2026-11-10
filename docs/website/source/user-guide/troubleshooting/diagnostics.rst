@@ -139,8 +139,13 @@ Every rank still runs at most one tool instance per phase, and within a phase al
 in parallel. Nodes may differ in rank and device counts; a device without a same-named
 counterpart on the paired node anchors no check.
 
-Both phases measure from GPU memory, including DMA-BUF, when both endpoints and the installed
-tool support it, and from host memory otherwise. Successful runs are not reported individually;
+Both phases measure from GPU memory, including DMA-BUF and Data Direct, when NCCL uses GPU Direct
+RDMA with the device and both endpoints and the installed tool support it, and from host memory
+otherwise. The tool runs with the ``NCCL_IB_SL``, ``NCCL_IB_TC``, ``NCCL_IB_GID_INDEX``,
+``NCCL_IB_PCI_RELAXED_ORDERING`` and ``NCCL_IB_OOO_RQ`` settings, and with the traffic class of the
+communicator when ``NCCL_IB_SL`` or ``NCCL_IB_TC`` is unset. With the internal IB network, unset
+settings follow NCCL's defaults and the GID index is the one NCCL selects.
+Successful runs are not reported individually;
 failed runs are reported per device pair. Each endpoint separately averages the successful same-NIC
 and cross-NIC measurements in which it participated; the per-rank averages are then shared across all
 ranks, and rank 0 prints the minimum, median, and maximum for each mode (tagged ``[OK]``, or
@@ -157,7 +162,8 @@ in a mode are excluded from that comparison. Example output is shown below:
   node0:24563 NCCL DIAG [INFO] net bw: 265.1/391.5/398.0 Gbit/s min/median/max cross-nic bw (across 8 ranks) in comm 0x7a3f9b2c41d05e88
   node0:24563 NCCL DIAG [INFO] net bw: cross-nic rank 3 (node0): 265.1 Gbit/s, >30% off median 391.5 Gbit/s in comm 0x7a3f9b2c41d05e88
 
-Each measurement streams 1000 messages of 64 KiB. A healthy link completes a measurement in well
+Each measurement streams 1000 messages of NCCL's point-to-point network chunk size
+(``NCCL_P2P_NET_CHUNKSIZE``) per physical device. A healthy link completes a measurement in well
 under a second; a severely degraded link runs into the per-tool timeout and is reported as
 ``tool run timed out``.
 The check runs under a fixed overall time allocation, separate from the per-tool timeout that

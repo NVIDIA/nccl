@@ -120,8 +120,11 @@ static bool ncclNdGetPciPath(const GUID* interfaceGuid, char* pciPath, size_t pc
     }
     unsigned int pciDevice = (address >> 16) & 0xffff;
     unsigned int pciFunction = address & 0xffff;
-    if (bus > 0xff || pciDevice > 0x1f || pciFunction > 7) break;
-    snprintf(pciPath, pciPathBytes, "/0000:%02x:%02x.%x", (unsigned int)bus, pciDevice, pciFunction);
+    // CM_DRP_BUSNUMBER packs the PCI segment above the low eight bus bits.
+    unsigned int pciSegment = (unsigned int)bus >> 8;
+    unsigned int pciBus = (unsigned int)bus & 0xff;
+    if (pciSegment > 0xffff || pciDevice > 0x1f || pciFunction > 7) break;
+    snprintf(pciPath, pciPathBytes, "/%04x:%02x:%02x.%x", pciSegment, pciBus, pciDevice, pciFunction);
     found = true;
     break;
   }

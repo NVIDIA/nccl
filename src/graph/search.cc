@@ -1612,13 +1612,6 @@ ncclResult_t ncclTopoGetNetDev(struct ncclComm* comm, int rank, struct ncclTopoG
       }
       NCCLCHECK(ncclTopoGetLocalNet(comm->topo, localRank, channelId, &netId, &netDev));
 
-      // Do not use P2P PXN when GDR reads are disabled
-      if (pxnLevel != 0) {
-        enum ncclTopoGdrMode useGdr;
-        NCCLCHECK(ncclTopoCheckGdr(comm->topo, rank, netId, 1, &useGdr));
-        if (useGdr == ncclTopoGdrModeDisable) pxnLevel = 0;
-      }
-
       // Check that device exists on our node
       if (ncclParamCrossNic() == 0) {
         if (dev) *dev = netDev;
@@ -1644,8 +1637,9 @@ ncclResult_t ncclTopoGetNetDev(struct ncclComm* comm, int rank, struct ncclTopoG
         if (g2 != -1) {
           struct ncclTopoNode* peerGpu = comm->topo->nodes[GPU].nodes + g2;
           int pxnType = ncclParamPxnC2c() ? PATH_P2C : PATH_PXB;
+          // Check GDR read eligibility before selecting a PXN send relay.
           enum ncclTopoGdrMode gdrMode;
-          NCCLCHECK(ncclTopoCheckGdr(comm->topo, peerGpu->gpu.rank, netId, 0, &gdrMode));
+          NCCLCHECK(ncclTopoCheckGdr(comm->topo, peerGpu->gpu.rank, netId, /*send/read=*/1, &gdrMode));
           if (peerGpu->paths[NET][n].type <= pxnType && (gdrMode != ncclTopoGdrModeDisable)) {
             *proxyRank = peerGpu->gpu.rank;
             if (dev) *dev = netDev;

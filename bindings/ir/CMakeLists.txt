@@ -14,6 +14,7 @@ set(LLVM_IMPL_HEADERS
     ${CMAKE_CURRENT_SOURCE_DIR}/src/coop.h
     ${CMAKE_CURRENT_SOURCE_DIR}/src/gin.h
     ${CMAKE_CURRENT_SOURCE_DIR}/src/barrier.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/cft.h
     ${CMAKE_CURRENT_SOURCE_DIR}/src/reduce_copy.h
     ${CMAKE_CURRENT_SOURCE_DIR}/src/util.h
 )

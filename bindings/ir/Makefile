@@ -10,7 +10,7 @@ include ../../makefiles/common.mk
 
 # Source and target files
 LLVM_SRC := src/nccl_device_ir.cu
-LLVM_IMPL_HEADERS := src/core.h src/coop.h src/gin.h src/barrier.h src/reduce_copy.h src/util.h
+LLVM_IMPL_HEADERS := src/core.h src/coop.h src/gin.h src/barrier.h src/cft.h src/reduce_copy.h src/util.h
 BUILDDIR ?= $(abspath ../../build)
 OBJDIR := $(BUILDDIR)/obj/llvm_ir
 LIBDIR := $(BUILDDIR)/lib

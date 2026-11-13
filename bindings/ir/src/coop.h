@@ -15,6 +15,7 @@ struct ncclCoopAny {
     int (*thread_rank)(void const*);
     int (*size)(void const*);
     void (*sync)(void*);
+    bool (*cft_elected)(void const*);
   };
 
   template <typename Impl>
@@ -29,12 +30,22 @@ struct ncclCoopAny {
   __device__ static void sync(void* o) {
     static_cast<Impl*>(o)->sync();
   }
+  // The thread the CFT functions elect for Impl. ncclCoopWarp elects with elect.sync (sm_90+), and CFT
+  // instructions exist only when NCCL_IR_CFT_ENABLE, so other builds use thread_rank() == 0.
+  template <typename Impl>
+  __device__ static bool cft_elected(void const* o) {
+#if NCCL_IR_CFT_ENABLE
+    return nccl::cft::internal::elected(*static_cast<Impl const*>(o));
+#else
+    return static_cast<Impl const*>(o)->thread_rank() == 0;
+#endif
+  }
 
   template <typename Impl>
   __device__ static VTable const* get_vtable() {
     static_assert(sizeof(Impl) <= sizeof(Storage), "Incompatible coop type size");
     static_assert(alignof(Impl) <= alignof(Storage), "Incompatible coop type alignment");
-    static constexpr VTable v = {&thread_rank<Impl>, &size<Impl>, &sync<Impl>};
+    static constexpr VTable v = {&thread_rank<Impl>, &size<Impl>, &sync<Impl>, &cft_elected<Impl>};
     return &v;
   }
 
@@ -63,7 +74,23 @@ struct ncclCoopAny {
   __device__ void sync() {
     vtable->sync(&storage);
   }
+  __device__ bool cft_elected() const {
+    return vtable->cft_elected(&storage);
+  }
 };
+
+// Let ncclCft<ncclCoopAny> elect the same thread as the wrapped coop, e.g. elect.sync for a warp, as
+// ncclCft::pullRed does with ncclCoopWarp. Declared before any ncclCft<ncclCoopAny> use instantiates elected.
+namespace nccl {
+namespace cft {
+namespace internal {
+template <>
+NCCL_DEVICE_INLINE bool elected(ncclCoopAny coop) {
+  return coop.cft_elected();
+}
+} // namespace internal
+} // namespace cft
+} // namespace nccl
 
 static_assert(sizeof(ncclIrCoop) == sizeof(ncclCoopAny), "Coop storage size mismatch");
 static_assert(alignof(ncclIrCoop) == alignof(ncclCoopAny), "Coop storage alignment mismatch");

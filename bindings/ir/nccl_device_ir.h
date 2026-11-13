@@ -17,6 +17,7 @@
 
 #include "nccl_device/core.h"
 #include "nccl_device/gin_barrier.h"
+#include "nccl_device/cft.h"
 
 #include "nccl_device/impl/core__types.h"
 #include "nccl_device/impl/lsa_barrier__types.h"
@@ -66,6 +67,34 @@ struct ncclIrGinBarrierSession {
 
 struct ncclIrBarrierSession {
   uint64_t storage[46];
+};
+
+struct ncclIrCftBarrierSession {
+  uint64_t storage[8];
+};
+
+/****************************** CFT types ************************************/
+
+// Reduction operator for the CFT reductions; see "CFT reductions" for the operators each type supports.
+typedef enum ncclIrCftRedOp {
+  ncclIrCftRedOpSum = 0,
+  ncclIrCftRedOpAnd = 1,
+  ncclIrCftRedOpOr = 2,
+  ncclIrCftRedOpXor = 3,
+  ncclIrCftRedOpMin = 4,
+  ncclIrCftRedOpMax = 5,
+} ncclIrCftRedOp_t;
+
+// Shared-memory mbarrier state used by a ncclIrCft object. Must be placed in
+// CTA shared memory by the caller and must outlive the ncclIrCft.
+struct ncclIrCftSmem {
+  alignas(16) uint64_t storage[2];
+};
+
+// Kernel-local CFT object (opaque storage). Initialized by ncclIrCftInit and
+// finalized by ncclIrCftDestroy; the ncclIrCftSmem it references must outlive it.
+struct ncclIrCft {
+  uint64_t storage[5];
 };
 
 extern "C" {
@@ -413,6 +442,28 @@ __device__ void ncclIrBarrierSessionSync(ncclIrBarrierSession* session, ncclIrCo
 // Collectively finalize all nested sessions and persist the inner LSA epoch. Does not free storage.
 __device__ void ncclIrBarrierSessionDestroy(ncclIrBarrierSession* session);
 
+/************************* CFT Barrier Session APIs **************************/
+// Functional only in CFT-capable builds; see "CFT API".
+
+__device__ void ncclIrCftBarrierSessionInit(ncclIrCftBarrierSession* session, ncclIrCoop const* coop,
+                                            ncclIrDevComm const* comm, uint32_t index, bool multimem);
+__device__ void ncclIrCftBarrierSessionArrive(ncclIrCftBarrierSession* session, ncclIrCoop const* coop,
+                                              cuda::memory_order order, ncclMemProxyType producer,
+                                              ncclMemProxyType consumer);
+__device__ void ncclIrCftBarrierSessionWait(ncclIrCftBarrierSession* session, ncclIrCoop const* coop,
+                                            cuda::memory_order order, ncclMemProxyType producer,
+                                            ncclMemProxyType consumer);
+__device__ void ncclIrCftBarrierSessionSync(ncclIrCftBarrierSession* session, ncclIrCoop const* coop,
+                                            cuda::memory_order order, ncclMemProxyType producer,
+                                            ncclMemProxyType consumer);
+__device__ ncclResult_t ncclIrCftBarrierSessionWaitTimeout(ncclIrCftBarrierSession* session, ncclIrCoop const* coop,
+                                                           cuda::memory_order order, ncclMemProxyType producer,
+                                                           ncclMemProxyType consumer, uint64_t timeoutCycles);
+__device__ ncclResult_t ncclIrCftBarrierSessionSyncTimeout(ncclIrCftBarrierSession* session, ncclIrCoop const* coop,
+                                                           cuda::memory_order order, ncclMemProxyType producer,
+                                                           ncclMemProxyType consumer, uint64_t timeoutCycles);
+__device__ void ncclIrCftBarrierSessionDestroy(ncclIrCftBarrierSession* session);
+
 ////////////////////////////////////////////////////////////////////////////////
 // Reduce and copy APIs
 ////////////////////////////////////////////////////////////////////////////////
@@ -628,6 +679,157 @@ __device__ void ncclIrLsaCopyTma_F8E4M3(ncclIrCoop const* coop, __nv_fp8_e4m3* s
 __device__ void ncclIrLsaCopyTma_F8E5M2(ncclIrCoop const* coop, __nv_fp8_e5m2* src, ncclWindow_t dstWindow,
                                         size_t dstOffset, size_t count, ncclTeam const* team, char* smemPtr,
                                         int smemBytesTotal);
+
+////////////////////////////////////////////////////////////////////////////////
+// CFT API
+////////////////////////////////////////////////////////////////////////////////
+// Functional only when the library is built with IR_ARCH=sm_100 (or newer) and CUDA 13.3 or newer;
+// otherwise these entry points assert at run time, as with the native ncclCft API, and the reductions trap.
+// Host-side setup (CFT team, LE ids, barrier resources) uses the NCCL host API, ncclIrTeamCft and ncclIr*LeInfo.
+
+/*************************** CFT memory fence API *****************************/
+
+__device__ void ncclIrMemFence(ncclIrCoop const* coop, cuda::memory_order order, ncclMemProxyType producer,
+                               ncclMemProxyType consumer, ncclMemFenceScope scope);
+
+/*************************** CFT object lifecycle *****************************/
+
+// Initializes the mbarrier in cftSmem. All threads of coop must call it.
+__device__ void ncclIrCftInit(ncclIrCft* cft, ncclIrCoop const* coop, ncclIrCftSmem* cftSmem);
+__device__ void ncclIrCftDestroy(ncclIrCft* cft);
+
+/**************************** CFT submit and wait *****************************/
+
+__device__ void ncclIrCftSubmit(ncclIrCft* cft, ncclIrCoop const* opCoop);
+__device__ void ncclIrCftFlushSmem(ncclIrCft* cft, ncclIrCoop const* opCoop);
+// hasReport and report may be null.
+__device__ void ncclIrCftFlush(ncclIrCft* cft, ncclIrCoop const* opCoop, bool* hasReport, uint32_t* report);
+__device__ void ncclIrCftWaitCounted(ncclIrCft* cft, ncclIrCoop const* opCoop, cuda::memory_order order,
+                                     ncclMemProxyType consumer, uint64_t* counter, size_t expected,
+                                     uint32_t* abortFlag);
+__device__ ncclResult_t ncclIrCftWaitCountedTimeout(ncclIrCft* cft, ncclIrCoop const* opCoop, cuda::memory_order order,
+                                                    ncclMemProxyType consumer, uint64_t* counter, size_t expected,
+                                                    uint64_t timeoutCycles);
+
+/****************************** CFT data movement *****************************/
+// smemSource/smemDestination must be 16-byte aligned CTA shared memory and bytes a multiple of 16.
+
+__device__ void ncclIrCftPut(ncclIrCft* cft, ncclIrCoop const* opCoop, ncclCftLeId leId, size_t leOffset,
+                             void* smemSource, uint32_t bytes);
+__device__ void ncclIrCftPutCounted(ncclIrCft* cft, ncclIrCoop const* opCoop, ncclCftLeId leId, size_t leOffset,
+                                    size_t counterOffset, void* smemSource, uint32_t bytes);
+__device__ void ncclIrCftPutCpMask(ncclIrCft* cft, ncclIrCoop const* opCoop, ncclCftLeId leId, size_t leOffset,
+                                   void* smemSource, uint32_t bytes, uint16_t cpMask);
+__device__ void ncclIrCftPutMultimem(ncclIrCft* cft, ncclIrCoop const* opCoop, ncclCftLeId leId, size_t leOffset,
+                                     void* smemSource, uint32_t bytes);
+__device__ void ncclIrCftPutMultimemCounted(ncclIrCft* cft, ncclIrCoop const* opCoop, ncclCftLeId leId, size_t leOffset,
+                                            size_t counterOffset, void* smemSource, uint32_t bytes);
+__device__ void ncclIrCftPutMultimemCpMask(ncclIrCft* cft, ncclIrCoop const* opCoop, ncclCftLeId leId, size_t leOffset,
+                                           void* smemSource, uint32_t bytes, uint16_t cpMask);
+__device__ void ncclIrCftGet(ncclIrCft* cft, ncclIrCoop const* opCoop, ncclCftLeId leId, size_t leOffset,
+                             void* smemDestination, uint32_t bytes);
+
+/******************************** CFT reductions ******************************/
+// One entry point per element type, with the operator as an argument. Supported operators per type mirror the
+// PTX fabric.try_red / try_pullred instructions:
+//   I32 I64:  And Or Xor Min Max
+//   U32 U64:  Sum And Or Xor Min Max
+//   F16 BF16: Sum Min Max
+//   F32 F64:  Sum (no F64 PullRed entry point)
+// An unsupported operator for the given type traps at run time. Buffer requirements match CFT data movement.
+
+__device__ void ncclIrCftRed_I32(ncclIrCft* cft, ncclIrCoop const* opCoop, ncclCftLeId leId, size_t leOffset,
+                                 ncclIrCftRedOp_t op, void* smemSource, uint32_t bytes);
+__device__ void ncclIrCftRed_U32(ncclIrCft* cft, ncclIrCoop const* opCoop, ncclCftLeId leId, size_t leOffset,
+                                 ncclIrCftRedOp_t op, void* smemSource, uint32_t bytes);
+__device__ void ncclIrCftRed_I64(ncclIrCft* cft, ncclIrCoop const* opCoop, ncclCftLeId leId, size_t leOffset,
+                                 ncclIrCftRedOp_t op, void* smemSource, uint32_t bytes);
+__device__ void ncclIrCftRed_U64(ncclIrCft* cft, ncclIrCoop const* opCoop, ncclCftLeId leId, size_t leOffset,
+                                 ncclIrCftRedOp_t op, void* smemSource, uint32_t bytes);
+__device__ void ncclIrCftRed_F16(ncclIrCft* cft, ncclIrCoop const* opCoop, ncclCftLeId leId, size_t leOffset,
+                                 ncclIrCftRedOp_t op, void* smemSource, uint32_t bytes);
+__device__ void ncclIrCftRed_BF16(ncclIrCft* cft, ncclIrCoop const* opCoop, ncclCftLeId leId, size_t leOffset,
+                                  ncclIrCftRedOp_t op, void* smemSource, uint32_t bytes);
+__device__ void ncclIrCftRed_F32(ncclIrCft* cft, ncclIrCoop const* opCoop, ncclCftLeId leId, size_t leOffset,
+                                 ncclIrCftRedOp_t op, void* smemSource, uint32_t bytes);
+__device__ void ncclIrCftRed_F64(ncclIrCft* cft, ncclIrCoop const* opCoop, ncclCftLeId leId, size_t leOffset,
+                                 ncclIrCftRedOp_t op, void* smemSource, uint32_t bytes);
+
+__device__ void ncclIrCftRedCounted_I32(ncclIrCft* cft, ncclIrCoop const* opCoop, ncclCftLeId leId, size_t leOffset,
+                                        size_t counterOffset, ncclIrCftRedOp_t op, void* smemSource, uint32_t bytes);
+__device__ void ncclIrCftRedCounted_U32(ncclIrCft* cft, ncclIrCoop const* opCoop, ncclCftLeId leId, size_t leOffset,
+                                        size_t counterOffset, ncclIrCftRedOp_t op, void* smemSource, uint32_t bytes);
+__device__ void ncclIrCftRedCounted_I64(ncclIrCft* cft, ncclIrCoop const* opCoop, ncclCftLeId leId, size_t leOffset,
+                                        size_t counterOffset, ncclIrCftRedOp_t op, void* smemSource, uint32_t bytes);
+__device__ void ncclIrCftRedCounted_U64(ncclIrCft* cft, ncclIrCoop const* opCoop, ncclCftLeId leId, size_t leOffset,
+                                        size_t counterOffset, ncclIrCftRedOp_t op, void* smemSource, uint32_t bytes);
+__device__ void ncclIrCftRedCounted_F16(ncclIrCft* cft, ncclIrCoop const* opCoop, ncclCftLeId leId, size_t leOffset,
+                                        size_t counterOffset, ncclIrCftRedOp_t op, void* smemSource, uint32_t bytes);
+__device__ void ncclIrCftRedCounted_BF16(ncclIrCft* cft, ncclIrCoop const* opCoop, ncclCftLeId leId, size_t leOffset,
+                                         size_t counterOffset, ncclIrCftRedOp_t op, void* smemSource, uint32_t bytes);
+__device__ void ncclIrCftRedCounted_F32(ncclIrCft* cft, ncclIrCoop const* opCoop, ncclCftLeId leId, size_t leOffset,
+                                        size_t counterOffset, ncclIrCftRedOp_t op, void* smemSource, uint32_t bytes);
+__device__ void ncclIrCftRedCounted_F64(ncclIrCft* cft, ncclIrCoop const* opCoop, ncclCftLeId leId, size_t leOffset,
+                                        size_t counterOffset, ncclIrCftRedOp_t op, void* smemSource, uint32_t bytes);
+
+__device__ void ncclIrCftRedMultimem_I32(ncclIrCft* cft, ncclIrCoop const* opCoop, ncclCftLeId leId, size_t leOffset,
+                                         ncclIrCftRedOp_t op, void* smemSource, uint32_t bytes);
+__device__ void ncclIrCftRedMultimem_U32(ncclIrCft* cft, ncclIrCoop const* opCoop, ncclCftLeId leId, size_t leOffset,
+                                         ncclIrCftRedOp_t op, void* smemSource, uint32_t bytes);
+__device__ void ncclIrCftRedMultimem_I64(ncclIrCft* cft, ncclIrCoop const* opCoop, ncclCftLeId leId, size_t leOffset,
+                                         ncclIrCftRedOp_t op, void* smemSource, uint32_t bytes);
+__device__ void ncclIrCftRedMultimem_U64(ncclIrCft* cft, ncclIrCoop const* opCoop, ncclCftLeId leId, size_t leOffset,
+                                         ncclIrCftRedOp_t op, void* smemSource, uint32_t bytes);
+__device__ void ncclIrCftRedMultimem_F16(ncclIrCft* cft, ncclIrCoop const* opCoop, ncclCftLeId leId, size_t leOffset,
+                                         ncclIrCftRedOp_t op, void* smemSource, uint32_t bytes);
+__device__ void ncclIrCftRedMultimem_BF16(ncclIrCft* cft, ncclIrCoop const* opCoop, ncclCftLeId leId, size_t leOffset,
+                                          ncclIrCftRedOp_t op, void* smemSource, uint32_t bytes);
+__device__ void ncclIrCftRedMultimem_F32(ncclIrCft* cft, ncclIrCoop const* opCoop, ncclCftLeId leId, size_t leOffset,
+                                         ncclIrCftRedOp_t op, void* smemSource, uint32_t bytes);
+__device__ void ncclIrCftRedMultimem_F64(ncclIrCft* cft, ncclIrCoop const* opCoop, ncclCftLeId leId, size_t leOffset,
+                                         ncclIrCftRedOp_t op, void* smemSource, uint32_t bytes);
+
+__device__ void ncclIrCftRedMultimemCounted_I32(ncclIrCft* cft, ncclIrCoop const* opCoop, ncclCftLeId leId,
+                                                size_t leOffset, size_t counterOffset, ncclIrCftRedOp_t op,
+                                                void* smemSource, uint32_t bytes);
+__device__ void ncclIrCftRedMultimemCounted_U32(ncclIrCft* cft, ncclIrCoop const* opCoop, ncclCftLeId leId,
+                                                size_t leOffset, size_t counterOffset, ncclIrCftRedOp_t op,
+                                                void* smemSource, uint32_t bytes);
+__device__ void ncclIrCftRedMultimemCounted_I64(ncclIrCft* cft, ncclIrCoop const* opCoop, ncclCftLeId leId,
+                                                size_t leOffset, size_t counterOffset, ncclIrCftRedOp_t op,
+                                                void* smemSource, uint32_t bytes);
+__device__ void ncclIrCftRedMultimemCounted_U64(ncclIrCft* cft, ncclIrCoop const* opCoop, ncclCftLeId leId,
+                                                size_t leOffset, size_t counterOffset, ncclIrCftRedOp_t op,
+                                                void* smemSource, uint32_t bytes);
+__device__ void ncclIrCftRedMultimemCounted_F16(ncclIrCft* cft, ncclIrCoop const* opCoop, ncclCftLeId leId,
+                                                size_t leOffset, size_t counterOffset, ncclIrCftRedOp_t op,
+                                                void* smemSource, uint32_t bytes);
+__device__ void ncclIrCftRedMultimemCounted_BF16(ncclIrCft* cft, ncclIrCoop const* opCoop, ncclCftLeId leId,
+                                                 size_t leOffset, size_t counterOffset, ncclIrCftRedOp_t op,
+                                                 void* smemSource, uint32_t bytes);
+__device__ void ncclIrCftRedMultimemCounted_F32(ncclIrCft* cft, ncclIrCoop const* opCoop, ncclCftLeId leId,
+                                                size_t leOffset, size_t counterOffset, ncclIrCftRedOp_t op,
+                                                void* smemSource, uint32_t bytes);
+__device__ void ncclIrCftRedMultimemCounted_F64(ncclIrCft* cft, ncclIrCoop const* opCoop, ncclCftLeId leId,
+                                                size_t leOffset, size_t counterOffset, ncclIrCftRedOp_t op,
+                                                void* smemSource, uint32_t bytes);
+
+// opCoop must be initialized as a warp (ncclIrCoopInitWarp); any other coop traps at run time.
+// There is no F64 variant.
+__device__ void ncclIrCftPullRed_I32(ncclIrCft* cft, ncclIrCoop const* opCoop, ncclCftLeId leId, size_t leOffset,
+                                     ncclIrCftRedOp_t op, void* smemDestination, uint32_t bytes);
+__device__ void ncclIrCftPullRed_U32(ncclIrCft* cft, ncclIrCoop const* opCoop, ncclCftLeId leId, size_t leOffset,
+                                     ncclIrCftRedOp_t op, void* smemDestination, uint32_t bytes);
+__device__ void ncclIrCftPullRed_I64(ncclIrCft* cft, ncclIrCoop const* opCoop, ncclCftLeId leId, size_t leOffset,
+                                     ncclIrCftRedOp_t op, void* smemDestination, uint32_t bytes);
+__device__ void ncclIrCftPullRed_U64(ncclIrCft* cft, ncclIrCoop const* opCoop, ncclCftLeId leId, size_t leOffset,
+                                     ncclIrCftRedOp_t op, void* smemDestination, uint32_t bytes);
+__device__ void ncclIrCftPullRed_F16(ncclIrCft* cft, ncclIrCoop const* opCoop, ncclCftLeId leId, size_t leOffset,
+                                     ncclIrCftRedOp_t op, void* smemDestination, uint32_t bytes);
+__device__ void ncclIrCftPullRed_BF16(ncclIrCft* cft, ncclIrCoop const* opCoop, ncclCftLeId leId, size_t leOffset,
+                                      ncclIrCftRedOp_t op, void* smemDestination, uint32_t bytes);
+__device__ void ncclIrCftPullRed_F32(ncclIrCft* cft, ncclIrCoop const* opCoop, ncclCftLeId leId, size_t leOffset,
+                                     ncclIrCftRedOp_t op, void* smemDestination, uint32_t bytes);
 
 } // extern "C"
 

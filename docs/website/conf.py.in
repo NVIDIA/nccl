@@ -131,7 +131,32 @@ autodoc_mock_imports = [
     'numpy',
     'packaging',
     'nccl.bindings',
+    'cutlass',
 ]
+
+# nccl.core.device.cute annotates with PEP 604 unions and subscripts over
+# cutlass types (e.g. ``int | cutlass.Integer`` and
+# ``cutlass.Constexpr[type[cutlass.Numeric]]``). Mocked cutlass types do not
+# support ``|``, so build a typing.Union instead; the signature then renders as
+# ``int | cutlass.Integer``. A subscripted mock is named ``X.Y`` by default;
+# name it ``X[Y]`` instead so it renders as written.
+import typing
+
+from sphinx.ext.autodoc.mock import _make_subclass, _MockObject
+from sphinx.util.typing import stringify_annotation
+
+_MockObject.__or__ = lambda self, other: typing.Union[self, other]
+_MockObject.__ror__ = lambda self, other: typing.Union[other, self]
+
+
+def _mock_getitem(self, key):
+    args = key if isinstance(key, tuple) else (key,)
+    params = ', '.join(stringify_annotation(arg) for arg in args)
+    name = f'{self.__name__}[{params}]'
+    return _make_subclass(name, self.__module__, type(self))()
+
+
+_MockObject.__getitem__ = _mock_getitem
 
 # Default options applied to every autodoc directive unless overridden.
 # Members are opt-in: rst pages add `:members:` explicitly on classes whose

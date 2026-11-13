@@ -19,13 +19,15 @@ __all__ = ["Team"]
 class Team:
     """An immutable rank-group value with ``int`` or ``cutlass.Int32`` fields.
 
-    Construct in host Python or traced code; fields retain their supplied
-    values. As an ordinary JIT argument, fields become runtime ``Int32``
-    values.
+    A team is ``n_ranks`` ranks spaced ``stride`` apart in world-rank numbering,
+    of which the calling rank is member ``rank``. Obtain one from
+    :py:attr:`DevComm.team_world`, :py:attr:`DevComm.team_lsa`,
+    :py:attr:`DevComm.team_rail`, :py:meth:`DevComm.team_cft` or
+    :py:attr:`DevComm.team_cft_multimem`. It is the device counterpart of the
+    host :py:class:`~nccl.core.NCCLTeam`. A Team owns no NCCL resources.
 
-    Convert a host :class:`~nccl.core.NCCLTeam` with
-    :func:`~nccl.core.device.cute.runtime.to_cute` before passing it to JIT.
-    A Team owns no NCCL resources.
+    See Also:
+        :ref:`devapi_teams`
     """
 
     # Do not cache storage pointers: Teams can be reconstructed in another scope.

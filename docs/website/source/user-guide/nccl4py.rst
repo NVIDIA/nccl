@@ -16,3 +16,4 @@ Python Bindings (NCCL4Py)
    nccl4py/parameters
    nccl4py/versions
    nccl4py/interop
+   nccl4py/device_cute

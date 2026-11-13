@@ -14,8 +14,14 @@
 #   	make src.build ir.build NCCL_EMIT_LLVM_IR=1 NCCL_EMIT_LTO_IR=1   	once, from the repo root to build libnccl_device.bc and libnccl_device.ltoir
 #   	make -C bindings/ir/tests            							build devapi_<name>_ir and devapi_<name>_ltoir executable for each name
 #   	make -C bindings/ir/tests run        							mpirun -np 2 each of those programs
+#
+# 	On sm_100+ GPUs (e.g. GB200), build the library and the tests for sm_100. The cft test also needs
+# 	CUDA 13.3+ and LLVM 23, because its inline PTX needs PTX ISA 9.3 (ptx93):
+#   	make src.build ir.build NCCL_EMIT_LLVM_IR=1 NCCL_EMIT_LTO_IR=1 IR_ARCH=sm_100
+#   	make -C bindings/ir/tests ARCH=sm_100 run
+# 	Without CFT support, the cft test prints SKIP. With a library built without IR_ARCH=sm_100, it fails.
 
-TESTS := barrier barrier_lsa data_ring data_ring2 reduce_copy signal_ring
+TESTS := barrier barrier_lsa cft data_ring data_ring2 reduce_copy signal_ring
 
 ARCH         ?= sm_90
 NVCC_GENCODE ?= -gencode=arch=compute_$(ARCH:sm_%=%),code=$(ARCH)
@@ -62,6 +68,7 @@ clean:
 # 	llvm link with libnccl_device.bc
 #	optimization pass
 # 	nvlink to get the final cubin
+$(DST)/devapi_cft_ir.cubin: PTX := ptx93
 $(DST)/%_ir.cubin: %_ir.cu $(HDRS) $(BUILDDIR)/lib/libnccl_device.bc
 	mkdir -p $(DST)
 	$(CLANG) -c -emit-llvm -std=c++17 -x cuda --cuda-path=$(CUDA_HOME) --cuda-device-only \

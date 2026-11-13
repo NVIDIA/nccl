@@ -5,7 +5,6 @@
 
 """CuTeDSL views of opaque NCCL resource handles.
 
-Convert host handles with ``runtime.to_cute`` or the view constructor.
 Keep the owning device communicator open until device work completes.
 """
 
@@ -28,7 +27,8 @@ _HostHandle = TypeVar("_HostHandle")
 
 
 class _Handle(Generic[_HostHandle]):
-    """A host handle reference, reconstructed as a native struct SSA value in JIT."""
+    """A host handle reference, reconstructed as a native struct SSA value in
+    JIT."""
 
     _native_type: ClassVar[type]
     _host_type: ClassVar[type]
@@ -71,11 +71,24 @@ class _Handle(Generic[_HostHandle]):
 
 
 class MultimemHandle(_Handle[_resources.MultimemHandle]):
-    """CuTeDSL handle for a mapping from ``DevCommResource.multimem_handle``.
+    """CuTeDSL view of a multimem (multicast) mapping.
+
+    It views the host :py:class:`~nccl.core.MultimemHandle` returned by
+    :py:meth:`nccl.core.DevCommResource.multimem_handle`. The view does not own
+    the mapping: keep the device communicator open until device work completes.
 
     Pass one to :py:meth:`Window.multimem_pointer` or
     :py:meth:`DevComm.resource_buffer_multimem_pointer` to address a team
     other than LSA; for the LSA team use :py:meth:`Window.lsa_multimem_pointer`.
+
+    Args:
+        handle: The host :py:class:`~nccl.core.MultimemHandle`.
+
+    Raises:
+        TypeError: If ``handle`` is not a :py:class:`~nccl.core.MultimemHandle`.
+
+    See Also:
+        :c:type:`ncclMultimemHandle_t`
     """
 
     _native_type = _ir._NcclMultimemHandle
@@ -83,14 +96,48 @@ class MultimemHandle(_Handle[_resources.MultimemHandle]):
 
 
 class LsaBarrierHandle(_Handle[_resources.LsaBarrierHandle]):
-    """CuTeDSL LSA barrier handle from ``DevCommResource.resource_handles``."""
+    """CuTeDSL view of an LSA barrier resource handle.
+
+    It views a host :py:class:`~nccl.core.LsaBarrierHandle` from
+    :py:attr:`nccl.core.DevCommResource.resource_handles`. Use it to construct
+    an :py:class:`LsaBarrierSession`, or as the inner handle of a
+    :py:class:`HybridBarrierSession`. The view does not own the resource: keep
+    the device communicator open until device work completes.
+
+    Args:
+        handle: The host :py:class:`~nccl.core.LsaBarrierHandle`.
+
+    Raises:
+        TypeError: If ``handle`` is not a
+            :py:class:`~nccl.core.LsaBarrierHandle`.
+
+    See Also:
+        :c:type:`ncclLsaBarrierHandle_t`, :cpp:class:`ncclLsaBarrierSession`
+    """
 
     _native_type = _ir._NcclLsaBarrierHandle
     _host_type = _resources.LsaBarrierHandle
 
 
 class GinBarrierHandle(_Handle[_resources.GinBarrierHandle]):
-    """CuTeDSL GIN barrier handle from ``DevCommResource.resource_handles``."""
+    """CuTeDSL view of a GIN barrier resource handle.
+
+    It views a host :py:class:`~nccl.core.GinBarrierHandle` from
+    :py:attr:`nccl.core.DevCommResource.resource_handles`. Use it to construct
+    a :py:class:`GinBarrierSession`, or as the outer handle of a
+    :py:class:`HybridBarrierSession`. The view does not own the resource: keep
+    the device communicator open until device work completes.
+
+    Args:
+        handle: The host :py:class:`~nccl.core.GinBarrierHandle`.
+
+    Raises:
+        TypeError: If ``handle`` is not a
+            :py:class:`~nccl.core.GinBarrierHandle`.
+
+    See Also:
+        :c:type:`ncclGinBarrierHandle_t`, :cpp:class:`ncclGinBarrierSession`
+    """
 
     _native_type = _ir._NcclGinBarrierHandle
     _host_type = _resources.GinBarrierHandle

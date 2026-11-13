@@ -3,27 +3,20 @@
 #
 # See LICENSE.txt for more license information
 
-"""Experimental CuTeDSL bindings for the NCCL device API.
+"""NCCL Device API for CuTeDSL: Enabling GPU Communication in CuTeDSL Kernels
 
-Public device types and operations are available directly from this package.
-Use ``runtime.to_cute(host_object)`` for explicit host argument conversion.
-Compile-only helpers also live in ``runtime``.
+This package lets kernels written in CuTeDSL communicate from the GPU through
+the NCCL device API. A kernel can access peer memory directly (LSA) or through
+multicast (multimem), issue GPU-initiated network transfers and signals (GIN),
+synchronize ranks with barrier sessions, and reduce or copy data across ranks
+(ReduceCopy).
 
-.. warning::
-
-    Experimental and unstable. This subpackage carries no semantic-versioning
-    guarantee: symbols may change or be removed in any release before nccl4py
-    1.0.
-
-    The selected ``libnccl_device.bc`` must match exactly the NCCL version
-    nccl4py was built against -- the ``bindings`` version reported by
-    ``nccl.core.show_versions()``. Resolution prefers
-    ``$NCCL_HOME/lib/libnccl_device.bc`` and otherwise uses the copy from the
-    installed ``nvidia-nccl-cu12`` / ``nvidia-nccl-cu13`` wheel. No version
-    check is performed; a mismatch can cause link errors or incorrect kernel
-    behavior.
-
-See ``examples/cute/00_basic.py`` for a complete, runnable example.
+The host sets up the NCCL resources: it creates the communicator, registers
+memory windows, and creates a device communicator with
+:py:meth:`nccl.core.Communicator.create_dev_comm`. It then passes those
+resources to a ``@cute.jit`` function, where they become device-side views
+such as :py:class:`DevComm` and :py:class:`Window` (see :ref:`cute_jit_args`).
+Kernels use those views to perform communication.
 """
 
 try:

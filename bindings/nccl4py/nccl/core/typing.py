@@ -14,7 +14,7 @@ interfaces for NCCL operations with comprehensive type hints.
 from __future__ import annotations
 
 from enum import IntEnum, IntFlag
-from typing import Any, Protocol, TypeAlias, Union
+from typing import Any, Protocol, TypeAlias
 
 import numpy as _np
 from cuda.core import Buffer, Device, Event, Stream
@@ -487,26 +487,26 @@ class SupportsCAI(Protocol):
     def __cuda_array_interface__(self) -> dict[str, Any]: ...
 
 
-NcclSupportedBuffer: TypeAlias = Union[Buffer, SupportsDLPack, SupportsCAI]
+NcclSupportedBuffer: TypeAlias = Buffer | SupportsDLPack | SupportsCAI
 
 NcclBufferSpec: TypeAlias = NcclSupportedBuffer
 """A buffer object accepted by NCCL operations: a :py:class:`cuda.core.Buffer`,
 an object implementing the DLPack protocol, or an object exposing
 ``__cuda_array_interface__``."""
 
-NcclScalarSpec: TypeAlias = Union[int, float, _np.ndarray, NcclSupportedBuffer]
+NcclScalarSpec: TypeAlias = int | float | _np.ndarray | NcclSupportedBuffer
 """A scalar value: a Python ``int`` / ``float``, a one-element NumPy array,
 or a one-element device buffer in any of the forms accepted by
 :py:data:`NcclBufferSpec`."""
 
-NcclDeviceSpec: TypeAlias = Union[Device, int]
+NcclDeviceSpec: TypeAlias = Device | int
 """A CUDA device: a :py:class:`cuda.core.Device` or an integer device ID."""
 
-NcclStreamSpec: TypeAlias = Union[Stream, IsStreamType, int]
+NcclStreamSpec: TypeAlias = Stream | IsStreamType | int
 """A CUDA stream: a :py:class:`cuda.core.Stream`, an object implementing
 ``__cuda_stream__``, or an integer ``cudaStream_t`` handle. Integer 0 denotes
 the default stream."""
 
-NcclEventSpec: TypeAlias = Union[Event, int]
+NcclEventSpec: TypeAlias = Event | int
 """A CUDA event: a :py:class:`cuda.core.Event` or an integer ``cudaEvent_t``
 handle. Integer 0 is invalid."""

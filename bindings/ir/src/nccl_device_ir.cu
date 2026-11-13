@@ -42,6 +42,12 @@ __attribute__((device)) __attribute__((always_inline)) static unsigned ncclIrAct
 #ifdef NCCL_DEV_COMM_REQUIREMENTS_INITIALIZER
 #error "nccl_device/host.h leaked in: its include guard was renamed, update the #define above"
 #endif
+// Same condition as NCCL_CFT_ENABLE, which nccl_device/impl/cft__funcs.h undefines at its end.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && defined(CUDART_VERSION) && CUDART_VERSION >= 13030
+#define NCCL_IR_CFT_ENABLE 1
+#else
+#define NCCL_IR_CFT_ENABLE 0
+#endif
 #include "util.h"
 
 #include <new>
@@ -50,4 +56,5 @@ __attribute__((device)) __attribute__((always_inline)) static unsigned ncclIrAct
 #include "coop.h"
 #include "gin.h"
 #include "barrier.h"
+#include "cft.h"
 #include "reduce_copy.h"

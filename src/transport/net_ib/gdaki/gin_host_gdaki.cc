@@ -67,12 +67,12 @@ NCCL_PARAM(GinGdakiMaxQpRdAtomic, "GIN_GDAKI_MAX_QP_RD_ATOMIC", -2);
 NCCL_PARAM(GinGdakiLAGAwareDisable, "GIN_GDAKI_LAG_AWARE_DISABLE", 0);
 NCCL_PARAM(GinGdakiCqType, "GIN_GDAKI_CQ_TYPE", 0);
 NCCL_PARAM(GinErrorQuerySec, "GIN_ERROR_QUERY_SEC", 10);
-// Allocate a dedicated GIN-owned Q counter set and attach every GIN QP to it (diagnostic-only).
-// Set to 0 to disable, leaving GIN QPs on the device default counter set (behavior unchanged).
-// Set to 2 to attach GIN QPs to the counter set the kernel gives this port's verbs QPs instead, for stacks where DevX
-// cannot allocate a Q counter set. That set is shared with those QPs; read it in
-// /sys/class/infiniband/<dev>/ports/<port>/hw_counters.
-NCCL_PARAM(GinGdakiQCounter, "GIN_GDAKI_Q_COUNTER", 1);
+// Q counter set of the GIN QPs (diagnostic-only):
+// 2 (default): the set the kernel gives this port's verbs QPs, so GIN traffic and errors show up in
+// /sys/class/infiniband/<dev>/ports/<port>/hw_counters like verbs traffic. The set is shared with those QPs.
+// 1: a dedicated GIN-owned set, whose GIN-only totals the GIN QP error report prints.
+// 0: none, leaving GIN QPs on the device default counter set.
+NCCL_PARAM(GinGdakiQCounter, "GIN_GDAKI_Q_COUNTER", 2);
 USE_NCCL_PARAM(ncclParamIbTimeout, uint8_t);
 USE_NCCL_PARAM(ncclParamIbRetryCnt, uint8_t);
 extern ncclResult_t ncclIbGetPkeyIndex(struct ibv_context* context, uint8_t portNum, struct ibv_port_attr* portAttr,
@@ -1088,9 +1088,15 @@ ncclResult_t ncclGinGdakiCreateContext(void* collComm, ncclGinConfig_t* config, 
   NCCLCHECKGOTO(gdakiCreateVerbsAh(gdaki_ctx, ib_sl, ib_tc, ib_gid_index), status, out);
 
   if (gdaki_ctx->gdev->type == DOCA_GPU_LIB_TYPE_OPEN) {
-    if (ncclParamGinGdakiQCounter() == 2) {
+    int64_t qCounterMode = ncclParamGinGdakiQCounter();
+    if (qCounterMode < 0 || qCounterMode > 2) {
+      WARN("Invalid NCCL_GIN_GDAKI_Q_COUNTER=%ld; expected 0 (none), 1 (dedicated), or 2 (kernel's); using 2",
+           (long)qCounterMode);
+      qCounterMode = 2;
+    }
+    if (qCounterMode == 2) {
       gdakiQCounterBorrow(gdaki_ctx, cComm->ib.context, cComm->ib.pd);
-    } else if (ncclParamGinGdakiQCounter()) {
+    } else if (qCounterMode == 1) {
       gdakiQCounterCreate(gdaki_ctx, cComm->ib.context);
     }
   }

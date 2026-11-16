@@ -38,8 +38,8 @@ static struct ncclProxyOp* proxyOpsPoolOps(struct ncclProxyOpsPool* pool) {
   return (struct ncclProxyOp*)((uint8_t*)pool + pool->opsOffset);
 }
 
-static volatile int* proxyOpsPoolFreeOps(struct ncclProxyOpsPool* pool) {
-  return (volatile int*)((uint8_t*)pool + pool->freeOpsOffset);
+static int* proxyOpsPoolFreeOps(struct ncclProxyOpsPool* pool) {
+  return (int*)((uint8_t*)pool + pool->freeOpsOffset);
 }
 
 // Size the shared mapping as a header, MAX_OPS_PER_PEER operations per local rank, and one free-list head per rank.
@@ -528,17 +528,20 @@ static ncclResult_t ncclLocalOpAppend(struct ncclComm* comm, struct ncclProxyCon
   proxyOps += proxyConn->tpLocalRank;
   struct ncclProxyOpsPool* pool = proxyOps->pool;
   struct ncclProxyOp* poolOps = proxyOpsPoolOps(pool);
-  volatile int* freeOps = proxyOpsPoolFreeOps(pool);
+  int* freeOps = proxyOpsPoolFreeOps(pool);
 
   TIME_START(0);
   int opIndex = proxyOps->freeOp;
   if (opIndex == -1) {
-    // Read the freeOps value and wait for a value different than -1. Once not -1, read the value with acquire and
-    // reset to -1
+    // Claim a published free list with acquire semantics before following its links.
     int freeOp = -1;
-    while (freeOp == -1) {
-      freeOp = COMPILER_ATOMIC_EXCHANGE(&freeOps[tpLocalRank], -1, std::memory_order_acquire);
-      if (freeOp == -1) std::this_thread::yield();
+    for (;;) {
+      freeOp = COMPILER_ATOMIC_LOAD(&freeOps[tpLocalRank], std::memory_order_relaxed);
+      if (freeOp != -1 && COMPILER_ATOMIC_COMPARE_EXCHANGE(&freeOps[tpLocalRank], &freeOp, -1,
+                                                           std::memory_order_acquire, std::memory_order_relaxed)) {
+        break;
+      }
+      std::this_thread::yield();
     }
     opIndex = freeOp;
   }
@@ -865,7 +868,7 @@ static ncclResult_t ncclProxyGetPostedOps(struct ncclProxyState* proxyState, int
   if (state->opsPool == NULL) return ncclInternalError;
   struct ncclProxyOpsPool* pool = state->opsPool;
   struct ncclProxyOp* poolOps = proxyOpsPoolOps(pool);
-  volatile int* poolFreeOps = proxyOpsPoolFreeOps(pool);
+  int* poolFreeOps = proxyOpsPoolFreeOps(pool);
   struct ncclProfilerEventRef eHandle = {};
 
   if (state->nextOps != -1) goto process_nextops;
@@ -1597,7 +1600,7 @@ static ncclResult_t proxyProgressInit(struct ncclProxyState* proxyState) {
   size_t opsOffset, freeOpsOffset, poolSize;
   struct ncclProxyOpsPool* pool = nullptr;
   struct ncclProxyOp* poolOps = nullptr;
-  volatile int* freeOps = nullptr;
+  int* freeOps = nullptr;
   if (state->opsPool == NULL) {
     NCCLCHECK(computeProxyOpsPoolLayout(proxyState->tpLocalnRanks, &opsOffset, &freeOpsOffset, &poolSize));
     NCCLCHECK(ncclCalloc(&state->freeOp, proxyState->tpLocalnRanks));

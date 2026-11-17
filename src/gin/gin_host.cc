@@ -17,6 +17,9 @@
 #include "compiler.h"
 #include <cmath>
 
+extern int64_t ncclParamDmaBufEnable();
+extern ncclResult_t getDmaBufFd(void* addr, size_t length, int* fd, bool forceNonDataDirect = false);
+
 NCCL_PARAM(GinEnable, "GIN_ENABLE", 1);
 
 // Backend version compatibility. Index: backend version. Value: min compatible NCCL version
@@ -665,8 +668,21 @@ ncclResult_t ncclGinRegister(struct ncclComm* comm, void* address, size_t size,
     }
     for (int commIdx = 0; commIdx < backend->ginCommCount; commIdx++) {
       int slot = backendIdx * NCCL_GIN_MAX_CONNECTIONS + commIdx;
-      NCCLCHECK(backend->ncclGin->regMrSym(backend->ginComms[commIdx], address, size, memType, mrFlags,
-                                           &ginHostWins[slot], &ginDevWins[slot]));
+      ncclResult_t res = ncclInvalidUsage;
+      if (memType == NCCL_PTR_CUDA && ncclParamDmaBufEnable() && backend->ncclGin->regMrSymDmaBuf &&
+          (backend->ginProps[commIdx].ptrSupport & NCCL_PTR_DMABUF)) {
+        int fd = -1;
+        if (getDmaBufFd(address, size, &fd) == ncclSuccess) {
+          res = backend->ncclGin->regMrSymDmaBuf(backend->ginComms[commIdx], address, size, memType, 0, fd, mrFlags,
+                                                 &ginHostWins[slot], &ginDevWins[slot]);
+          close(fd);
+        }
+      }
+      if (res != ncclSuccess) {
+        res = backend->ncclGin->regMrSym(backend->ginComms[commIdx], address, size, memType, mrFlags,
+                                         &ginHostWins[slot], &ginDevWins[slot]);
+      }
+      NCCLCHECK(res);
       if (ginHostWins[slot] == NULL) {
         WARN("rank %d - GIN Symmetric register failed: buff %p, size %ld", comm->rank, address, size);
         return ncclSystemError;

@@ -196,8 +196,8 @@ class Primitives<T, RedOp, Fan, Direct, ProtoLL128, P2p, isNetOffload>
         needReload = false;
         NVCC_PRAGMA_UNROLL_AUTO
         for (int u = 0; u < ELEMS_PER_THREAD; u += 2) {
-          load128(ptr + u * WARP_SIZE, vr[u], vr[u + 1]);
-          needReload |= flagThread && (vr[u + 1] != flag);
+          uint64_t flagValue = ld_volatile_global(ptr + u * WARP_SIZE + 1);
+          needReload |= flagThread && (flagValue != flag);
         }
         needReload &= (0 == checkAbort(abort, 1, spins));
       } while (__any_sync(WARP_MASK, needReload));

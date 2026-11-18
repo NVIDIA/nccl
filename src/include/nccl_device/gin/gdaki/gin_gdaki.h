@@ -623,6 +623,24 @@ struct ncclGinApi_Put<NCCL_NET_DEVICE_GIN_GDAKI> {
 };
 
 template <>
+struct ncclGinApi_Multicast<NCCL_NET_DEVICE_GIN_GDAKI> {
+  template <typename Coop>
+  NCCL_DEVICE_INLINE static void call(ncclGinCtx ctx, Coop coop, bool valid, int peer, ncclGinWindow_t dstWin,
+                                      size_t dstOff, ncclGinWindow_t srcWin, size_t srcOff, size_t bytes,
+                                      ncclGinSignalDescriptor signal, ncclGinSignalOp_t signalOp, uint64_t signalOpArg,
+                                      bool hasCounter, ncclGinCounter_t counterId, cuda::thread_scope required,
+                                      cuda::thread_scope given, uint32_t optFlags = ncclGinOptFlagsDefault) {
+    // Each thread with a destination posts it as its own put.
+    if (valid) {
+      ncclGinApi_Put<NCCL_NET_DEVICE_GIN_GDAKI>::call(ctx, ncclCoopThread(), peer, /*hasWins=*/true, dstWin, dstOff,
+                                                      srcWin, srcOff, bytes, signal, signalOp, signalOpArg, hasCounter,
+                                                      counterId, /*hasDescriptor=*/false, nullptr, required, given,
+                                                      optFlags);
+    }
+  }
+};
+
+template <>
 struct ncclGinApi_PutValue<NCCL_NET_DEVICE_GIN_GDAKI> {
   template <typename Coop, typename T>
   NCCL_DEVICE_INLINE static void call(ncclGinCtx ctx, Coop coop, int peer, ncclGinWindow_t dstWin, size_t dstOff,

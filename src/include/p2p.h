@@ -54,11 +54,12 @@ struct ncclIpcRegInfo {
 
 ncclResult_t ncclP2pAllocateShareableBuffer(size_t size, int directMap, ncclIpcDesc* ipcDesc, void** ptr,
                                             int peerRank = -1, struct ncclMemManager* manager = nullptr,
-                                            ncclMemType_t memtype = ncclMemPersist, bool skipLegacyIpcExport = false);
+                                            ncclMemType_t memtype = ncclMemOffload, unsigned flags = ncclMemPersistHint,
+                                            bool skipLegacyIpcExport = false);
 ncclResult_t ncclP2pFreeShareableBuffer(ncclIpcDesc* ipcDesc);
 ncclResult_t ncclP2pImportShareableBuffer(struct ncclComm* comm, int peer, size_t size, ncclIpcDesc* ipcDesc,
                                           void** devMemPtr, void* ownerPtr = nullptr,
-                                          ncclMemType_t memType = ncclMemPersist);
+                                          unsigned flags = ncclMemPersistHint);
 ncclResult_t ncclIpcLocalRegisterBuffer(ncclComm* comm, const void* userbuff, size_t buffSize, int* peerRanks,
                                         int nPeers, ncclIpcRegType type, int* regBufFlag, uintptr_t* offsetOut,
                                         uintptr_t** peerRmtAddrsOut);

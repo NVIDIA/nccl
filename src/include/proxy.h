@@ -284,6 +284,8 @@ struct ncclProxyProgressState {
 
   std::thread thread;
   std::atomic<int> stop{0};
+  std::atomic<bool> suspendRequested{false};
+  std::atomic<bool> suspended{false};
   struct ncclProxyPeer** localPeers;
   struct ncclSharedNetComms* netComms[NCCL_MAX_NETDEVS];
   struct ncclProxyArgs* active;
@@ -472,6 +474,8 @@ ncclResult_t ncclProxyClientQueryFdBlocking(struct ncclComm* comm, struct ncclPr
 ncclResult_t ncclProxyClientBatchQueryFdBlocking(struct ncclComm* comm, struct ncclProxyConnector* proxyConn,
                                                  ncclIpcFd* localFds, ncclIpcFd* rmtFds, int numSegments);
 
+ncclResult_t ncclProxySuspend(struct ncclComm* comm);
+ncclResult_t ncclProxyResume(struct ncclComm* comm);
 ncclResult_t ncclProxyStop(struct ncclComm* comm);
 ncclResult_t ncclProxyShmUnlink(struct ncclComm* comm);
 ncclResult_t ncclProxyDestroy(struct ncclComm* comm);

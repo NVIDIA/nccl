@@ -316,6 +316,7 @@ static ncclResult_t commFree(ncclComm_t comm) {
     NCCLCHECK(ncclSymkFinalize(comm));
     NCCLCHECK(ncclDevrFinalize(comm));
   }
+  NCCLCHECK(ncclRegCleanup(comm));
   NCCLCHECK(ncclRasCommFini(comm));
 
   /* in commReclaim, we have guaranteed only last rank which calls ncclCommDestroy() will
@@ -409,8 +410,6 @@ static ncclResult_t commFree(ncclComm_t comm) {
   free(comm->topParentRanks);
   free(comm->topParentLocalRanks);
   free(comm->gproxyConn);
-
-  NCCLCHECK(ncclRegCleanup(comm));
 
   // Release the shared NVLS MC group only after the registration cache is cleaned.
   NCCLCHECK(ncclNvlsFree(comm));
@@ -3247,6 +3246,7 @@ static ncclResult_t commDestroySync(struct ncclAsyncJob* job_) {
   struct ncclCommFinalizeAsyncJob* job = (struct ncclCommFinalizeAsyncJob*)job_;
   ncclComm_t comm = job->comm;
   ncclResult_t ret = ncclSuccess;
+  ncclResult_t regResult = ncclSuccess;
 
   CUDACHECKGOTO(cudaSetDevice(comm->cudaDev), ret, fail);
 
@@ -3280,6 +3280,9 @@ static ncclResult_t commDestroySync(struct ncclAsyncJob* job_) {
              comm->commHash, comm->rank);
       }
     }
+    // Release proxy-backed resources before shutdown, but keep records until
+    // CE/RMA and other window owners drop their registration handles in commFree.
+    NCCLCHECKIGNORE(ncclRegFinalize(comm), regResult);
     if (COMPILER_ATOMIC_LOAD(comm->abortFlag, std::memory_order_acquire) == 0) {
       int* hostRanks;
       int hostRank = 0;
@@ -3316,6 +3319,7 @@ static ncclResult_t commDestroySync(struct ncclAsyncJob* job_) {
   }
 
 exit:
+  if (regResult != ncclSuccess && ret == ncclSuccess) ret = regResult;
   return ret;
 fail:
   goto exit;
@@ -3324,8 +3328,12 @@ fail:
 static ncclResult_t commCleanup(ncclComm_t comm) {
   CUDACHECK(cudaSetDevice(comm->cudaDev));
   NCCLCHECK(ncclTuningFinalize(comm));
-  NCCLCHECK(commFree(comm));
-  return ncclSuccess;
+  // Revoke and incomplete initialization can bypass normal finalization.
+  // Retain records for window teardown, even if backend deregistration fails.
+  ncclResult_t ret = ncclSuccess;
+  NCCLCHECKIGNORE(ncclRegFinalize(comm), ret);
+  NCCLCHECKIGNORE(commFree(comm), ret);
+  return ret;
 }
 
 NCCL_API(ncclResult_t, ncclCommFinalize, ncclComm_t comm);

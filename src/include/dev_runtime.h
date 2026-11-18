@@ -160,6 +160,11 @@ ncclResult_t ncclGpuGetCliqueIds(CUdevice dev, uint32_t* unicastId, uint32_t* mu
 ncclResult_t ncclDevrInitOnce(struct ncclComm* comm);
 ncclResult_t ncclDevrFinalize(struct ncclComm* comm);
 
+// suspend/resume
+ncclResult_t ncclDevrSuspendCheck(struct ncclComm* comm);
+ncclResult_t ncclDevrSuspend(struct ncclComm* comm);
+ncclResult_t ncclDevrResume(struct ncclComm* comm);
+
 // If found *outWinHost will be populated and *outWinId >= 0, otherwise *outWinId == -1
 ncclResult_t ncclDevrFindWindow(struct ncclComm* comm, void const* userPtr, struct ncclDevrWindow** outWin);
 

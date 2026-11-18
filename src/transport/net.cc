@@ -85,6 +85,29 @@ struct connectMap {
   } offsets;
 };
 
+// Host staging leaves no GPU allocation or GDRCopy mapping owned by NET.
+// Check the map: NCCL_DIRECT_NIC can be cleared by the remote peer's GDR mode.
+ncclResult_t ncclNetCheckGpuSuspend(struct ncclConnector* conn) {
+  struct connectMap* map = (struct connectMap*)conn->transportResources;
+  if (!map) {
+    WARN("GPU suspend unsupported: NET connection has no resource map");
+    return ncclInvalidUsage;
+  }
+  if (map->mems[NCCL_NET_MAP_DEVMEM].size) {
+    WARN("GPU suspend unsupported: NET connection has GPU protocol buffers");
+    return ncclInvalidUsage;
+  }
+  if (map->mems[NCCL_NET_MAP_SHARED_DEVMEM].size) {
+    WARN("GPU suspend unsupported: NET connection has shared GPU buffers");
+    return ncclInvalidUsage;
+  }
+  if (map->mems[NCCL_NET_MAP_GDCMEM].size) {
+    WARN("GPU suspend unsupported: NET connection has a GDRCopy mapping");
+    return ncclInvalidUsage;
+  }
+  return ncclSuccess;
+}
+
 struct sendNetResources {
   struct connectMap map;
   void* netSendComm;
@@ -501,20 +524,20 @@ static ncclResult_t sendConnect(struct ncclComm* comm, struct ncclConnect* conne
     if (!map->sameProcess) NCCLCHECK(netMapShm(comm, &send->proxyConn, map->mems + NCCL_NET_MAP_HOSTMEM));
     if (map->mems[NCCL_NET_MAP_DEVMEM].size) {
       map->mems[NCCL_NET_MAP_DEVMEM].gpuPtr = NULL;
-      // NET transport import: No ownerVA available, mark as Persist (do not release)
-      NCCLCHECK(ncclP2pImportShareableBuffer(comm, send->proxyConn.rank, map->mems[NCCL_NET_MAP_DEVMEM].size,
-                                             &map->mems[NCCL_NET_MAP_DEVMEM].ipcDesc,
-                                             (void**)&map->mems[NCCL_NET_MAP_DEVMEM].gpuPtr, nullptr, ncclMemPersist));
+      // No owner VA: retain this import during MEM; GPU preflight rejects its NET path.
+      NCCLCHECK(ncclP2pImportShareableBuffer(
+        comm, send->proxyConn.rank, map->mems[NCCL_NET_MAP_DEVMEM].size, &map->mems[NCCL_NET_MAP_DEVMEM].ipcDesc,
+        (void**)&map->mems[NCCL_NET_MAP_DEVMEM].gpuPtr, nullptr, ncclMemPersistHint));
       map->mems[NCCL_NET_MAP_DEVMEM].cpuPtr = NULL;
     }
     if (map->mems[NCCL_NET_MAP_SHARED_DEVMEM].size) {
       void** sharedDevMemPtr = comm->proxyState->sharedDevMems + send->proxyConn.tpLocalRank;
       if (*sharedDevMemPtr == NULL) {
         map->mems[NCCL_NET_MAP_SHARED_DEVMEM].gpuPtr = NULL;
-        // NET transport shared import: No ownerVA, mark as Persist (do not release)
+        // No owner VA: retain this import during MEM; GPU preflight rejects its NET path.
         NCCLCHECK(ncclP2pImportShareableBuffer(comm, send->proxyConn.rank, map->mems[NCCL_NET_MAP_SHARED_DEVMEM].size,
                                                &map->mems[NCCL_NET_MAP_SHARED_DEVMEM].ipcDesc, sharedDevMemPtr, nullptr,
-                                               ncclMemPersist));
+                                               ncclMemPersistHint));
       }
       map->mems[NCCL_NET_MAP_SHARED_DEVMEM].gpuPtr = (char*)(*sharedDevMemPtr);
       map->mems[NCCL_NET_MAP_SHARED_DEVMEM].cpuPtr = NULL;
@@ -690,9 +713,12 @@ static ncclResult_t sharedNetBuffersInit(struct ncclProxyState* proxyState, int 
 
   if (cuda && state->cudaBuff == NULL) {
     if (sameProcess == 0 || ncclCuMemEnable()) {
-      NCCLCHECK(ncclP2pAllocateShareableBuffer(state->size, 0, &state->ipcDesc, (void**)&state->cudaBuff));
+      NCCLCHECK(ncclP2pAllocateShareableBuffer(state->size, 0, &state->ipcDesc, (void**)&state->cudaBuff, -1,
+                                               proxyState->memManager, ncclMemOffload,
+                                               ncclMemPersistHint | ncclMemNicRegistered));
     } else {
-      NCCLCHECK(ncclCudaCalloc(&state->cudaBuff, state->size, proxyState->memManager));
+      NCCLCHECK(ncclCudaCalloc(&state->cudaBuff, state->size, proxyState->memManager, ncclMemOffload,
+                               ncclMemPersistHint | ncclMemNicRegistered));
     }
   }
   if (!cuda && state->hostBuff == NULL) {
@@ -963,12 +989,13 @@ static ncclResult_t sendProxyConnect(struct ncclProxyConnection* connection, str
     if (resources->shared == 0) {
       if (!map->sameProcess || ncclCuMemEnable()) {
         ALIGN_SIZE(map->mems[NCCL_NET_MAP_DEVMEM].size, CUDA_IPC_MIN);
-        NCCLCHECK(ncclP2pAllocateShareableBuffer(map->mems[NCCL_NET_MAP_DEVMEM].size, 0,
-                                                 &map->mems[NCCL_NET_MAP_DEVMEM].ipcDesc,
-                                                 (void**)&map->mems[NCCL_NET_MAP_DEVMEM].gpuPtr));
+        NCCLCHECK(ncclP2pAllocateShareableBuffer(
+          map->mems[NCCL_NET_MAP_DEVMEM].size, 0, &map->mems[NCCL_NET_MAP_DEVMEM].ipcDesc,
+          (void**)&map->mems[NCCL_NET_MAP_DEVMEM].gpuPtr, -1, proxyState->memManager, ncclMemOffload,
+          ncclMemPersistHint | ncclMemNicRegistered));
       } else {
         NCCLCHECK(ncclCudaCalloc(&map->mems[NCCL_NET_MAP_DEVMEM].gpuPtr, map->mems[NCCL_NET_MAP_DEVMEM].size,
-                                 proxyState->memManager));
+                                 proxyState->memManager, ncclMemOffload, ncclMemPersistHint | ncclMemNicRegistered));
       }
       map->mems[NCCL_NET_MAP_DEVMEM].cpuPtr = map->mems[NCCL_NET_MAP_DEVMEM].gpuPtr;
     }
@@ -1144,12 +1171,13 @@ static ncclResult_t recvProxyConnect(struct ncclProxyConnection* connection, str
   if (map->mems[NCCL_NET_MAP_DEVMEM].size) {
     if (resources->shared == 0) {
       if (ncclCuMemEnable()) {
-        NCCLCHECK(ncclP2pAllocateShareableBuffer(map->mems[NCCL_NET_MAP_DEVMEM].size, 0,
-                                                 &map->mems[NCCL_NET_MAP_DEVMEM].ipcDesc,
-                                                 (void**)&map->mems[NCCL_NET_MAP_DEVMEM].gpuPtr));
+        NCCLCHECK(ncclP2pAllocateShareableBuffer(
+          map->mems[NCCL_NET_MAP_DEVMEM].size, 0, &map->mems[NCCL_NET_MAP_DEVMEM].ipcDesc,
+          (void**)&map->mems[NCCL_NET_MAP_DEVMEM].gpuPtr, -1, proxyState->memManager, ncclMemOffload,
+          ncclMemPersistHint | ncclMemNicRegistered));
       } else {
         NCCLCHECK(ncclCudaCalloc(&map->mems[NCCL_NET_MAP_DEVMEM].gpuPtr, map->mems[NCCL_NET_MAP_DEVMEM].size,
-                                 proxyState->memManager));
+                                 proxyState->memManager, ncclMemOffload, ncclMemPersistHint | ncclMemNicRegistered));
       }
       map->mems[NCCL_NET_MAP_DEVMEM].cpuPtr = map->mems[NCCL_NET_MAP_DEVMEM].gpuPtr;
     }

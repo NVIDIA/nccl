@@ -882,8 +882,10 @@ static ncclResult_t ncclProxyGetPostedOps(struct ncclProxyState* proxyState, int
         ncclProfilerStartProxyCtrlEvent(proxyState->profilerContext, &eHandle);
         ncclProfilerRecordProxyCtrlEventState(&eHandle, 0, ncclProfilerProxyCtrlSleep);
         // Predicate avoids lost wakeups and guarantees we observe stop after ncclProxyProgressDestroy.
-        pool->cond.wait(lock,
-                        [&]() { return pool->nextOps != -1 || state->stop.load(std::memory_order_acquire) != 0; });
+        pool->cond.wait(lock, [&]() {
+          return pool->nextOps != -1 || state->stop.load(std::memory_order_acquire) != 0 ||
+                 state->suspendRequested.load(std::memory_order_acquire);
+        });
         ncclProfilerRecordProxyCtrlEventState(&eHandle, 0, ncclProfilerProxyCtrlWakeup);
         ncclProfilerStopProxyCtrlEvent(&eHandle);
       }
@@ -1038,10 +1040,30 @@ void* ncclProxyProgress(void* proxyState_) {
         std::this_thread::yield(); // No request progressed. Let others run.
       }
     }
+    if (state->suspendRequested.load(std::memory_order_relaxed)) {
+      struct ncclProxyOpsPool* pool = state->opsPool;
+      std::unique_lock<std::mutex> lock(pool->mutex);
+      if (!state->active && state->nextOps == -1 && pool->nextOps == -1) {
+        state->suspended.store(true, std::memory_order_release);
+        pool->cond.notify_all();
+        pool->cond.wait(lock, [&]() {
+          return !state->suspendRequested.load(std::memory_order_acquire) ||
+                 state->stop.load(std::memory_order_acquire) != 0;
+        });
+        state->suspended.store(false, std::memory_order_release);
+        pool->cond.notify_all();
+      }
+    }
     lastIdle = idle;
     stopv = state->stop.load(std::memory_order_acquire);
   } while ((stopv == 0 || (stopv == 1 && state->active)) &&
            COMPILER_ATOMIC_LOAD(proxyState->abortFlag, std::memory_order_acquire) == 0);
+  // Wake suspend/resume waiters on error or shutdown as well as normal resume.
+  if (state->opsPool) {
+    std::lock_guard<std::mutex> lock(state->opsPool->mutex);
+    state->suspended.store(false, std::memory_order_release);
+    state->opsPool->cond.notify_all();
+  }
   return NULL;
 }
 
@@ -1062,6 +1084,44 @@ ncclResult_t ncclProxyStart(struct ncclComm* comm) {
   return ncclSuccess;
 }
 
+static ncclResult_t proxyProgressStatus(struct ncclProxyState* proxyState) {
+  ncclResult_t ret = COMPILER_ATOMIC_LOAD(&proxyState->asyncResult, std::memory_order_acquire);
+  if (ret != ncclSuccess) return ret;
+  if (proxyState->progressState.stop.load(std::memory_order_acquire) != 0 ||
+      COMPILER_ATOMIC_LOAD(proxyState->abortFlag, std::memory_order_acquire) != 0)
+    return ncclInvalidUsage;
+  return ncclSuccess;
+}
+
+// Application work is quiesced before this fence. Drain requests, including
+// queued work not yet appended to the active list, without closing endpoints.
+ncclResult_t ncclProxySuspend(struct ncclComm* comm) {
+  if (!comm->proxyState) return ncclSuccess;
+  struct ncclProxyProgressState* state = &comm->proxyState->progressState;
+  if (!state->opsPool || !state->thread.joinable()) return ncclSuccess;
+  struct ncclProxyOpsPool* pool = state->opsPool;
+  std::unique_lock<std::mutex> lock(pool->mutex);
+  state->suspendRequested.store(true, std::memory_order_release);
+  pool->cond.notify_all();
+  pool->cond.wait(lock, [&]() {
+    return state->suspended.load(std::memory_order_acquire) || proxyProgressStatus(comm->proxyState) != ncclSuccess;
+  });
+  return proxyProgressStatus(comm->proxyState);
+}
+
+ncclResult_t ncclProxyResume(struct ncclComm* comm) {
+  if (!comm->proxyState) return ncclSuccess;
+  struct ncclProxyProgressState* state = &comm->proxyState->progressState;
+  if (!state->opsPool || !state->thread.joinable()) return ncclSuccess;
+  std::unique_lock<std::mutex> lock(state->opsPool->mutex);
+  state->suspendRequested.store(false, std::memory_order_release);
+  state->opsPool->cond.notify_all();
+  state->opsPool->cond.wait(lock, [&]() {
+    return !state->suspended.load(std::memory_order_acquire) || proxyProgressStatus(comm->proxyState) != ncclSuccess;
+  });
+  return proxyProgressStatus(comm->proxyState);
+}
+
 static ncclResult_t ncclProxyProgressCreate(struct ncclProxyState* proxyState) {
   struct ncclProxyProgressState* state = &proxyState->progressState;
   if (!state->thread.joinable()) {
@@ -1080,9 +1140,9 @@ ncclResult_t ncclProxyProgressDestroy(struct ncclProxyState* proxyState) {
       std::lock_guard<std::mutex> lock(state->opsPool->mutex);
       state->stop.store(1, std::memory_order_release);
 #if defined(NCCL_OS_LINUX)
-      state->opsPool->cond.notify_one();
+      state->opsPool->cond.notify_all();
 #elif defined(NCCL_OS_WINDOWS)
-      state->opsPool->cond.notify_one();
+      state->opsPool->cond.notify_all();
 #endif
     }
     state->thread.join();

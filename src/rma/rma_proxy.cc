@@ -149,7 +149,8 @@ static ncclResult_t ncclRmaProxyCtxAlloc(struct ncclComm* comm, ncclRma_t* rmaCo
   size_t signalSlots = (size_t)comm->nRanks * comm->config.numRmaSig;
   size_t signalsBufSize = signalSlots * sizeof(uint64_t);
   NCCLCHECK(ncclCuMemAlloc((void**)&rmaProxyCtx->signalsDev, &rmaProxyCtx->signalsCumemhandle, CU_MEM_HANDLE_TYPE_NONE,
-                           signalsBufSize, comm->memManager));
+                           signalsBufSize, comm->memManager, ncclMemOffload,
+                           ncclMemPersistHint | ncclMemNicRegistered));
   CUDACHECK(cudaMemset(rmaProxyCtx->signalsDev, 0, signalsBufSize));
   NCCLCHECK(ncclRmaProxyRegMrSym(
     rmaComm, rmaProxyCtx->rmaCollComm, rmaProxyCtx->props, rmaProxyCtx->signalsDev, signalsBufSize, NCCL_PTR_CUDA,
@@ -223,7 +224,8 @@ static ncclResult_t ncclRmaProxyCtxAllocGraph(struct ncclComm* comm, ncclRma_t* 
   // Allocate the flush buffer on the GPU and then register the memory region with the RMA plugin.
   size_t flushBufSize = comm->nRanks * sizeof(uint64_t);
   NCCLCHECK(ncclCuMemAlloc((void**)&rmaProxyCtx->flushBufDev, &rmaProxyCtx->flushBufCumemhandle,
-                           CU_MEM_HANDLE_TYPE_NONE, flushBufSize, comm->memManager));
+                           CU_MEM_HANDLE_TYPE_NONE, flushBufSize, comm->memManager, ncclMemOffload,
+                           ncclMemPersistHint | ncclMemNicRegistered));
   CUDACHECK(cudaMemset(rmaProxyCtx->flushBufDev, 0, flushBufSize));
   NCCLCHECK(ncclRmaProxyRegMrSym(rmaComm, rmaProxyCtx->rmaCollComm, rmaProxyCtx->props, rmaProxyCtx->flushBufDev,
                                  flushBufSize, NCCL_PTR_CUDA, NCCL_NET_MR_FLAG_FORCE_SO,

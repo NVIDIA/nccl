@@ -550,7 +550,7 @@ static void ncclDiagP2pImportMappings(struct ncclComm* comm, const int* ranks, i
     } else {
       importRet =
         ncclP2pImportShareableBuffer(comm, dst, memDescs[dstSlot].bytes, &memDescs[dstSlot].ipcDesc,
-                                     &mappings[dstSlot].ptr, (void*)memDescs[dstSlot].directPtr, ncclMemScratch);
+                                     &mappings[dstSlot].ptr, (void*)memDescs[dstSlot].directPtr, ncclMemNoFlags);
       if (mappings[dstSlot].ptr != nullptr) {
         mappings[dstSlot].active = 1;
         if (ncclCuMemEnable()) {
@@ -589,7 +589,8 @@ static bool ncclDiagP2pPrepareRemoteOps(struct ncclComm* comm, const int* ranks,
   ncclResult_t hostAllocRet = ncclCalloc(remoteOpsHost, importedCount);
   if (!ncclDiagP2pNcclSuccess(hostAllocRet, "allocate remote op descriptors")) return false;
 
-  ncclResult_t devAllocRet = ncclCudaCalloc(remoteOpsDev, importedCount, comm->memManager, ncclMemScratch);
+  ncclResult_t devAllocRet =
+    ncclCudaCalloc(remoteOpsDev, importedCount, comm->memManager, ncclMemScratch, ncclMemNoFlags);
   if (!ncclDiagP2pNcclSuccess(devAllocRet, "allocate remote op descriptors on device")) return false;
 
   for (int i = 0; i < outPeerCount; i++) {
@@ -702,10 +703,11 @@ setup_complete:
     // A single owner-held reference is shared by all same-process mappings.
     ncclResult_t allocRet =
       ncclP2pAllocateShareableBuffer(localBytes, needsLocalHandle ? 1 : 0, &memDescs[p2pRank].ipcDesc,
-                                     (void**)&localSlots, -1, comm->memManager, ncclMemScratch);
+                                     (void**)&localSlots, -1, comm->memManager, ncclMemScratch, ncclMemNoFlags);
     if (ncclDiagP2pNcclSuccess(allocRet, "allocate local slots")) {
       localHandleRetained = needsLocalHandle;
-      ncclResult_t ranksAllocRet = ncclCudaCalloc(&p2pRanksDev, p2pNRanks, comm->memManager, ncclMemScratch);
+      ncclResult_t ranksAllocRet =
+        ncclCudaCalloc(&p2pRanksDev, p2pNRanks, comm->memManager, ncclMemScratch, ncclMemNoFlags);
       if (ncclDiagP2pNcclSuccess(ranksAllocRet, "allocate P2P rank map")) {
         cudaErr = cudaMemcpyAsync(p2pRanksDev, p2pRanks, p2pNRanks * sizeof(int), cudaMemcpyHostToDevice, stream);
         ncclResult_t initRet = ncclSuccess;
@@ -825,7 +827,8 @@ setup_complete:
 
   readPhaseOk = cudaUsable && stream != nullptr;
   if (readPhaseOk && remoteOpCount > 0) {
-    ncclResult_t readAllocRet = ncclCudaCalloc(&readbackDev, remoteOpCount, comm->memManager, ncclMemScratch);
+    ncclResult_t readAllocRet =
+      ncclCudaCalloc(&readbackDev, remoteOpCount, comm->memManager, ncclMemScratch, ncclMemNoFlags);
     if (!ncclDiagP2pNcclSuccess(readAllocRet, "allocate readback")) {
       readPhaseOk = false;
       cudaUsable = false;

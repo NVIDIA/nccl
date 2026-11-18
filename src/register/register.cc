@@ -153,6 +153,7 @@ exit:
   return ncclSuccess;
 }
 
+// Release backend resources without invalidating outstanding registration handles.
 static ncclResult_t regCleanup(struct ncclComm* comm, struct ncclReg* reg) {
   if (reg->state & NET_REG_COMPLETE) {
     struct ncclRegNetHandles* netHandle = reg->netHandleHead;
@@ -166,6 +167,8 @@ static ncclResult_t regCleanup(struct ncclComm* comm, struct ncclReg* reg) {
       netHandle = netHandle->next;
       free(netHandlePrev);
     }
+    reg->netHandleHead = nullptr;
+    reg->state &= ~NET_REG_COMPLETE;
   }
   if (reg->state & NVLS_REG_COMPLETE) {
     NCCLCHECK(ncclNvlsUbDeregister(comm, reg));
@@ -175,6 +178,9 @@ static ncclResult_t regCleanup(struct ncclComm* comm, struct ncclReg* reg) {
       ATTN("rank %d deregister COLLNET buffer handle %p proxy rank %d failed", comm->rank, reg->collnetHandle,
            reg->collnetProxyconn->rank);
     }
+    reg->collnetHandle = nullptr;
+    reg->collnetProxyconn = nullptr;
+    reg->state &= ~COLLNET_REG_COMPLETE;
   }
   if (reg->state & IPC_REG_COMPLETE) {
     if (reg->ipcInfos) {
@@ -188,8 +194,21 @@ static ncclResult_t regCleanup(struct ncclComm* comm, struct ncclReg* reg) {
         }
       free(reg->ipcInfos);
     }
+    reg->ipcInfos = nullptr;
+    reg->ipcInfosSize = 0;
     if (reg->regIpcAddrs.hostPeerRmtAddrs) free(reg->regIpcAddrs.hostPeerRmtAddrs);
+    reg->regIpcAddrs.hostPeerRmtAddrs = nullptr;
     if (reg->regIpcAddrs.devPeerRmtAddrs) NCCLCHECK(ncclCudaFree(reg->regIpcAddrs.devPeerRmtAddrs, comm->memManager));
+    reg->regIpcAddrs.devPeerRmtAddrs = nullptr;
+    reg->state &= ~IPC_REG_COMPLETE;
+  }
+  return ncclSuccess;
+}
+
+ncclResult_t ncclRegFinalize(struct ncclComm* comm) {
+  struct ncclRegCache* cache = &comm->regCache;
+  for (int i = 0; i < cache->population; i++) {
+    NCCLCHECK(regCleanup(comm, cache->slots[i]));
   }
   return ncclSuccess;
 }
@@ -204,6 +223,9 @@ ncclResult_t ncclRegCleanup(struct ncclComm* comm) {
     free(reg);
   }
   free(cache->slots);
+  cache->slots = nullptr;
+  cache->population = 0;
+  cache->capacity = 0;
   return ncclSuccess;
 }
 

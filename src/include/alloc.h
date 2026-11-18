@@ -287,20 +287,16 @@ static inline ncclResult_t ncclCuMemFreeAddr(void* ptr, struct ncclMemManager* m
     NCCLCHECKGOTO(ncclMemUntrackDynamic(manager, ptr, &info), result, fail);
   }
 
-  if (info.memType != ncclMemPersist && info.dynMemState == ncclDynMemStateReleased) {
+  if (info.dynMemState == ncclDynMemStateReleased) {
     // Suspended dynamic memory: physical backing already released.
     totalSize = info.dynMemSize;
   } else {
-    // Unmap for each segment for active dynamic memory and persistent memory.
+    // Unmap for each segment for active tracked or untracked memory.
     for (int segment = 0; segment < numSegments; segment++) {
       size_t segmentSize = 0;
       CUCHECKGOTO(cuMemGetAddressRange(NULL, &segmentSize, (CUdeviceptr)ptr + totalSize), result, fail);
       CUCHECKGOTO(cuMemUnmap((CUdeviceptr)ptr + totalSize, segmentSize), result, fail);
       totalSize += segmentSize;
-    }
-    // Untrack persistent memory.
-    if (manager != nullptr && info.memType == ncclMemPersist) {
-      NCCLCHECKGOTO(ncclMemUntrackPersist(manager, ptr, totalSize), result, fail);
     }
   }
 
@@ -311,7 +307,7 @@ fail:
 
 static inline ncclResult_t ncclCuMemAlloc(void** ptr, CUmemGenericAllocationHandle* handlep,
                                           CUmemAllocationHandleType type, size_t size, struct ncclMemManager* manager,
-                                          ncclMemType_t memType = ncclMemPersist) {
+                                          ncclMemType_t memType = ncclMemOffload, unsigned flags = ncclMemPersistHint) {
   ncclResult_t result = ncclSuccess;
   size_t granularity = 0;
   CUdevice currentDev;
@@ -336,12 +332,19 @@ static inline ncclResult_t ncclCuMemAlloc(void** ptr, CUmemGenericAllocationHand
   CUCHECK(cuMemAddressReserve((CUdeviceptr*)ptr, size, granularity, 0, 0));
   /* Map the virtual address range to the physical allocation and set access permissions */
   NCCLCHECK(ncclCuMemMapAndSetAccess(*ptr, size, handle, currentDev));
-  if (handlep) *handlep = handle;
   TRACE(NCCL_ALLOC, "CuMem Alloc Size %zu pointer %p handle %llx", size, *ptr, handle);
   /* Track allocation in memory manager */
   if (manager != nullptr) {
-    ncclMemTrack(manager, *ptr, size, handle, type, memType);
+    result = ncclMemTrack(manager, *ptr, size, handle, type, memType, flags);
+    if (result != ncclSuccess) {
+      CUCHECKIGNORE(cuMemUnmap((CUdeviceptr)*ptr, size));
+      CUCHECKIGNORE(cuMemAddressFree((CUdeviceptr)*ptr, size));
+      CUCHECKIGNORE(cuMemRelease(handle));
+      *ptr = nullptr;
+      return result;
+    }
   }
+  if (handlep) *handlep = handle;
   return result;
 }
 
@@ -357,11 +360,11 @@ static inline ncclResult_t ncclCuMemFree(void* ptr, struct ncclMemManager* manag
     NCCLCHECKGOTO(ncclMemUntrackDynamic(manager, ptr, &info), result, fail);
   }
 
-  if (info.memType != ncclMemPersist && info.dynMemState == ncclDynMemStateReleased) {
+  if (info.dynMemState == ncclDynMemStateReleased) {
     // Suspended dynamic memory: physical backing already released.
     totalSize = info.dynMemSize;
   } else {
-    // Unmap and release physical memory handles for each segment for active dynamic memory and persistent memory.
+    // Unmap and release physical memory handles for each segment for active tracked or untracked memory.
     for (int segment = 0; segment < numSegments; segment++) {
       CUmemGenericAllocationHandle handle;
       size_t segmentSize = 0;
@@ -373,10 +376,6 @@ static inline ncclResult_t ncclCuMemFree(void* ptr, struct ncclMemManager* manag
       CUCHECKGOTO(cuMemUnmap((CUdeviceptr)ptr + totalSize, segmentSize), result, fail);
       CUCHECKGOTO(cuMemRelease(handle), result, fail);
       totalSize += segmentSize;
-    }
-    // Untrack persistent memory.
-    if (manager != nullptr && info.memType == ncclMemPersist) {
-      NCCLCHECKGOTO(ncclMemUntrackPersist(manager, ptr, totalSize), result, fail);
     }
   }
 
@@ -442,7 +441,8 @@ static inline ncclResult_t ncclCuMemGetAddressRange(CUdeviceptr userBuff, size_t
 extern int ncclCuMemEnable();
 
 static inline ncclResult_t ncclCuMemAlloc(void** ptr, void* handlep, int type, size_t size,
-                                          struct ncclMemManager* manager, ncclMemType_t memType = ncclMemScratch) {
+                                          struct ncclMemManager* manager, ncclMemType_t memType = ncclMemScratch,
+                                          unsigned flags = ncclMemNoFlags) {
   WARN("CUMEM not supported prior to CUDA 11.3");
   return ncclInternalError;
 }
@@ -472,14 +472,16 @@ static inline ncclResult_t ncclCuMemGetAddressRange(CUdeviceptr userBuff, size_t
 
 template <typename T>
 ncclResult_t ncclCudaMallocDebug(T** ptr, size_t nelem, const char* file, int line, const char* callerFunc,
-                                 struct ncclMemManager* manager, ncclMemType_t memType = ncclMemPersist) {
+                                 struct ncclMemManager* manager, ncclMemType_t memType = ncclMemOffload,
+                                 unsigned flags = ncclMemPersistHint) {
   ncclResult_t result = ncclSuccess;
   cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
   *ptr = nullptr;
   CUDACHECK(cudaThreadExchangeStreamCaptureMode(&mode));
   if (nelem > 0) {
     if (ncclCuMemEnable()) {
-      NCCLCHECKGOTO(ncclCuMemAlloc((void**)ptr, NULL, ncclCuMemHandleType, nelem * ncclSizeOfT<T>(), manager, memType),
+      NCCLCHECKGOTO(ncclCuMemAlloc((void**)ptr, NULL, ncclCuMemHandleType, nelem * ncclSizeOfT<T>(), manager, memType,
+                                   flags),
                     result, finish);
     } else {
       CUDACHECKGOTO(cudaMalloc(ptr, nelem * ncclSizeOfT<T>()), result, finish);
@@ -497,7 +499,8 @@ finish:
 
 template <typename T>
 ncclResult_t ncclCudaCallocDebug(T** ptr, size_t nelem, const char* file, int line, const char* callerFunc,
-                                 struct ncclMemManager* manager, ncclMemType_t memType = ncclMemPersist) {
+                                 struct ncclMemManager* manager, ncclMemType_t memType = ncclMemOffload,
+                                 unsigned flags = ncclMemPersistHint) {
   ncclResult_t result = ncclSuccess;
   cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
   *ptr = nullptr;
@@ -507,7 +510,8 @@ ncclResult_t ncclCudaCallocDebug(T** ptr, size_t nelem, const char* file, int li
     cudaStream_t stream;
     CUDACHECKGOTO(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), result, finish);
     if (ncclCuMemEnable()) {
-      NCCLCHECKGOTO(ncclCuMemAlloc((void**)ptr, NULL, ncclCuMemHandleType, nelem * ncclSizeOfT<T>(), manager, memType),
+      NCCLCHECKGOTO(ncclCuMemAlloc((void**)ptr, NULL, ncclCuMemHandleType, nelem * ncclSizeOfT<T>(), manager, memType,
+                                   flags),
                     result, finish);
     } else {
       CUDACHECKGOTO(cudaMalloc(ptr, nelem * ncclSizeOfT<T>()), result, finish);
@@ -529,14 +533,15 @@ finish:
 template <typename T>
 ncclResult_t ncclCudaCallocAsyncDebug(T** ptr, size_t nelem, cudaStream_t stream, const char* file, int line,
                                       const char* callerFunc, struct ncclMemManager* manager,
-                                      ncclMemType_t memType = ncclMemPersist) {
+                                      ncclMemType_t memType = ncclMemOffload, unsigned flags = ncclMemPersistHint) {
   ncclResult_t result = ncclSuccess;
   cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
   *ptr = nullptr;
   CUDACHECK(cudaThreadExchangeStreamCaptureMode(&mode));
   if (nelem > 0) {
     if (ncclCuMemEnable()) {
-      NCCLCHECKGOTO(ncclCuMemAlloc((void**)ptr, NULL, ncclCuMemHandleType, nelem * ncclSizeOfT<T>(), manager, memType),
+      NCCLCHECKGOTO(ncclCuMemAlloc((void**)ptr, NULL, ncclCuMemHandleType, nelem * ncclSizeOfT<T>(), manager, memType,
+                                   flags),
                     result, finish);
     } else {
       CUDACHECKGOTO(cudaMalloc(ptr, nelem * ncclSizeOfT<T>()), result, finish);

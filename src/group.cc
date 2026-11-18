@@ -408,8 +408,9 @@ ncclResult_t ncclCommGroupRegisterSymmetric(struct ncclAsyncJob* job_) {
   while (!ncclIntruQueueEmpty(&comm->suspendTaskQueue)) {
     struct ncclMemManagerTask* task = ncclIntruQueueDequeue(&comm->suspendTaskQueue);
     struct ncclComm* taskComm = task->comm;
+    int suspendMode = task->suspendMode;
     free(task);
-    NCCLCHECKGOTO(ncclCommMemSuspend(taskComm), ret, fail);
+    NCCLCHECKGOTO(ncclCommMemSuspend(taskComm, suspendMode), ret, fail);
   }
 
   while (!ncclIntruQueueEmpty(&comm->resumeTaskQueue)) {

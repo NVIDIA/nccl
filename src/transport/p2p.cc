@@ -51,6 +51,10 @@ struct p2pIpcExpInfo {
   ncclIpcFd impFd;
   size_t size;
   uintptr_t offset;
+  // Re-export each physical segment from its current owner VA on GPU resume.
+  int ownerRank;
+  int ownerDev;
+  void* ownerPtr;
 };
 
 struct p2pShm {
@@ -192,7 +196,7 @@ ncclResult_t p2pCanConnect(int* ret, struct ncclComm* comm, struct ncclTopoGraph
     // Check that legacy IPC support is available (WSL WAR)
     char* dummy;
     cudaIpcMemHandle_t ipc;
-    NCCLCHECK(ncclCudaMalloc(&dummy, CUDA_IPC_MIN, comm->memManager, ncclMemOffload));
+    NCCLCHECK(ncclCudaMalloc(&dummy, CUDA_IPC_MIN, comm->memManager, ncclMemOffload, ncclMemNoFlags));
     if (!CUDASUCCESS(cudaIpcGetMemHandle(&ipc, dummy))) {
       INFO(NCCL_INIT | NCCL_P2P, "Legacy IPC not supported");
       *ret = 0;
@@ -220,7 +224,7 @@ ncclResult_t p2pCanConnect(int* ret, struct ncclComm* comm, struct ncclTopoGraph
 
 // cuMem API support
 ncclResult_t ncclP2pAllocateShareableBuffer(size_t size, int refcount, ncclIpcDesc* ipcDesc, void** ptr, int peerRank,
-                                            struct ncclMemManager* manager, ncclMemType_t memtype,
+                                            struct ncclMemManager* manager, ncclMemType_t memtype, unsigned flags,
                                             bool skipLegacyIpcExport) {
   if (ncclCuMemEnable()) {
 #if CUDART_VERSION >= 11030
@@ -228,8 +232,8 @@ ncclResult_t ncclP2pAllocateShareableBuffer(size_t size, int refcount, ncclIpcDe
 
     // cuMem API support
     CUmemGenericAllocationHandle handle;
-    NCCLCHECK(ncclCuMemAlloc(ptr, &handle, type, size, manager, memtype));
-    if (manager != nullptr && peerRank >= 0 && memtype != ncclMemPersist) {
+    NCCLCHECK(ncclCuMemAlloc(ptr, &handle, type, size, manager, memtype, flags));
+    if (manager != nullptr && peerRank >= 0) {
       NCCLCHECK(ncclDynMemMarkExportToPeer(manager, *ptr, peerRank));
     }
     if (type == CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR) {
@@ -269,7 +273,7 @@ ncclResult_t ncclP2pFreeShareableBuffer(ncclIpcDesc* ipcDesc) {
 }
 
 ncclResult_t ncclP2pImportShareableBuffer(struct ncclComm* comm, int peer, size_t size, ncclIpcDesc* ipcDesc,
-                                          void** devMemPtr, void* ownerPtr, ncclMemType_t memType) {
+                                          void** devMemPtr, void* ownerPtr, unsigned flags) {
   if (ncclCuMemEnable()) {
 #if CUDART_VERSION >= 11030
     // cuMem API support
@@ -318,8 +322,8 @@ ncclResult_t ncclP2pImportShareableBuffer(struct ncclComm* comm, int peer, size_
 
     *devMemPtr = (void*)dptr;
 
-    // Track imported buffer
-    NCCLCHECK(ncclMemTrackImportFromPeer(comm->memManager, (void*)dptr, size, handle, type, memType, peer,
+    // Imported views carry a MEM retention hint independently of the owner's type.
+    NCCLCHECK(ncclMemTrackImportFromPeer(comm->memManager, (void*)dptr, size, handle, type, flags, peer,
                                          comm->peerInfo[peer].cudaDev, ownerPtr));
 #else
     return ncclInternalError;
@@ -381,7 +385,7 @@ static ncclResult_t p2pMap(struct ncclComm* comm, struct ncclProxyConnector* pro
         // Track as imported peer memory for dynamic memory management.
         // Pass handle=0 since we already released the reference above; suspend shouldn't release again.
         NCCLCHECK(ncclMemTrackImportFromPeer(comm->memManager, *devMem, p2pBuff->size, 0, ncclCuMemHandleType,
-                                             ncclMemOffload, peerInfo->rank, peerInfo->cudaDev, p2pBuff->directPtr));
+                                             ncclMemNoFlags, peerInfo->rank, peerInfo->cudaDev, p2pBuff->directPtr));
       }
     } else {
       *devMem = p2pBuff->directPtr;
@@ -391,7 +395,7 @@ static ncclResult_t p2pMap(struct ncclComm* comm, struct ncclProxyConnector* pro
     // Different PID
     // Pass p2pBuff->directPtr as ownerPtr for P2P handle exchange during restore
     NCCLCHECK(ncclP2pImportShareableBuffer(comm, peerInfo->rank, p2pBuff->size, &p2pBuff->ipcDesc, devMem,
-                                           p2pBuff->directPtr, ncclMemOffload));
+                                           p2pBuff->directPtr, ncclMemNoFlags));
     *ipcPtr = *devMem;
   }
   return ncclSuccess;
@@ -719,7 +723,7 @@ static ncclResult_t p2pSendProxySetup(struct ncclProxyConnection* connection, st
     if (respSize != sizeof(struct ncclP2pBuff)) return ncclInternalError;
     struct ncclP2pBuff* p2pBuff = (struct ncclP2pBuff*)respBuff;
     NCCLCHECK(ncclP2pAllocateShareableBuffer(size, req->refcount, &p2pBuff->ipcDesc, &p2pBuff->directPtr, req->peerRank,
-                                             proxyState->memManager, ncclMemOffload, req->directMap));
+                                             proxyState->memManager, ncclMemOffload, ncclMemNoFlags, req->directMap));
     p2pBuff->size = size;
     if (ncclCuMemEnable()) {
       // cuMem API support
@@ -743,7 +747,7 @@ static ncclResult_t p2pRecvProxySetup(struct ncclProxyConnection* connection, st
   if (respSize != sizeof(struct ncclP2pBuff)) return ncclInternalError;
   struct ncclP2pBuff* p2pBuff = (struct ncclP2pBuff*)respBuff;
   NCCLCHECK(ncclP2pAllocateShareableBuffer(size, req->refcount, &p2pBuff->ipcDesc, &p2pBuff->directPtr, req->peerRank,
-                                           proxyState->memManager, ncclMemOffload, req->directMap));
+                                           proxyState->memManager, ncclMemOffload, ncclMemNoFlags, req->directMap));
   p2pBuff->size = size;
   if (ncclCuMemEnable()) {
     // cuMem API support
@@ -773,17 +777,33 @@ static ncclResult_t p2pSendProxyConnect(struct ncclProxyConnection* connection, 
   return ncclSuccess;
 }
 
-static ncclResult_t p2pDeregisterMemHandle(struct ncclProxyConnection* connection, struct ncclProxyState* proxyState,
-                                           struct ncclIpcImpInfo* ipcInfo) {
+static ncclResult_t p2pDeregisterMemHandle(struct ncclProxyState* proxyState, struct ncclIpcImpInfo* ipcInfo) {
   if (ipcInfo->legacyIpcCap) {
     CUDACHECK(cudaIpcCloseMemHandle((void*)((uintptr_t)ipcInfo->rmtRegAddr - ipcInfo->offset)));
   } else {
-    if (connection->sameProcess) {
-      NCCLCHECK(ncclCuMemFreeAddr((void*)((uintptr_t)ipcInfo->rmtRegAddr - ipcInfo->offset), nullptr,
-                                  ipcInfo->numSegments));
-    } else {
-      NCCLCHECK(ncclCudaFree((void*)((uintptr_t)ipcInfo->rmtRegAddr - ipcInfo->offset), nullptr, ipcInfo->numSegments));
+    void* base = (void*)((uintptr_t)ipcInfo->rmtRegAddr - ipcInfo->offset);
+    size_t totalSize = 0;
+    // Each segment is a separate imported entry, but they share one VA reservation.
+    // Use tracked sizes even while suspended, when CUDA can no longer query them.
+    for (int segment = 0; segment < ipcInfo->numSegments; segment++) {
+      void* ptr = (char*)base + totalSize;
+      ncclMemUntrackInfo info = {};
+      NCCLCHECK(ncclMemUntrackDynamic(proxyState->memManager, ptr, &info));
+      if (!info.found) {
+        // Tracking can be disabled. Every cuMem registration owns its handle reference.
+        if (segment != 0) return ncclInternalError;
+        return ncclCudaFree(base, nullptr, ipcInfo->numSegments);
+      }
+      if (info.dynMemState == ncclDynMemStateActive) {
+        CUmemGenericAllocationHandle handle;
+        CUCHECK(cuMemRetainAllocationHandle(&handle, ptr));
+        CUCHECK(cuMemRelease(handle));
+        CUCHECK(cuMemUnmap((CUdeviceptr)ptr, info.dynMemSize));
+        CUCHECK(cuMemRelease(handle));
+      }
+      totalSize += info.dynMemSize;
     }
+    CUCHECK(cuMemAddressFree((CUdeviceptr)base, totalSize));
   }
   return ncclSuccess;
 }
@@ -791,7 +811,7 @@ static ncclResult_t p2pDeregisterMemHandle(struct ncclProxyConnection* connectio
 static ncclResult_t p2pSendProxyFree(struct ncclProxyConnection* connection, struct ncclProxyState* proxyState) {
   while (!ncclIntruQueueEmpty(&connection->proxyMemHandleQueue)) {
     struct proxyMemHandle* memHandle = ncclIntruQueueDequeue(&connection->proxyMemHandleQueue);
-    p2pDeregisterMemHandle(connection, proxyState, (struct ncclIpcImpInfo*)memHandle->handle);
+    p2pDeregisterMemHandle(proxyState, (struct ncclIpcImpInfo*)memHandle->handle);
     free(memHandle->handle);
     free(memHandle);
   }
@@ -830,7 +850,7 @@ static ncclResult_t p2pSendProxyFree(struct ncclProxyConnection* connection, str
 static ncclResult_t p2pRecvProxyFree(struct ncclProxyConnection* connection, struct ncclProxyState* proxyState) {
   while (!ncclIntruQueueEmpty(&connection->proxyMemHandleQueue)) {
     struct proxyMemHandle* memHandle = ncclIntruQueueDequeue(&connection->proxyMemHandleQueue);
-    p2pDeregisterMemHandle(connection, proxyState, (struct ncclIpcImpInfo*)memHandle->handle);
+    p2pDeregisterMemHandle(proxyState, (struct ncclIpcImpInfo*)memHandle->handle);
     free(memHandle->handle);
     free(memHandle);
   }
@@ -953,6 +973,9 @@ ncclResult_t ipcHandleMultiSegmentRegistration(CUdeviceptr userBuff, size_t user
     struct p2pIpcExpInfo* ipcInfo = *ipcInfos + segment;
     CUCHECKGOTO(cuMemGetAddressRange(&tmpBase, &tmpBaseSize, mappedPtrEnd), ret, fail);
     ipcInfo->size = tmpBaseSize;
+    ipcInfo->ownerRank = comm->rank;
+    ipcInfo->ownerDev = comm->cudaDev;
+    ipcInfo->ownerPtr = (void*)tmpBase;
     CUCHECKGOTO(cuMemRetainAllocationHandle(&segmentHandles[segment], (void*)tmpBase), ret, fail);
     // Increment numSegments here so that retained handles are released if exporting a segment fails
     *numSegments = *numSegments + 1;
@@ -981,7 +1004,7 @@ ncclResult_t ipcHandleMultiSegmentRegistration(CUdeviceptr userBuff, size_t user
     mappedPtrEnd = tmpBase + tmpBaseSize;
   }
 
-  if (ncclCuMemHandleType == CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR) {
+  if (!proxyConn->sameProcess && ncclCuMemHandleType == CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR) {
     NCCLCHECKGOTO(ncclCalloc(&impFds, *numSegments), ret, fail);
     NCCLCHECKGOTO(ncclProxyClientBatchQueryFdBlocking(comm, proxyConn, expFds, impFds, *numSegments), ret, fail);
   }
@@ -1164,6 +1187,9 @@ static ncclResult_t ipcRegisterBuffer(ncclComm* comm, const void* userbuff, size
         void* rmtRegAddr = NULL;
         if (!multiSegment) {
           ipcInfo->size = totalMappedSize;
+          ipcInfo->ownerRank = comm->rank;
+          ipcInfo->ownerDev = comm->cudaDev;
+          ipcInfo->ownerPtr = baseAddr;
         }
         ipcInfo->offset = regRecord->begAddr - (uintptr_t)baseAddr;
         // Now ipcInfo contains all necessary registration info. Start to register buffer on proxy side
@@ -1360,7 +1386,7 @@ static ncclResult_t p2pProxyRegister(struct ncclProxyConnection* connection, str
   struct p2pIpcExpInfo* ipcExpInfo = (struct p2pIpcExpInfo*)reqBuff;
   void* regAddr = NULL;
   ncclResult_t ret = ncclSuccess;
-  if (reqSize % sizeof(struct p2pIpcExpInfo) != 0) {
+  if (reqSize == 0 || reqSize % sizeof(struct p2pIpcExpInfo) != 0) {
     WARN("Invalid P2P IPC register request size %d, expected multiple of %zu", reqSize, sizeof(struct p2pIpcExpInfo));
     return ncclInternalError;
   }
@@ -1375,6 +1401,7 @@ static ncclResult_t p2pProxyRegister(struct ncclProxyConnection* connection, str
   struct proxyMemHandle* memHandle = nullptr;
   struct ncclIpcImpInfo* ipcInfo = nullptr;
   size_t totalSize = 0;
+  int tracked = 0;
   NCCLCHECKGOTO(ncclCalloc(&segmentHandles, numSegments), ret, fail);
   NCCLCHECKGOTO(ncclCalloc(&mapped, numSegments), ret, fail);
   NCCLCHECKGOTO(ncclCalloc(&imported, numSegments), ret, fail);
@@ -1403,14 +1430,17 @@ static ncclResult_t p2pProxyRegister(struct ncclProxyConnection* connection, str
     for (int segment = 0; segment < numSegments; segment++) {
       // cuMem import
       if (connection->sameProcess) {
-        // if proxy is same process as request peer, we just need to map the handle.
-        memcpy(&segmentHandles[segment], &ipcExpInfo[segment].ipcDesc.memHandle, sizeof(CUmemGenericAllocationHandle));
+        // Own a separate reference, just as for cross-process imports. Suspension
+        // and deregistration must never release the allocation owner's reference.
+        CUCHECKGOTO(cuMemRetainAllocationHandle(&segmentHandles[segment], ipcExpInfo[segment].ownerPtr), ret, fail);
       } else {
         if (ncclCuMemHandleType == CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR) {
           CUCHECKGOTO(cuMemImportFromShareableHandle(&segmentHandles[segment],
                                                      (void*)(uintptr_t)ipcExpInfo[segment].impFd, ncclCuMemHandleType),
                       ret, fail);
+          imported[segment] = true;
           SYSCHECKGOTO(ncclIpcFdClose(ipcExpInfo[segment].impFd), "close", ret, fail);
+          ipcExpInfo[segment].impFd = NCCL_INVALID_IPC_FD;
         } else {
           CUCHECKGOTO(cuMemImportFromShareableHandle(&segmentHandles[segment],
                                                      (void*)&ipcExpInfo[segment].ipcDesc.cuDesc.handle,
@@ -1431,6 +1461,16 @@ static ncclResult_t p2pProxyRegister(struct ncclProxyConnection* connection, str
     accessDesc.location.id = proxyState->cudaDev;
     accessDesc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
     CUCHECKGOTO(cuMemSetAccess((CUdeviceptr)regAddr, totalSize, &accessDesc, 1), ret, fail);
+    offset = 0;
+    for (int segment = 0; segment < numSegments; segment++) {
+      NCCLCHECKGOTO(ncclMemTrackImportFromPeer(proxyState->memManager, (char*)regAddr + offset,
+                                               ipcExpInfo[segment].size, segmentHandles[segment], ncclCuMemHandleType,
+                                               ncclMemPersistHint, ipcExpInfo[segment].ownerRank,
+                                               ipcExpInfo[segment].ownerDev, ipcExpInfo[segment].ownerPtr),
+                    ret, fail);
+      tracked++;
+      offset += ipcExpInfo[segment].size;
+    }
     regAddr = (void*)((uintptr_t)regAddr + ipcExpInfo[0].offset);
   }
   INFO(NCCL_REG, "Proxy rank %d register success regAddr %p size %ld offset %ld legacyIpcCap %d sameProcess %d",
@@ -1445,6 +1485,9 @@ exit:
     ipcInfo->numSegments = numSegments;
     memHandle->handle = (void*)ipcInfo;
     ncclIntruQueueEnqueue(&connection->proxyMemHandleQueue, memHandle);
+  } else {
+    free(ipcInfo);
+    free(memHandle);
   }
   memcpy(respBuff, (void*)&regAddr, sizeof(void*));
   *done = 1;
@@ -1456,17 +1499,25 @@ fail:
   if (!ipcExpInfo->legacyIpcCap) {
     size_t offset = 0;
     for (int segment = 0; segment < numSegments; segment++) {
+      if (segment < tracked) {
+        ncclMemUntrackInfo info = {};
+        (void)ncclMemUntrackDynamic(proxyState->memManager, (char*)regAddr + offset, &info);
+      }
       if (mapped && mapped[segment]) {
         CUCHECKIGNORE(cuMemUnmap((CUdeviceptr)regAddr + offset, ipcExpInfo[segment].size));
       }
       if (imported && imported[segment]) {
         CUCHECKIGNORE(cuMemRelease(segmentHandles[segment]));
       }
+      if (!connection->sameProcess && ncclCuMemHandleType == CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR &&
+          ipcExpInfo[segment].impFd != NCCL_INVALID_IPC_FD) {
+        (void)ncclIpcFdClose(ipcExpInfo[segment].impFd);
+        ipcExpInfo[segment].impFd = NCCL_INVALID_IPC_FD;
+      }
+      offset += ipcExpInfo[segment].size;
     }
     if (regAddr) CUCHECKIGNORE(cuMemAddressFree((CUdeviceptr)regAddr, totalSize));
   }
-  free(ipcInfo);
-  free(memHandle);
   regAddr = NULL;
   goto exit;
 }
@@ -1494,7 +1545,7 @@ static ncclResult_t p2pProxyDeregister(struct ncclProxyConnection* connection, s
   free(deletedHandle->handle);
   free(deletedHandle);
 
-  NCCLCHECKGOTO(p2pDeregisterMemHandle(connection, proxyState, ipcInfo), ret, fail);
+  NCCLCHECKGOTO(p2pDeregisterMemHandle(proxyState, ipcInfo), ret, fail);
 
 exit:
   *done = 1;

@@ -3670,10 +3670,10 @@ ncclResult_t ncclEnqueueCheck(struct ncclInfo* info) {
     WARN("%s: communicator was revoked", info->opName);
     return ncclGroupErrCheck(ncclInvalidUsage);
   }
-  // Suspended memory is unmapped; a kernel or connection setup would fault on it.
-  if (info->comm->memManager && info->comm->memManager->released) {
+  // Reject released memory and partially suspended GPU resources before enqueue.
+  if (info->comm->memManager && (info->comm->memManager->released || info->comm->memManager->suspendMode)) {
     WARN("%s: communicator is suspended, call ncclCommResume first", info->opName);
-    // Skip the group error check: this operation was not enqueued, and accepted group operations can still run.
+    // This operation was not enqueued; accepted group operations can still run.
     return ncclInvalidUsage;
   }
   // Profiler - If a group API event has already started, update the profilerGroupDepth so that the depth

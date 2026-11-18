@@ -36,12 +36,19 @@ struct ncclComm;
 // Initial capacity for exported peers array
 #define NCCL_MEM_EXPORT_PEERS_INIT 8
 
-// Memory Type for NCCL allocations
+// Mutually exclusive ownership/content types.
 typedef enum {
-  ncclMemPersist = 0,  // Persistent memory - track stats only, never release/offload
-  ncclMemScratch = 1,  // Free without saving
-  ncclMemOffload = 2   // Copy to CPU before free, restore on resume
+  ncclMemScratch = 0,  // NCCL-owned; discard contents and recreate backing
+  ncclMemOffload = 1,  // NCCL-owned; preserve contents across suspension
+  ncclMemImported = 2  // Peer-owned; reconstruct our mapping/reference
 } ncclMemType_t;
+
+// Independent properties, combined with bitwise OR.
+enum {
+  ncclMemNoFlags = 0,
+  ncclMemPersistHint = 1 << 0,  // Prefer retaining backing/views during MEM only
+  ncclMemNicRegistered = 1 << 1 // Backing is NIC-registered; registration records remain with the backend
+};
 
 // Memory entry state
 typedef enum {
@@ -51,15 +58,6 @@ typedef enum {
 
 // Local owned memory descriptor
 typedef struct ncclDynMemLocalDesc {
-  // Shareable handle for P2P exports
-  // TODO: Remove the 'fd' field - POSIX FD handles are converted on-demand via proxy
-  // (ncclProxyClientGetFdBlocking), so we no longer export them upfront. Only FABRIC
-  // handles need upfront export since they can be shared directly via messaging.
-  union {
-    int fd;            // For POSIX_FILE_DESCRIPTOR (unused)
-    CUmemFabricHandle fabricHandle;  // For FABRIC
-  } shareableHandle;
-  bool shareableHandleValid;
   // Peer tracking for P2P exports
   int numExportedPeers;
   int exportedPeersCapacity;
@@ -73,13 +71,15 @@ typedef struct ncclDynMemImportDesc {
   void* ownerPtr;      // Owner's virtual address
 } ncclDynMemImportDesc;
 
-// Individual tracked memory entry (only track scratch and offload allocations)
+// Tracked owned backing or imported view
 typedef struct ncclDynMemEntry {
   void* ptr;           // GPU virtual address
   size_t size;          // Allocation size
   CUmemGenericAllocationHandle handle;        // Physical memory handle
   CUmemAllocationHandleType handleType;
+  CUmemAllocationProp allocationProp; // Preserve local backing properties when recreating it.
   ncclMemType_t memType;
+  unsigned flags;
   ncclDynMemState_t state;
   int cudaDev;
 
@@ -87,7 +87,6 @@ typedef struct ncclDynMemEntry {
   void* cpuBackup;     // Host memory for offloaded data
 
   // Ownership type and type-specific data
-  bool isImportedFromPeer;  // true if this is a peer-imported buffer
   union {
     ncclDynMemLocalDesc local;
     ncclDynMemImportDesc imported;
@@ -112,19 +111,19 @@ typedef struct ncclDynMemP2pHandleInfo {
 
 // Memory manager attached to ncclComm
 typedef struct ncclMemManager {
-  ncclDynMemEntry* entries;  // Linked list of tracked allocations, only track scratch and offload allocations
+  ncclDynMemEntry* entries;  // All tracked allocations and views
+  int gdrMappingCount; // Live GPU-backed CPU aliases; unsupported for GPU suspend
   int numEntries;
   std::mutex lock;
   int released;
+  int suspendMode; // 0, NCCL_SUSPEND_MEM, NCCL_SUSPEND_GPU
   int initialized;
   int refCount;
 
-  size_t totalPersist;
-  size_t totalPersistImported;
+  size_t totalPersist; // Legacy public statistic: owned bytes retained during MEM.
+  size_t totalImported;
   size_t totalScratch;
-  size_t totalScratchImported;
   size_t totalOffload;
-  size_t totalOffloadImported;
   size_t cpuBackupUsage;
 
   int commCudaDev;
@@ -133,6 +132,7 @@ typedef struct ncclMemManager {
 struct ncclMemManagerTask {
   struct ncclMemManagerTask* next;
   struct ncclComm* comm;
+  int suspendMode;
 };
 
 // Initialize memory manager
@@ -141,34 +141,36 @@ ncclResult_t ncclMemManagerInit(struct ncclComm* comm);
 // Destroy memory manager and free all resources
 ncclResult_t ncclMemManagerDestroy(struct ncclComm* comm);
 
-// Track a new allocation
+// Track owned backing with independent property flags.
 ncclResult_t ncclMemTrack(struct ncclMemManager* manager, void* ptr, size_t size, CUmemGenericAllocationHandle handle,
-                          CUmemAllocationHandleType handleType, ncclMemType_t memType);
+                          CUmemAllocationHandleType handleType, ncclMemType_t memType, unsigned flags = ncclMemNoFlags);
 
-// Track imported allocation from peer
+// Track a peer view. Only flags are accepted; the type is always Imported.
 ncclResult_t ncclMemTrackImportFromPeer(struct ncclMemManager* manager, void* ptr, size_t size,
                                         CUmemGenericAllocationHandle handle, CUmemAllocationHandleType handleType,
-                                        ncclMemType_t memType, int ownerRank, int ownerDev, void* ownerPtr);
+                                        unsigned flags, int ownerRank, int ownerDev, void* ownerPtr);
 
-// Result of untracking a dynamic allocation.
 struct ncclMemUntrackInfo {
-  ncclMemType_t memType;          // ncclMemPersist if no dynamic entry existed
-  ncclDynMemState_t dynMemState;  // only meaningful when memType != ncclMemPersist
-  size_t dynMemSize;              // only meaningful when memType != ncclMemPersist
+  bool found;
+  ncclMemType_t memType;
+  unsigned flags;
+  ncclDynMemState_t dynMemState;
+  size_t dynMemSize;
 };
 
-// Untrack a dynamic (scratch/offload) allocation: removes its linked-list entry if present,
-// updates the dynamic counters, and reports what was found in info. Persistent memory has no
-// entry, so it reports memType == ncclMemPersist and leaves the persistent counter untouched.
+// Remove a backing/view entry.
 ncclResult_t ncclMemUntrackDynamic(struct ncclMemManager* manager, void* ptr, struct ncclMemUntrackInfo* info);
 
-// Decrement the persistent-memory counter. No linked-list traversal.
-ncclResult_t ncclMemUntrackPersist(struct ncclMemManager* manager, void* ptr, size_t size);
-
-// Add peer info for buffers in the linked list entries (only for dynamic memory: scratch/offload)
+// Track peers whose device access must be restored after owned backing is recreated.
 ncclResult_t ncclDynMemMarkExportToPeer(struct ncclMemManager* manager, void* ptr, int peerRank);
 
-ncclResult_t ncclCommMemSuspend(struct ncclComm* comm);
+// MEM currently honors the hint. GPU ignores it; imported views are always released.
+static inline bool ncclMemReleaseOnSuspend(const ncclDynMemEntry* entry, int mode) {
+  if (mode == NCCL_SUSPEND_MEM) return !(entry->flags & (ncclMemPersistHint | ncclMemNicRegistered));
+  return entry->memType == ncclMemScratch || entry->memType == ncclMemImported;
+}
+
+ncclResult_t ncclCommMemSuspend(struct ncclComm* comm, int flags);
 ncclResult_t ncclCommMemResume(struct ncclComm* comm);
 
 #ifdef __cplusplus

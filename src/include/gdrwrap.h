@@ -123,6 +123,7 @@ extern gdr_t ncclGdrCopy;
 int64_t ncclParamGdrCopyEnable();
 // Open once per process, independently of the enable flag. The backend stays fixed.
 gdr_t ncclGdrHandle();
+ncclResult_t ncclGdrCloseIdle();
 
 #include "alloc.h"
 
@@ -255,7 +256,7 @@ static ncclResult_t ncclGdrCudaCalloc(T** ptr, T** devPtr, size_t nelem, void** 
   // GDRCOPY Pinned buffer has to be a minimum of a GPU_PAGE_SIZE
   ALIGN_SIZE(mapSize, GPU_PAGE_SIZE);
   // GDRCOPY Pinned buffer has to be GPU_PAGE_SIZE aligned too
-  NCCLCHECKGOTO(ncclCudaCalloc(&devMem, mapSize+GPU_PAGE_SIZE-1, manager), ret, fail);
+  NCCLCHECKGOTO(ncclCudaCalloc(&devMem, mapSize+GPU_PAGE_SIZE-1, manager, ncclMemOffload, ncclMemPersistHint), ret, fail);
   alignedAddr = (((uint64_t) devMem) + GPU_PAGE_OFFSET) & GPU_PAGE_MASK;
   align = alignedAddr - (uint64_t)devMem;
 
@@ -268,6 +269,7 @@ static ncclResult_t ncclGdrCudaCalloc(T** ptr, T** devPtr, size_t nelem, void** 
   md->gdrMapSize = mapSize;
   md->gdrOffset = off+align;
   md->gdrMh = mh;
+  if (manager) (void)COMPILER_ATOMIC_ADD_FETCH(&manager->gdrMappingCount, 1, std::memory_order_relaxed);
   *gdrHandle = md;
 
   *ptr = (T *)((char *)gdrMap+off);
@@ -303,6 +305,7 @@ static ncclResult_t ncclGdrCudaFree(void* gdrHandle, struct ncclMemManager* mana
   if (md == nullptr) return ncclSuccess;
   NCCLCHECK(ncclGdrCudaUnmapPointer(md->gdrMh, md->gdrMap, md->gdrMapSize));
   NCCLCHECK(ncclCudaFree(md->gdrDevMem, manager));
+  if (manager) (void)COMPILER_ATOMIC_SUB_FETCH(&manager->gdrMappingCount, 1, std::memory_order_relaxed);
   free(md);
 
   return ncclSuccess;

@@ -55,6 +55,12 @@ struct ncclDevrGinSegmentInfo {
   size_t segmentSize;
 };
 
+struct ncclDevrLsaMapping {
+  CUdeviceptr addr;
+  size_t size;
+  bool mapped;
+};
+
 // Complete type for src/include/dev_runtime.h's forward declaration.
 struct ncclDevrMemory {
   int refCount;
@@ -63,6 +69,9 @@ struct ncclDevrMemory {
   uint64_t registryId;
   struct ncclDevrMemory* next;
   CUmemGenericAllocationHandle* memHandles;
+  bool ownsBacking; // Device communicator resource storage, rather than an application allocation.
+  struct ncclDevrLsaMapping* lsaMappings;
+  int nLsaMappings;
   void* primaryAddr; // What we hope is the VA of this memory's first mapping.
   size_t size;
   size_t bigOffset; // offset in big VA space

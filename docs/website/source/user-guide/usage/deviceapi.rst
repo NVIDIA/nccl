@@ -306,6 +306,9 @@ synchronize around a single logical operation. ``ncclGin::put`` and similar func
 ``signal``) default their *coop* argument to ``ncclCoopThread()``, whereas ``waitSignal`` and ``waitCounter`` take
 *coop* as a required argument instead (no default).
 
+**Collective calls.** :cpp:func:`ncclGin::multicast` is different: each thread of the coop passes its own
+destination, and the threads that have one issue their transfers themselves, so the work is spread across the coop.
+
 A few functions use the coop for a different purpose: for example, :cpp:func:`ncclGin::flush` performs an acquire
 that, by default, waits for any ``put`` that is executed-before it from the calling thread's perspective (``put``
 itself performs a release). What changes with the coop argument is not which puts *can* be drained, but which

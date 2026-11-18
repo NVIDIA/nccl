@@ -119,6 +119,33 @@ ncclGin
       *dstOffset* is measured in bytes. The optional remote signal and ordering arguments have the same
       meaning as in :cpp:func:`put`. These overloads have no local-counter action argument.
 
+   .. cpp:function:: void multicast(Coop coop, bool valid, ncclTeam team, int peer, ncclWindow_t dstWnd, size_t dstOffset, \
+      ncclWindow_t srcWnd, size_t srcOffset, size_t bytes, RemoteAction remoteAction = ncclGin_None{}, \
+      LocalAction localAction = ncclGin_None{}, cuda::thread_scope givenRelease = cuda::thread_scope_thread, \
+      cuda::thread_scope requiredRelease = cuda::thread_scope_device, uint32_t optFlags = ncclGinOptFlagsDefault) const
+
+      Schedules device-initiated, one-sided data transfers of the same local buffer to several destinations, issued
+      together by the threads of *coop* (available since NCCL 2.33).
+
+      Every thread of *coop* must call it on the same GIN context and resource sharing mode (separate ``ncclGin``
+      handles to that context are fine), passing the same *coop*, *team*, windows, *srcOffset*, *bytes* and
+      *localAction*. Each thread must pass a *remoteAction* of the same type. Each thread contributes at most one
+      destination: *valid* tells whether it has one, and *peer* (a rank within *team*), *dstOffset* and the signal in
+      *remoteAction* give the destination; they are ignored when *valid* is false. Several threads may name the same
+      peer. *coop* may be any coop (see :ref:`devapi_coops`).
+
+      The call returns once every thread of *coop* has issued its transfer. *remoteAction* takes the same signals as for
+      :cpp:func:`ncclGin::put` and applies each thread's signal at that thread's destination, with the same guarantees;
+      threads may name different signals, or the same signal with different values. *localAction* may be
+      ``ncclGin_None`` or ``ncclGin_WeakCounterInc``, which increments the counter once per destination, so a caller
+      waiting on the counter expects one increment for each thread with *valid* set. The source and destination windows
+      must contain device memory only (no CPU-backed segments, see :ref:`devapi_segment_types`).
+
+   .. cpp:function:: template<typename T> void multicast(Coop coop, bool valid, ncclTeam team, int peer, ncclSymPtr<T> dstElts, ncclSymPtr<T> srcElts, size_t nElts, RemoteAction remoteAction = ncclGin_None{}, LocalAction localAction = ncclGin_None{}, cuda::thread_scope givenRelease = cuda::thread_scope_thread, cuda::thread_scope requiredRelease = cuda::thread_scope_device, uint32_t optFlags = ncclGinOptFlagsDefault) const
+
+      Transfers *nElts* elements of type *T* from a symbolic source pointer to several destinations. The remaining
+      arguments have the same meaning as in the window-and-offset overload; *peer* is a rank within *team*.
+
    .. cpp:function:: void get(ncclTeam team, int peer, ncclWindow_t remoteWnd, size_t remoteOffset, ncclWindow_t localWnd, \
       size_t localOffset, size_t bytes, Coop coop = ncclCoopThread{}, DescriptorSmem descriptor = ncclGin_None{}, \
       uint32_t optFlags = ncclGinOptFlagsDefault, SegmentType bufType = ncclGin_SegmentDevice{}) const

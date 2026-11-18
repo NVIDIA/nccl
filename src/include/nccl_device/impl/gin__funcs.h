@@ -666,6 +666,45 @@ NCCL_DEVICE_INLINE void ncclGin_BackendMask<beMask>::put(
 
 #ifdef __CUDACC__
 template <unsigned beMask>
+template <typename Coop, typename RemoteAction, typename LocalAction>
+NCCL_DEVICE_INLINE void ncclGin_BackendMask<beMask>::multicast(
+  Coop coop, bool valid, ncclTeam team, int peer, ncclWindow_t dstWin, size_t dstOffset, ncclWindow_t srcWin,
+  size_t srcOffset, size_t bytes, RemoteAction remoteAction, LocalAction localAction, cuda::thread_scope givenRelease,
+  cuda::thread_scope requiredRelease, uint32_t optFlags) const {
+  using nccl::utility::loadConst;
+  using nccl::gin::internal::teamRankToGinRank;
+  // Only the valid threads post, so the backend must not assume the whole warp does. Each posts to its own peer, so a
+  // deferred doorbell would need a later unaggregated request to every one of those peers.
+  optFlags &= ~uint32_t(ncclGinOptFlagWarp | ncclGinOptFlagsAggregateRequests);
+  coop.sync();
+  ncclGinCall<ncclGinApi_Multicast>(
+    this->_makeCtx(), coop, valid, valid ? teamRankToGinRank(this->comm, team, peer) : 0,
+    nccl::gin::internal::getGinWindow(dstWin, this->comm.backendIndex, this->connectionId),
+    4096 * size_t(loadConst(&dstWin->ginOffset4K)) + dstOffset,
+    nccl::gin::internal::getGinWindow(srcWin, this->comm.backendIndex, this->connectionId),
+    4096 * size_t(loadConst(&srcWin->ginOffset4K)) + srcOffset, bytes,
+    // A thread without a destination may pass a VA signal with an unset window, so only valid threads convert theirs.
+    valid ? ncclGin_getSignalDescriptor(*this, remoteAction) : ncclGin_getSignalDescriptor(*this, ncclGin_None{}),
+    ncclGin_getSignalOp(remoteAction), ncclGin_getSignalOpArg(remoteAction), ncclGin_isCounter(localAction),
+    ncclGin_getCounterId(*this, localAction), requiredRelease, givenRelease, optFlags);
+  coop.sync();
+}
+#endif
+
+#ifdef __CUDACC__
+template <unsigned beMask>
+template <typename T, typename Coop, typename RemoteAction, typename LocalAction>
+NCCL_DEVICE_INLINE void ncclGin_BackendMask<beMask>::multicast(
+  Coop coop, bool valid, ncclTeam team, int peer, ncclSymPtr<T> dstElts, ncclSymPtr<T> srcElts, size_t nElts,
+  RemoteAction remoteAction, LocalAction localAction, cuda::thread_scope givenRelease,
+  cuda::thread_scope requiredRelease, uint32_t optFlags) const {
+  this->multicast(coop, valid, team, peer, dstElts.window, dstElts.offset, srcElts.window, srcElts.offset,
+                  nElts * sizeof(T), remoteAction, localAction, givenRelease, requiredRelease, optFlags);
+}
+#endif
+
+#ifdef __CUDACC__
+template <unsigned beMask>
 template <typename T,
           typename RemoteAction, // one of ncclGin_{None|SignalInc}
           typename Coop, typename DescriptorSmem>

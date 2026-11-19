@@ -180,9 +180,12 @@ gin.put(
 )
 ```
 
-`Gin.put_value` supports `Uint8`, `Uint16`, `Uint32`, and `Uint64` destinations.
-Python integers must fit the destination range; CuTeDSL values must have the
-same dtype as the destination.
+`Gin.put_value` writes one scalar using the destination dtype. It supports
+signed and unsigned 8-, 16-, 32-, and 64-bit integers, plus `Float16`,
+`BFloat16`, `Float32`, `Float64`, `Float8E4M3`, and `Float8E5M2`.
+Integer destinations require an in-range Python integer or a CuTeDSL scalar
+of the same dtype. For floating-point destinations, pass a Python `int` or
+`float`, or a CuTeDSL scalar of the same dtype.
 
 Choose the access form for the operation:
 

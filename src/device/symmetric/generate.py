@@ -58,7 +58,16 @@ reductions = ["AllReduce","ReduceScatter"]
 all_reds = ["sum", "avg"]
 all_tys = ["f32","f16","bf16","f8e4m3","f8e5m2"]
 gin_algos = ["RailA2A_LsaLD", "RailA2A_LsaLDMC", "RailRing_LsaSTMC"]
-alltoall_gin_algos = ["LL"]
+# AlltoAll_Generic is one user-facing kernel ID backed by one generated kernel per variant, so that each variant only
+# carries its own registers and shared memory. Nvl: the CFT team is the communicator (no GIN). HierNvlGin: it is several
+# NVLink domains (GIN over the rail). The host picks the variant (ncclSymkA2AVariant in sym_kernels.h, keep in sync).
+# The kernel is layered in src/device/symmetric/alltoall/: an ordering (order.cuh), the routes (nvl.cuh,
+# hier_nvl_gin.cuh) and the CFT transport (transport_cft.cuh).
+# variant name -> template arguments (transport, Hier).
+generic_variants = {
+  # one entry per variant, added with the transport: name -> (transport, hierarchical)
+}
+alltoall_gin_algos = ["LL", "Generic"]
 
 def is_gin_kernel(k):
   return k.algo in gin_algos or (k.coll == "AlltoAll" and k.algo in alltoall_gin_algos)
@@ -105,8 +114,9 @@ ty_to_cxxtype = {
 def enumerate_kernels():
   for algo in ["LL","LLMC","ST","STMC","TmaST","TmaSTMC","RailRing_LsaSTMC"] + cft_algos:
     yield Rec(coll="AllGather", algo=algo)
-  for algo in ["LL"]:
-    yield Rec(coll="AlltoAll", algo=algo)
+  yield Rec(coll="AlltoAll", algo="LL")
+  for variant in generic_variants:
+    yield Rec(coll="AlltoAll", algo="Generic", variant=variant)
   for red in all_reds:
     for ty in all_tys:
       for algo in ["AGxLL_R","AGxLLMC_R","RSxLD_AGxST","RSxLDMC_AGxSTMC","RSxTmaLD_AGxTmaST"]:
@@ -144,7 +154,12 @@ def required_cuda(k):
 
 def alltoall_gin_fbase(k):
   if k.coll == "AlltoAll" and k.algo == "LL": return "alltoall_LL"
+  if k.coll == "AlltoAll" and k.algo == "Generic": return "alltoall_generic"
   return None
+
+# The A2A kernel is layered in its own directory; its generated .cu keeps a flat name.
+def kernel_header(fbase):
+  return "alltoall/alltoall_generic" if fbase == "alltoall_generic" else fbase
 
 def kernel_fbase(k):
   fbase = alltoall_gin_fbase(k)
@@ -179,6 +194,8 @@ def kernel_gencode(k):
 def kernel_cname(k):
   if k.coll in reductions:
     return paste("_", "ncclSymkDevKernel", k.coll, k.algo, k.red, k.ty)
+  elif k.coll == "AlltoAll" and k.algo == "Generic":
+    return paste("_", "ncclSymkDevKernel", k.coll, k.algo, k.variant)
   else:
     return paste("_", "ncclSymkDevKernel", k.coll, k.algo)
 
@@ -206,6 +223,9 @@ def instantiate(k, profile):
   prof = 'true' if profile else 'false'
   if k.coll in reductions:
     targs = '<{prof}, {red}, {ty}>'.format(prof=prof, red=red_to_Func[k.red], ty=ty_to_cxxtype[k.ty])
+  elif k.coll == "AlltoAll" and k.algo == "Generic":
+    transport, hierarchical = generic_variants[k.variant]
+    targs = '<{prof}, {transport}, {hierarchical}>'.format(prof=prof, transport=transport, hierarchical=hierarchical)
   else:
     targs = '<{prof}>'.format(prof=prof)
 
@@ -289,7 +309,7 @@ for (fname, fbase), ks in kernels_by_file.items():
   with open(os.path.join(gensrc, fname), "w") as f:
     emitln(f, '#include "sym_kernels.h"')
     emitln(f, '#include "symmetric/kernel.cuh"')
-    emitln(f, '#include "symmetric/{fbase}.cuh"'.format(fbase=fbase))
+    emitln(f, '#include "symmetric/{hdr}.cuh"'.format(hdr=kernel_header(fbase)))
     for k in ks:
       emitln(f, instantiate(k, profile=False))
   if ks:
@@ -298,7 +318,7 @@ for (fname, fbase), ks in kernels_by_file.items():
     with open(os.path.join(gensrc, pfname), "w") as f:
       emitln(f, '#include "sym_kernels.h"')
       emitln(f, '#include "symmetric/kernel.cuh"')
-      emitln(f, '#include "symmetric/{fbase}.cuh"'.format(fbase=fbase))
+      emitln(f, '#include "symmetric/{hdr}.cuh"'.format(hdr=kernel_header(fbase)))
       for k in ks:
         emitln(f, instantiate(k, profile=True))
 
@@ -341,7 +361,7 @@ with open(os.path.join(gensrc, "sym_kernels_host.cc"), "w") as f:
   emitln(f, 'int ncclSymkKernelMaxThreads[%d];' % len(kernel_list))
   emitln(f, '')
 
-  emitln(f, 'int ncclSymkGetKernelIndex(ncclSymkKernelId id, int red, ncclDataType_t ty) {')
+  emitln(f, 'int ncclSymkGetKernelIndex(ncclSymkKernelId id, int red, ncclDataType_t ty, int variant) {')
   indents += 1
   emitln(f, 'switch (id) {')
   emitln(f, 'default: WARN("ncclSymkGetKernelIndex: unknown kernel id %d", (int)id); return -1;')
@@ -350,6 +370,12 @@ with open(os.path.join(gensrc, "sym_kernels_host.cc"), "w") as f:
     indents += 1
     if len(coll_algo_ks) == 1:
       emitln(f, 'return %d;' % kernel_list.index(coll_algo_ks[0]))
+    elif algo == "Generic":
+      emitln(f, 'switch (variant) {')
+      emitln(f, 'default: WARN("ncclSymkGetKernelIndex: unknown variant %d for id %d", variant, (int)id); return -1;')
+      for k in coll_algo_ks:
+        emitln(f, 'case ncclSymkA2AVariant_%s: return %d;' % (k.variant, kernel_list.index(k)))
+      emitln(f, '}')
     else:
       emitln(f, 'switch ((ncclDevRedOp_t)red) {')
       emitln(f, 'default: WARN("ncclSymkGetKernelIndex: unknown red op %d for id %d", red, (int)id); return -1;')

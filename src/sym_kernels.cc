@@ -50,6 +50,10 @@ constexpr ncclSymkKernelMask kernelMask_Reduce = 1ull << ncclSymkKernelId_Reduce
                                                  1ull << ncclSymkKernelId_Reduce_Ring_LL128;
 
 constexpr ncclSymkKernelMask kernelMask_A2A = 1ull << ncclSymkKernelId_AlltoAll_LL;
+// AlltoAll_Generic does not use the LL scratch, and which of the direct-NVLink, rail GIN and CFT resources it needs
+// depends on its variant, so it has its own availability check (ncclSymkA2AGenericAvailable) and is kept out of the
+// generic masks.
+constexpr ncclSymkKernelMask kernelMask_A2AGeneric = 1ull << ncclSymkKernelId_AlltoAll_Generic;
 
 constexpr ncclSymkKernelMask kernelMask_Cft = 1ull << ncclSymkKernelId_AllGather_RailA2A_Cft;
 
@@ -113,7 +117,7 @@ constexpr ncclSymkKernelMask kernelMask_Tma =
   1ull << ncclSymkKernelId_AllGather_TmaST | 1ull << ncclSymkKernelId_AllGather_TmaSTMC |
   1ull << ncclSymkKernelId_AllReduce_RSxTmaLD_AGxTmaST | 1ull << ncclSymkKernelId_ReduceScatter_TmaLD;
 
-constexpr ncclSymkKernelMask kernelMask_DynamicSmem = kernelMask_Tma | kernelMask_Cft;
+constexpr ncclSymkKernelMask kernelMask_DynamicSmem = kernelMask_Tma | kernelMask_Cft | kernelMask_A2AGeneric;
 
 constexpr ncclSymkKernelMask kernelMask_Symk = (kernelMask_AG | kernelMask_AR | kernelMask_RS) & ~kernelMask_Genk;
 
@@ -128,7 +132,7 @@ ncclSymkKernelMask ncclSymkTmaKernelMask() {
 }
 
 ncclSymkKernelMask ncclSymkGinKernelMask() {
-  return kernelMask_GinOnly | kernelMask_A2A;
+  return kernelMask_GinOnly | kernelMask_A2A | kernelMask_A2AGeneric;
 }
 
 ncclSymkKernelMask ncclGenkKernelMask() {
@@ -229,7 +233,7 @@ static ncclSymkKernelMask kernelMask_coll(ncclFunc_t coll) {
   case ncclFuncReduce:
     return kernelMask_Reduce;
   case ncclFuncAlltoAll:
-    return kernelMask_A2A;
+    return kernelMask_A2A | kernelMask_A2AGeneric;
   case ncclFuncAllGather:
     return kernelMask_AG;
   case ncclFuncAllReduce:
@@ -246,6 +250,8 @@ NCCL_PARAM(SymkLLScratchSize, "SYMK_LL_SCRATCH_SIZE", 256 << 10)
 NCCL_PARAM(SymRsGinChunkSize, "SYM_RS_GIN_CHUNK_SIZE", -1)
 NCCL_PARAM(SymGinBuffMaxSize, "SYM_GINBUFF_MAX_SIZE", 0)
 NCCL_PARAM(SymAgGinChunkSize, "SYM_AG_GIN_CHUNK_SIZE", -1)
+NCCL_PARAM(SymA2AGinChunkSize, "SYM_A2A_GIN_CHUNK_SIZE", -1)
+NCCL_PARAM(SymA2APeersPerIssue, "SYM_A2A_PEERS_PER_ISSUE", 0)
 NCCL_PARAM(SymTmaEnable, "SYM_TMA_ENABLE", 1)
 #ifdef SYM_GENK
 NCCL_PARAM(SymGenkEnable, "SYM_GENK_ENABLE", 0)
@@ -297,10 +303,96 @@ bool ncclSymkTmaAvailable(struct ncclComm* comm) {
   return comm->minCompCap >= 100 && ncclParamSymTmaEnable();
 }
 
-bool ncclSymkAlltoAllLLForced(struct ncclComm* comm) {
-  constexpr int tuningId = NCCL_TUNING_SYM_KERNEL_ID_OFFSET + ncclSymkKernelId_AlltoAll_LL;
+static bool ncclSymkAlltoAllKernelForced(struct ncclComm* comm, ncclSymkKernelId kernelId) {
+  int tuningId = NCCL_TUNING_SYM_KERNEL_ID_OFFSET + (int)kernelId;
   int tuningFunc = ncclTuningFuncIndex(ncclFuncAlltoAll);
   return comm->tuningContext.forced[tuningFunc] && comm->tuningContext.enabled[tuningId][tuningFunc];
+}
+
+bool ncclSymkAlltoAllLLForced(struct ncclComm* comm) {
+  return ncclSymkAlltoAllKernelForced(comm, ncclSymkKernelId_AlltoAll_LL);
+}
+
+bool ncclSymkAlltoAllGenericForced(struct ncclComm* comm) {
+  return ncclSymkAlltoAllKernelForced(comm, ncclSymkKernelId_AlltoAll_Generic);
+}
+
+bool ncclSymkAlltoAllForced(struct ncclComm* comm) {
+  return ncclSymkAlltoAllLLForced(comm) || ncclSymkAlltoAllGenericForced(comm);
+}
+
+// The NVLink domain of AlltoAll_Generic is the CFT team: the ranks that it reaches without the network.
+static int ncclSymkA2ADomainSize(struct ncclComm* comm) {
+  return (int)ncclTeamCft(comm).nRanks;
+}
+
+// Resolves, once, whether AlltoAll_Generic can run on this communicator, and with which path: NVLink when the CFT team is
+// the whole communicator, else hierarchical (NVLink inside the domain, GIN across), which needs NCCL_SYM_GIN_KERNELS_ENABLE
+// and equal contiguous domains. The CFT team must be made of whole LSA teams, since the kernel orders the peers by LSA team
+// (NCCL_CFT_TEAM_HIER_LSA). When the kernel is forced and cannot run, the reason is logged and every call fails.
+static bool ncclSymkA2AComputeMode(struct ncclComm* comm, bool* hierarchicalOut) {
+#if defined(NCCL_OS_WINDOWS)
+  (void)comm, (void)hierarchicalOut;
+  return false;
+#else
+  bool const forced = ncclSymkAlltoAllGenericForced(comm);
+  int const nRanks = comm->nRanks;
+  if (comm->gpuCftSupport < 13030 || comm->minCompCap < 100) {
+    if (forced) {
+      WARN("NCCL_SYM_KERNEL=AlltoAll_Generic needs CFT (CUDA 13.3 and an sm_100 or later device, not disabled by "
+           "NCCL_CFT_ENABLE=0): CFT support %d, compute capability %d",
+           comm->gpuCftSupport, comm->minCompCap);
+    }
+    return false;
+  }
+  int const domain = ncclSymkA2ADomainSize(comm);
+  int const lsaRanks = (int)ncclTeamLsa(comm).nRanks;
+  if (domain <= 1 || domain % lsaRanks != 0) {
+    if (forced) {
+      WARN("NCCL_SYM_KERNEL=AlltoAll_Generic needs a CFT team of whole LSA teams, got %d ranks with LSA teams of %d",
+           domain, lsaRanks);
+    }
+    return false;
+  }
+  bool const hierarchical = domain < nRanks;
+  if (hierarchical && (!ncclSymGinKernelsEnabled(comm) || nRanks % domain != 0)) {
+    if (forced) {
+      WARN(
+        "NCCL_SYM_KERNEL=AlltoAll_Generic across %d NVLink domains of %d ranks needs NCCL_SYM_GIN_KERNELS_ENABLE=1 and "
+        "equal domains",
+        nRanks / domain, domain);
+    }
+    return false;
+  }
+  *hierarchicalOut = hierarchical;
+  return true;
+#endif
+}
+
+bool ncclSymkA2AResolveMode(struct ncclComm* comm, bool* hierarchical) {
+  struct ncclSymkState* symk = &comm->symkState;
+  if (!symk->a2aModeResolved) {
+    symk->a2aModeValid = ncclSymkA2AComputeMode(comm, &symk->a2aHierarchical);
+    symk->a2aModeResolved = true;
+    if (comm->rank == 0 && symk->a2aModeValid && ncclSymkAlltoAllGenericForced(comm)) {
+      INFO(NCCL_INIT, "AlltoAll_Generic: %s", symk->a2aHierarchical ? "hierarchical (NVLink and GIN)" : "NVLink");
+    }
+  }
+  if (!symk->a2aModeValid) return false;
+  *hierarchical = symk->a2aHierarchical;
+  return true;
+}
+
+ncclSymkA2AVariant ncclSymkA2AGenericVariant(struct ncclComm* comm) {
+  bool hierarchical = false;
+  if (!ncclSymkA2AResolveMode(comm, &hierarchical)) return ncclSymkA2AVariant_Nvl;
+  return hierarchical ? ncclSymkA2AVariant_HierNvlGin : ncclSymkA2AVariant_Nvl;
+}
+
+int ncclSymkGetKernelIndex(struct ncclComm* comm, ncclSymkKernelId kernelId, int red, ncclDataType_t ty) {
+  int variant = 0;
+  if (kernelId == ncclSymkKernelId_AlltoAll_Generic) variant = (int)ncclSymkA2AGenericVariant(comm);
+  return ncclSymkGetKernelIndex(kernelId, red, ty, variant);
 }
 
 static size_t ncclSymkAlltoAllLLScratchBudget() {
@@ -364,6 +456,27 @@ size_t ncclSymkGinChunkBytes(ncclFunc_t func, bool* forced) {
   size_t chunkBytes = param > 0 ? (size_t)param : defaultChunkBytes;
   chunkBytes = std::max(size_t(128), std::min(chunkBytes, size_t(1) << 30));
   return pow2Down(chunkBytes);
+}
+
+// NCCL_SYM_A2A_GIN_CHUNK_SIZE: the most bytes of one GIN message per rail peer of hier (one chunk of each of the D slices of
+// the domain), also the unit of work per CTA when NCCL_SYM_CTAS is unset (gin.cc). Unset: 256 KiB. 0: no cap beyond half
+// the rail GIN outbox.
+static constexpr size_t ncclSymkA2AGinDefaultChunkBytes = 256 << 10;
+size_t ncclSymkA2AGinChunkBytes() {
+  int64_t param = ncclParamSymA2AGinChunkSize();
+  if (param < 0) param = (int64_t)ncclSymkA2AGinDefaultChunkBytes;
+  if (param == 0) return 0;
+  size_t bytes = std::max(size_t(128), std::min((size_t)param, size_t(1) << 30));
+  return pow2Down(bytes);
+}
+
+// NCCL_SYM_A2A_PEERS_PER_ISSUE: slots of the shared memory, one chunk per peer, loaded and written out per
+// round. 0 (default): chosen per call from the CTA's slice (ncclSymkA2AChoosePeers); else clamped to
+// [1, ncclSymkA2AMaxPeersPerIssue].
+uint32_t ncclSymkA2APeersPerIssue() {
+  int64_t param = ncclParamSymA2APeersPerIssue();
+  if (param < 1) return 0;
+  return (uint32_t)std::min<int64_t>(param, ncclSymkA2AMaxPeersPerIssue);
 }
 
 static uint32_t ncclSymkRsGinAccumBytesPerBlock() {
@@ -472,6 +585,7 @@ ncclResult_t ncclSymkInitOnce(struct ncclComm* comm) {
     struct ncclDevResourceRequirements ginOutboxReq = {};
     struct ncclDevResourceRequirements rsGinAccumReq = {};
     struct ncclDevResourceRequirements railSignalReq = {};
+    bool needRailGinProvisioned = false; // The rail inbox/outbox and maxGinInboxBlocks below were set up.
     if (ncclSymGinKernelsEnabled(comm) && lsaRanks < comm->nRanks) {
       ncclSymkKernelMask enabledGinKernels = kernelMask_GinOnly | kernelMask_A2A;
       bool needAlltoAllGin = (enabledGinKernels & kernelMask_A2A) != 0 &&
@@ -482,6 +596,7 @@ ncclResult_t ncclSymkInitOnce(struct ncclComm* comm) {
       // signal-free scratch resource created above. Rail inbox state remains
       // separate because it carries credits and signals that AlltoAll does not use.
 
+      needRailGinProvisioned = needRailGin;
       if (needRailGin) {
         int maxBlocks;
         size_t bufSize;
@@ -532,6 +647,12 @@ ncclResult_t ncclSymkInitOnce(struct ncclComm* comm) {
       }
     }
 
+    symk->kcomm.a2aGinChunkBytes = (uint32_t)ncclSymkA2AGinChunkBytes();
+    symk->kcomm.a2aPeersPerIssue = ncclSymkA2APeersPerIssue();
+    if (comm->rank == 0 && symk->kcomm.a2aGinChunkBytes != 0 && ncclSymkAlltoAllGenericForced(comm)) {
+      INFO(NCCL_INIT, "AlltoAll_Generic: NCCL_SYM_A2A_GIN_CHUNK_SIZE=%u, at most that many bytes per GIN message",
+           symk->kcomm.a2aGinChunkBytes);
+    }
     NCCLCHECK(ncclDevrCommCreateInternal(comm, &reqs, &symk->kcomm.devComm, /*isInternal=*/true,
                                          /*deviceCodeVersion=*/NCCL_VERSION_CODE));
     symk->kcomm.workStarted = comm->profiler.symWorkStarted;
@@ -600,9 +721,17 @@ static bool ncclSymkImplemented(ncclFunc_t coll, int /*ncclDevRedOp_t*/ red, ncc
   }
 }
 
+// AlltoAll_Generic needs a transport, which comes next: it is not available yet.
+static bool ncclSymkA2AGenericAvailable(struct ncclComm*, ncclFunc_t, size_t, bool) {
+  return false;
+}
+
 ncclSymkKernelMask ncclSymkMask(struct ncclComm* comm, ncclFunc_t coll, int /*ncclDevRedOp_t*/ red, ncclDataType_t ty,
                                 size_t nElts, bool symAligned16B) {
   ncclSymkKernelMask kmask = kernelMask_coll(coll);
+  ncclSymkKernelMask const genericMask =
+    ncclSymkA2AGenericAvailable(comm, coll, nElts, symAligned16B) ? kernelMask_A2AGeneric : 0;
+  kmask &= ~kernelMask_A2AGeneric;
 
   bool const isReduction = coll == ncclFuncReduce || coll == ncclFuncAllReduce || coll == ncclFuncReduceScatter;
   if (isReduction) {
@@ -672,7 +801,7 @@ ncclSymkKernelMask ncclSymkMask(struct ncclComm* comm, ncclFunc_t coll, int /*nc
       nBytes > comm->symkState.alltoAllLLProvisionBytes) {
     kmask &= ~kernelMask_A2A;
   }
-  return kmask;
+  return kmask | genericMask;
 }
 
 bool ncclSymkAvailable(struct ncclComm* comm, ncclFunc_t coll, int /*ncclDevRedOp_t*/ red, ncclDataType_t ty,
@@ -696,7 +825,8 @@ int ncclSymkMaxChunkElts(struct ncclComm* comm, ncclSymkKernelId kernelId, int /
   int eltSize = ncclTypeSize(ty);
   int accMult = !isReduce ? 1 : eltSize < 4 ? 2 : 1;
   bool isGenk = 1 & (kernelMask_Genk >> (int)kernelId);
-  int kernelIndex = isGenk ? ncclGenkGetKernelIndex(kernelId, red, ty) : ncclSymkGetKernelIndex(kernelId, red, ty);
+  int kernelIndex =
+    isGenk ? ncclGenkGetKernelIndex(kernelId, red, ty) : ncclSymkGetKernelIndex(comm, kernelId, red, ty);
   if (kernelIndex < 0) return 0;
   int maxDynamicSmem = isGenk ? ncclGenkKernelMaxDynamicSmem[kernelIndex] : ncclSymkKernelMaxDynamicSmem[kernelIndex];
   return maxDynamicSmem / (eltSize * accMult);

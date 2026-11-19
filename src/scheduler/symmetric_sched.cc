@@ -115,7 +115,7 @@ ncclResult_t ncclMakeSymmetricTaskList(struct ncclComm* comm, struct ncclTaskCol
     struct ncclTaskColl* next = task->next;
     ncclDevRedOp_t symkOp = symkRedOp(task->opHost, task->opDev.op);
     bool symAvailable = ncclSymkAvailable(comm, task->func, symkOp, task->datatype, task->count);
-    if (task->func == ncclFuncAlltoAll && !ncclSymkAlltoAllLLForced(comm)) symAvailable = false;
+    if (task->func == ncclFuncAlltoAll && !ncclSymkAlltoAllForced(comm)) symAvailable = false;
     // Env (NCCL_ALGO/PROTO/SYM_KERNEL) is a global override that wins over per-call
     // algSelection for any function it forced.
     uint64_t effAlgMask = symTaskHasForcedTuning(comm, task->func) ? 0 : task->algMask;
@@ -332,7 +332,7 @@ static ncclResult_t ncclSymmetricTaskSchedulerImpl(
   ncclSymkKernelId kernelId = (ncclSymkKernelId)headTask->devFuncId;
   bool isAlltoAllLLKernel = kernelId == ncclSymkKernelId_AlltoAll_LL;
   int kernelIndex = Genk ? ncclGenkGetKernelIndex(kernelId, headTask->opDev.op, headTask->datatype) :
-                           ncclSymkGetKernelIndex(kernelId, headTask->opDev.op, headTask->datatype);
+                           ncclSymkGetKernelIndex(comm, kernelId, headTask->opDev.op, headTask->datatype);
   if (kernelIndex < 0) {
     WARN("No %s kernel %s for %s with red op %d datatype %d", Genk ? "Genk" : "Symk", kernelName, funcName,
          (int)headTask->opDev.op, (int)headTask->datatype);

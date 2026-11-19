@@ -104,13 +104,16 @@ struct ncclSymkArgsHandler : ncclSymkWorkArgsHandler {
   ncclGinSyncHandle const& ginSyncHandle;
   ncclDevResourceHandle rsGinAccumBuf;
   uint32_t rsGinAccumBytesPerBlock;
+  uint32_t a2aGinChunkBytes;
+  uint32_t a2aPeersPerIssue;
 
   __device__ ncclSymkArgsHandler(ncclSymkDevWorkArgs const* args)
     : ncclSymkWorkArgsHandler(args->kcomm.devComm, ncclSymkGetWorkRange(args),
                               ncclSymkGetWorks(args, args->nMaxChannels)),
       lsaLLA2A(args->kcomm.lsaLLA2A), ginOutbox(args->kcomm.ginOutbox), ginInboxRail(args->kcomm.ginInboxRail),
       alltoAllLLScratch(args->kcomm.alltoAllLLScratch), ginSyncHandle(args->kcomm.ginSyncHandle),
-      rsGinAccumBuf(args->kcomm.rsGinAccumBuf), rsGinAccumBytesPerBlock(args->kcomm.rsGinAccumBytesPerBlock) {}
+      rsGinAccumBuf(args->kcomm.rsGinAccumBuf), rsGinAccumBytesPerBlock(args->kcomm.rsGinAccumBytesPerBlock),
+      a2aGinChunkBytes(args->kcomm.a2aGinChunkBytes), a2aPeersPerIssue(args->kcomm.a2aPeersPerIssue) {}
 };
 } // namespace
 

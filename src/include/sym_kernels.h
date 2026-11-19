@@ -292,9 +292,27 @@ enum ncclSymkKernelId {
   // Append new kernels so existing tuning IDs remain stable.
   ncclSymkKernelId_AlltoAll_LL,
   ncclSymkKernelId_AllGather_RailA2A_Cft,
+  ncclSymkKernelId_AlltoAll_Generic,
 
   ncclSymkKernelId_Count
 };
+
+// AlltoAll_Generic moves data with CFT, in the NVLink domain (the CFT team: the ranks that CFT reaches without the network).
+// It is one kernel ID backed by one generated kernel per variant, chosen by the host from the communicator: Nvl when the CFT
+// team is the whole communicator, HierNvlGin when it is several NVLink domains (NVLink inside each domain, GIN over the rail
+// between them, so no variant needs full NIC connectivity). Must match the variants in generate.py.
+enum ncclSymkA2AVariant : int {
+  ncclSymkA2AVariant_Nvl = 0,
+  ncclSymkA2AVariant_HierNvlGin,
+  ncclSymkA2AVariant_Count
+};
+
+constexpr size_t ncclSymkA2ANvlWorkPerCtaBytes = 512 << 10;
+
+// Shared memory of AlltoAll_Generic (dynamic): one issuing thread per CTA splits it in G slots, one chunk per peer (G =
+// NCCL_SYM_A2A_PEERS_PER_ISSUE, by default the largest power of two of peers whose slices fit); the hierarchical path gives
+// each of its two stages half. The launch takes all the dynamic shared memory that the device allows.
+constexpr uint32_t ncclSymkA2AMaxPeersPerIssue = 64;
 
 using ncclSymkKernelMask = uint64_t;
 static_assert(ncclSymkKernelId_Count <= 8 * sizeof(ncclSymkKernelMask), "Symmetric kernel mask is too small");
@@ -310,7 +328,7 @@ constexpr char const* ncclSymKernelStr[] = {
   "Broadcast_Ring_Simple", "Reduce_Ring_Simple", "AllReduce_Ring_LL", "AllReduce_Tree_LL", "AllGather_Ring_LL",
   "ReduceScatter_Ring_LL", "Broadcast_Ring_LL", "Reduce_Ring_LL", "AllReduce_Ring_LL128", "AllReduce_Tree_LL128",
   "AllGather_Ring_LL128", "ReduceScatter_Ring_LL128", "Broadcast_Ring_LL128", "Reduce_Ring_LL128", "AlltoAll_LL",
-  "AllGather_RailA2A_Cft"
+  "AllGather_RailA2A_Cft", "AlltoAll_Generic"
 };
 
 // Per-channel view of the finalized topology ring for this rank. index is this rank's position in the ring when rank
@@ -380,6 +398,10 @@ struct ncclSymkDevComm {
   struct ncclGinSyncHandle ginSyncHandle;
   ncclDevResourceHandle rsGinAccumBuf;
   uint32_t rsGinAccumBytesPerBlock;
+  // NCCL_SYM_A2A_GIN_CHUNK_SIZE, see ncclSymkA2AGinChunkBytes. 0: no cap beyond half the rail GIN outbox (default 256 KiB).
+  uint32_t a2aGinChunkBytes;
+  // NCCL_SYM_A2A_PEERS_PER_ISSUE, see ncclSymkA2APeersPerIssue.
+  uint32_t a2aPeersPerIssue;
   // Profiler counters (host-pinned), indexed by channel id and per-channel entry.
   // workPhases holds per-phase timestamps published behind a fence.
   struct ncclDevProfiler* workStarted;
@@ -392,6 +414,10 @@ struct ncclSymkState {
   bool genkInitStarted;
   bool genkInitialized;
   bool hasLsaMultimem;
+  // AlltoAll_Generic, resolved lazily by ncclSymkA2AResolveMode.
+  bool a2aModeResolved;
+  bool a2aModeValid;
+  bool a2aHierarchical;
   int maxGinInboxBlocks;
   int alltoAllLLMaxResidentCtas;
 #if !defined(NCCL_OS_WINDOWS)
@@ -498,6 +524,16 @@ ncclResult_t ncclSymkFinalize(struct ncclComm* comm);
 bool ncclSymkAvailable(struct ncclComm* comm, ncclFunc_t coll, int /*ncclDevRedOp_t*/ red, ncclDataType_t ty,
                        size_t nElts);
 bool ncclSymkAlltoAllLLForced(struct ncclComm* comm);
+// True when NCCL_SYM_KERNEL selects AlltoAll_Generic, which is opt-in only.
+bool ncclSymkAlltoAllGenericForced(struct ncclComm* comm);
+// Resolves AlltoAll_Generic on this communicator: false when it cannot run here (no CFT, a CFT team that is not whole LSA
+// teams, or several NVLink domains without GIN), which makes the kernel unavailable. When NCCL_SYM_KERNEL forces it, the
+// reason is logged and every call fails. `hierarchical`: the CFT team is smaller than the communicator.
+bool ncclSymkA2AResolveMode(struct ncclComm* comm, bool* hierarchical);
+// The AlltoAll_Generic variant for this communicator. Only valid when ncclSymkA2AResolveMode succeeds.
+ncclSymkA2AVariant ncclSymkA2AGenericVariant(struct ncclComm* comm);
+// True when NCCL_SYM_KERNEL selects any symmetric AlltoAll kernel.
+bool ncclSymkAlltoAllForced(struct ncclComm* comm);
 ncclSymkKernelMask ncclSymkMask(struct ncclComm* comm, ncclFunc_t coll, int /*ncclDevRedOp_t*/ red, ncclDataType_t ty,
                                 size_t nElts, bool symAligned16B = true);
 
@@ -514,7 +550,12 @@ extern void* ncclSymkKernelListProfile[/*ncclSymkKernelCount*/];
 extern int ncclSymkKernelRequirements[/*ncclSymkKernelCount*/];
 extern int ncclSymkKernelMaxDynamicSmem[/*ncclSymkKernelCount*/]; // initialized by ncclInitKernelsForDevice()
 extern int ncclSymkKernelMaxThreads[/*ncclSymkKernelCount*/]; // initialized by ncclInitKernelsForDevice()
-int ncclSymkGetKernelIndex(ncclSymkKernelId kernelId, int /*ncclDevRedOp_t*/ red, ncclDataType_t ty);
+// `variant` (ncclSymkA2AVariant) only selects among the generated kernels of AlltoAll_Generic.
+int ncclSymkGetKernelIndex(ncclSymkKernelId kernelId, int /*ncclDevRedOp_t*/ red, ncclDataType_t ty, int variant = 0);
+// The same, for the kernel to launch on this communicator: AlltoAll_Generic resolves its variant
+// (ncclSymkA2AGenericVariant); every other kernel has a single variant.
+int ncclSymkGetKernelIndex(struct ncclComm* comm, ncclSymkKernelId kernelId, int /*ncclDevRedOp_t*/ red,
+                           ncclDataType_t ty);
 int ncclSymkKernelMaxWarps(ncclSymkKernelId kernelId, int /*ncclDevRedOp_t*/ red, ncclDataType_t ty);
 
 // Generated by src/device/general/generate.py
@@ -540,6 +581,12 @@ ncclSymkKernelMask ncclSymkARKernelMask();
 ncclSymkKernelMask ncclSymkRSKernelMask();
 ncclSymkKernelMask ncclSymkNonGenkKernelMask();
 size_t ncclSymkGinChunkBytes(ncclFunc_t func, bool* forced);
+// NCCL_SYM_A2A_GIN_CHUNK_SIZE for AlltoAll_Generic's hierarchical path: the largest GIN message per rail peer. Default 256 KiB,
+// 0 = no cap.
+size_t ncclSymkA2AGinChunkBytes();
+// NCCL_SYM_A2A_PEERS_PER_ISSUE for AlltoAll_Generic: the slots of the shared memory, i.e. the chunks (one per peer) that
+// are loaded and put together. 0 (default): chosen by the kernel for each call from the size of the slice of the CTA.
+uint32_t ncclSymkA2APeersPerIssue();
 
 constexpr int ncclSymkAllGather_RailRing_ChunkSize = 1 << 20;
 constexpr int ncclSymkAllGatherCftChunkBytes = 32 << 10;

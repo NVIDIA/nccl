@@ -62,14 +62,15 @@ NCCL_PARAM(DiagIbBwTimeout, "DIAGNOSTICS_IB_BW_TIMEOUT", 5);
 namespace {
 
 struct LocalInfo {
-  int deviceCount; // distinct devices this rank's channels use; only `device` is measured
+  int deviceCount; // physical members of the selected logical device; only `device` is measured
   int port; // physical port of `device`, from the plugin's properties
   int gidIndex; // GID index NCCL connects with on `device`, when `hasGidIndex`
   int sl; // service level and traffic class of NCCL's connections, or AUTO when unset
   int tc;
   bool cuda;
   bool dmabuf;
-  bool dataDirect; // NCCL uses the Data Direct variant of `device`
+  bool dataDirect; // selected Data Direct path is usable locally
+  bool dataDirectSelected; // NCCL would use Data Direct, regardless of the tool's capabilities
   bool hasGidIndex;
   bool strictOrdering; // NCCL_IB_PCI_RELAXED_ORDERING is off, and the tool can turn relaxed ordering off
   bool inOrderRecv; // NCCL_IB_OOO_RQ is off, and the tool can turn out-of-order receive off
@@ -85,9 +86,35 @@ static bool isSafeShellArgument(const char* name, size_t size) {
   return strspn(name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-") == length;
 }
 
+enum MemoryMode {
+  MEMORY_HOST = 1,
+  MEMORY_CUDA = 2,
+  MEMORY_CUDA_DMABUF = 4,
+  MEMORY_CUDA_DMABUF_DATA_DIRECT = 8,
+};
+
+static const char* memoryModeName(int mode) {
+  switch (mode) {
+  case MEMORY_HOST:
+    return "host";
+  case MEMORY_CUDA:
+    return "cuda";
+  case MEMORY_CUDA_DMABUF:
+    return "cuda+dmabuf";
+  case MEMORY_CUDA_DMABUF_DATA_DIRECT:
+    return "cuda+dmabuf+data_direct";
+  default:
+    return "unknown";
+  }
+}
+
 struct RankBandwidth {
   double direct;
   double cross;
+  int directMemory; // union of memory modes used by successful measurements
+  int crossMemory;
+  bool failed; // at least one pair test involving this rank failed
+  bool dataDirectFallback;
 };
 
 // One device of a node and the ranks sharing it, in local-rank order.
@@ -452,7 +479,10 @@ static void discoverLocal(ncclComm* comm, LocalInfo* local) {
   // RDMA (checked for sends, the stricter direction), Data Direct only on a Data Direct device.
   enum ncclTopoGdrMode gdrMode = ncclTopoGdrModeDisable;
   NOWARN(ncclTopoCheckGdr(comm->topo, comm->rank, netId, /*read=*/1, &gdrMode), NCCL_GRAPH);
-  local->cuda &= comm->cudaDev >= 0 && gdrMode != ncclTopoGdrModeDisable;
+  bool useGdr = comm->cudaDev >= 0 && gdrMode != ncclTopoGdrModeDisable;
+  // Track NCCL's registration path independently of the tool's capabilities.
+  local->dataDirectSelected = dataDirect && useGdr && comm->dmaBufSupport && (properties.ptrSupport & NCCL_PTR_DMABUF);
+  local->cuda &= useGdr;
   local->dmabuf &= local->cuda && comm->dmaBufSupport;
   local->dataDirect &= local->dmabuf && dataDirect;
   discoverConnection(comm, local);
@@ -554,11 +584,23 @@ static void reportBandwidthStats(const ncclComm* comm, const LocalInfo* rankInfo
   double minimum = 0, median = 0, maximum = 0;
   int measuredRanks = computeBandwidthStats(bandwidth, comm->nRanks, cross, sorted, minimum, median, maximum);
   if (measuredRanks == 0) return;
+  int memoryModes = 0;
+  for (int rank = 0; rank < comm->nRanks; rank++) {
+    if ((cross ? bandwidth[rank].cross : bandwidth[rank].direct) >= 0)
+      memoryModes |= cross ? bandwidth[rank].crossMemory : bandwidth[rank].directMemory;
+  }
+  char memoryNames[64] = ""; // Holds all four names and their separators.
+  int used = 0;
+  for (int i = 0; i < 4; i++) {
+    if (memoryModes & (1 << i))
+      used += snprintf(memoryNames + used, sizeof(memoryNames) - used, "%s%s", used ? "," : "", memoryModeName(1 << i));
+  }
   bool hasOutliers = bandwidthOutlier(minimum, median) || bandwidthOutlier(maximum, median);
+  bool mixedMemory = (memoryModes & (memoryModes - 1)) != 0; // More than one memory-mode bit is set.
   DIAG_PRINT("NCCL DIAG [%s] net bw: %.1f/%.1f/%.1f Gbit/s min/median/max "
-             "%s bw (across %d ranks) in comm 0x%lx",
-             hasOutliers || !complete ? "INFO" : "OK", minimum, median, maximum, mode, measuredRanks,
-             (unsigned long)comm->commHash);
+             "%s bw (across %d ranks, memory=%s%s) in comm 0x%lx",
+             hasOutliers || !complete || mixedMemory ? "INFO" : "OK", minimum, median, maximum, mode, measuredRanks,
+             used ? memoryNames : "unknown", mixedMemory ? "; mixed memory modes" : "", (unsigned long)comm->commHash);
   int outliers = 0;
   for (int rank = 0; rank < comm->nRanks; rank++) {
     double value = cross ? bandwidth[rank].cross : bandwidth[rank].direct;
@@ -591,7 +633,8 @@ static void serverListenLine(const char* line, void* opaque) {
 
 // Returns the client-measured bandwidth in Gbit/s (identical on both endpoints, see syncPair),
 // or -1 when the pair produced no measurement.
-static double runPair(ncclComm* comm, const LocalInfo* rankInfo, int serverRank, int clientRank, bool cross) {
+static double runPair(ncclComm* comm, const LocalInfo* rankInfo, int serverRank, int clientRank, bool cross,
+                      int& memoryMode, bool& failed, bool& dataDirectFallback) {
   bool isServer = comm->rank == serverRank;
   int peer = isServer ? clientRank : serverRank;
   const LocalInfo& serverInfo = rankInfo[serverRank];
@@ -603,12 +646,23 @@ static double runPair(ncclComm* comm, const LocalInfo* rankInfo, int serverRank,
   // chunk across the devices of a merged device, so the measured device carries only its share.
   bool inOrderRecv = serverInfo.inOrderRecv && clientInfo.inOrderRecv;
   int size = DIVUP(comm->p2pChunkSize, std::max(1, std::max(serverInfo.deviceCount, clientInfo.deviceCount)));
+  int serverMemoryMode = cudaEnabled ? MEMORY_CUDA : MEMORY_HOST;
+  int clientMemoryMode = serverMemoryMode;
+  if (dmabufEnabled) {
+    // Data Direct is selected independently by each endpoint; retain both modes if they differ.
+    serverMemoryMode = serverInfo.dataDirect ? MEMORY_CUDA_DMABUF_DATA_DIRECT : MEMORY_CUDA_DMABUF;
+    clientMemoryMode = clientInfo.dataDirect ? MEMORY_CUDA_DMABUF_DATA_DIRECT : MEMORY_CUDA_DMABUF;
+  }
+  memoryMode = serverMemoryMode | clientMemoryMode;
+  const char* serverMemory = memoryModeName(serverMemoryMode);
+  const char* clientMemory = memoryModeName(clientMemoryMode);
 
   const LocalInfo& local = rankInfo[comm->rank];
   int port = benchmarkPort(comm, comm->peerInfo[serverRank].nvmlDev);
   if (ncclParamIbQpsPerConn() < 1) {
-    DIAG_PRINT("NCCL DIAG [INFO] net bw: invalid qps parameter=%d in comm 0x%lx", ncclParamIbQpsPerConn(),
-               (unsigned long)comm->commHash);
+    INFO(NCCL_DIAG, "net bw: invalid qps parameter=%d in comm 0x%lx", ncclParamIbQpsPerConn(),
+         (unsigned long)comm->commHash);
+    failed = true;
     return -1;
   }
   char command[IB_BW_COMMAND_BYTES] = "";
@@ -617,6 +671,19 @@ static double runPair(ncclComm* comm, const LocalInfo* rankInfo, int serverRank,
   if (!buildCommand(command, sizeof(command), isServer, local, serverInfo, cudaEnabled, dmabufEnabled, comm->cudaDev,
                     port, (int)ncclParamIbQpsPerConn(), size, inOrderRecv)) {
     detail = "cannot build command";
+  }
+
+  if (detail == nullptr && local.dataDirectSelected && !(dmabufEnabled && local.dataDirect)) {
+    dataDirectFallback = true;
+    const char* reason =
+      !cudaEnabled   ? "GPU-memory testing unavailable on one or both endpoints" :
+      !dmabufEnabled ? "DMA-BUF unavailable on one or both endpoints" :
+                       "installed ib_write_bw does not advertise Data Direct support (--use_data_direct)";
+    INFO(NCCL_DIAG,
+         "net bw: rank %d (%s) device=%s peer_rank=%d: %s; "
+         "test configured with memory=%s instead of NCCL's selected Data Direct path in comm 0x%lx",
+         comm->rank, local.hostname, local.device, peer, reason, isServer ? serverMemory : clientMemory,
+         (unsigned long)comm->commHash);
   }
 
   if (isServer) {
@@ -628,10 +695,11 @@ static double runPair(ncclComm* comm, const LocalInfo* rankInfo, int serverRank,
       (void)bootstrapSend(comm->bootstrap, clientRank, IB_BW_SERVER_READY_TAG, &serverUp, sizeof(serverUp));
     }
     if (detail != nullptr) {
-      DIAG_PRINT("NCCL DIAG [INFO] net bw: mode=%s server_rank=%d server_host=%s server_device=%s client_rank=%d "
-                 "client_host=%s client_device=%s %s in comm 0x%lx",
-                 cross ? "cross" : "same", serverRank, serverInfo.hostname, serverInfo.device, clientRank,
-                 clientInfo.hostname, clientInfo.device, detail, (unsigned long)comm->commHash);
+      INFO(NCCL_DIAG,
+           "net bw: mode=%s server_rank=%d server_host=%s server_device=%s client_rank=%d "
+           "client_host=%s client_device=%s server_memory=%s client_memory=%s %s in comm 0x%lx",
+           cross ? "cross" : "same", serverRank, serverInfo.hostname, serverInfo.device, clientRank,
+           clientInfo.hostname, clientInfo.device, serverMemory, clientMemory, detail, (unsigned long)comm->commHash);
     }
   } else {
     char output[IB_BW_TOOL_OUTPUT_BYTES];
@@ -653,21 +721,21 @@ static double runPair(ncclComm* comm, const LocalInfo* rankInfo, int serverRank,
       // Successful measurements only feed the per-rank aggregates reported on rank 0.
       sample = average;
     } else {
-      // Each endpoint enables Data Direct for itself; name it when either one did.
-      const char* memory = "host";
-      if (dmabufEnabled) memory = serverInfo.dataDirect || clientInfo.dataDirect ? "cuda+data_direct" : "cuda+dmabuf";
-      else if (cudaEnabled) memory = "cuda";
-      DIAG_PRINT("NCCL DIAG [INFO] net bw: mode=%s server_rank=%d server_host=%s server_device=%s client_rank=%d "
-                 "client_host=%s client_device=%s "
-                 "memory=%s %s in comm 0x%lx",
-                 cross ? "cross" : "same", serverRank, serverInfo.hostname, serverInfo.device, clientRank,
-                 clientInfo.hostname, clientInfo.device, memory, detail, (unsigned long)comm->commHash);
+      INFO(NCCL_DIAG,
+           "net bw: mode=%s server_rank=%d server_host=%s server_device=%s client_rank=%d "
+           "client_host=%s client_device=%s "
+           "server_memory=%s client_memory=%s %s in comm 0x%lx",
+           cross ? "cross" : "same", serverRank, serverInfo.hostname, serverInfo.device, clientRank,
+           clientInfo.hostname, clientInfo.device, serverMemory, clientMemory, detail, (unsigned long)comm->commHash);
     }
   }
+  failed |= detail != nullptr;
   if (!syncPair(comm, isServer, peer, sample)) {
-    DIAG_PRINT("NCCL DIAG [INFO] net bw: cannot exchange the measurement with rank %d in comm "
-               "0x%lx",
-               peer, (unsigned long)comm->commHash);
+    INFO(NCCL_DIAG,
+         "net bw: cannot exchange the measurement with rank %d in comm "
+         "0x%lx",
+         peer, (unsigned long)comm->commHash);
+    failed = true;
     return -1;
   }
   return sample;
@@ -683,7 +751,8 @@ static bool runSchedule(ncclComm* comm, const LocalInfo* rankInfo, bool* votes, 
   int64_t timeout = ncclParamDiagIbBwTimeout();
   if (timeout < 1) timeout = IB_BW_TIMEOUT_SEC;
   uint64_t deadlineNs = clockNano() + (uint64_t)timeout * 1000000000ULL;
-  result = {-1, -1};
+  result = {};
+  result.direct = result.cross = -1;
   for (int phase = 0; phase < 2; phase++) {
     bool transportOk = true;
     bool beforeDeadline = allRanksOk(comm, votes, clockNano() < deadlineNs, transportOk);
@@ -700,13 +769,17 @@ static bool runSchedule(ncclComm* comm, const LocalInfo* rankInfo, bool* votes, 
     bool cross = useCrossNic && phase == 0; // the cross rotation runs in phase 0, device-aligned in 1
     int serverRank, clientRank;
     if (!findPair(comm, rankInfo, phase, cross, serverRank, clientRank)) continue;
-    double sample = runPair(comm, rankInfo, serverRank, clientRank, cross);
+    int memoryMode;
+    double sample =
+      runPair(comm, rankInfo, serverRank, clientRank, cross, memoryMode, result.failed, result.dataDirectFallback);
     if (sample >= 0) {
       (cross ? crossSum : directSum) += sample;
       (cross ? crossCount : directCount)++;
+      (cross ? result.crossMemory : result.directMemory) |= memoryMode;
     } else {
-      complete = false;
+      result.failed = true;
     }
+    if (result.failed) complete = false;
   }
   if (directCount > 0) result.direct = directSum / directCount;
   if (crossCount > 0) result.cross = crossSum / crossCount;
@@ -714,6 +787,26 @@ static bool runSchedule(ncclComm* comm, const LocalInfo* rankInfo, bool* votes, 
   bool transportOk;
   allPairsRan = allRanksOk(comm, votes, complete, transportOk);
   return transportOk;
+}
+
+// Count affected ranks once, even when both phases report the same issue.
+static void reportRunIssues(const ncclComm* comm, const RankBandwidth* bandwidth, bool hintPrinted) {
+  if (comm->rank != 0) return;
+  int failedRanks = 0, fallbackRanks = 0;
+  for (int rank = 0; rank < comm->nRanks; rank++) {
+    failedRanks += bandwidth[rank].failed;
+    fallbackRanks += bandwidth[rank].dataDirectFallback;
+  }
+  const char* hint = hintPrinted || ncclDebugShouldLog(NCCL_LOG_INFO, NCCL_DIAG, ncclDebugMask) ?
+                       "" :
+                       "; for details, rerun with NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=DIAG";
+  if (failedRanks)
+    DIAG_PRINT("NCCL DIAG [INFO] net bw: test failures on %d ranks in comm 0x%lx%s", failedRanks,
+               (unsigned long)comm->commHash, hint);
+  if (fallbackRanks)
+    DIAG_PRINT("NCCL DIAG [INFO] net bw: ib_write_bw cannot reproduce NCCL's selected Data Direct path on %d ranks; "
+               "test bandwidth may not reflect NCCL performance in comm 0x%lx%s",
+               fallbackRanks, (unsigned long)comm->commHash, failedRanks ? "" : hint);
 }
 
 static bool commUsesCrossNic(const ncclComm* comm) {
@@ -733,6 +826,7 @@ void ncclDiagRunIbWriteBw(ncclComm* comm) {
   double* sortedBandwidth = nullptr;
   bool useCrossNic = false;
   bool allPairsRan = true;
+  bool hintPrinted = false;
 
   // Pre-collective allocations: a rank that cannot allocate its gather buffers cannot join any
   // exchange either way (same exposure as the p2p check's setupResults buffer).
@@ -768,13 +862,37 @@ void ncclDiagRunIbWriteBw(ncclComm* comm) {
   }
 
   if (comm->rank == 0) {
-    // A rank with multiple devices only measures its first one; make the coverage gap visible.
+    // Compare every rank, including ranks with only one member, before summarizing coverage.
+    int multipleDeviceRanks = 0;
+    bool uniformDeviceCounts = true;
+    bool uniformDeviceNames = true;
     for (int rank = 0; rank < comm->nRanks; rank++) {
-      if (rankInfo[rank].deviceCount <= 1) continue;
-      DIAG_PRINT("NCCL DIAG [INFO] net bw: multiple net devices per rank detected, only the first device is "
-                 "tested in comm 0x%lx",
-                 (unsigned long)comm->commHash);
-      break;
+      multipleDeviceRanks += rankInfo[rank].deviceCount > 1;
+      uniformDeviceCounts &= rankInfo[rank].deviceCount == rankInfo[0].deviceCount;
+      uniformDeviceNames &= strcmp(rankInfo[rank].device, rankInfo[0].device) == 0;
+    }
+    if (multipleDeviceRanks) {
+      if (uniformDeviceCounts && uniformDeviceNames) {
+        DIAG_PRINT("NCCL DIAG [INFO] net bw: detected %d devices per rank; first member %s selected on %d/%d ranks "
+                   "in comm 0x%lx",
+                   rankInfo[0].deviceCount, rankInfo[0].device, comm->nRanks, comm->nRanks,
+                   (unsigned long)comm->commHash);
+      } else if (uniformDeviceCounts) {
+        DIAG_PRINT("NCCL DIAG [INFO] net bw: detected %d devices per rank; testing only the first member of each "
+                   "selected device in comm 0x%lx",
+                   rankInfo[0].deviceCount, (unsigned long)comm->commHash);
+      } else {
+        hintPrinted = !ncclDebugShouldLog(NCCL_LOG_INFO, NCCL_DIAG, ncclDebugMask);
+        DIAG_PRINT("NCCL DIAG [INFO] net bw: multiple devices detected; device counts differ across ranks; "
+                   "testing only the first member of each selected device in comm 0x%lx%s",
+                   (unsigned long)comm->commHash,
+                   hintPrinted ? "; for details, rerun with NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=DIAG" : "");
+      }
+      for (int rank = 0; rank < comm->nRanks; rank++) {
+        if (rankInfo[rank].deviceCount <= 0) continue;
+        INFO(NCCL_DIAG, "net bw: rank %d (%s): %d devices detected, using %s (first device) in comm 0x%lx", rank,
+             rankInfo[rank].hostname, rankInfo[rank].deviceCount, rankInfo[rank].device, (unsigned long)comm->commHash);
+      }
     }
     // Ranks sharing a device measure it concurrently, splitting its bandwidth.
     bool shared = false;
@@ -800,6 +918,7 @@ void ncclDiagRunIbWriteBw(ncclComm* comm) {
   if (bootstrapAllGather(comm->bootstrap, allBandwidth, sizeof(RankBandwidth)) != ncclSuccess) goto bootstrapError;
   reportBandwidthStats(comm, rankInfo, allBandwidth, sortedBandwidth, /*cross=*/false, allPairsRan);
   if (useCrossNic) reportBandwidthStats(comm, rankInfo, allBandwidth, sortedBandwidth, /*cross=*/true, allPairsRan);
+  reportRunIssues(comm, allBandwidth, hintPrinted);
 
 cleanup:
   free(sortedBandwidth);

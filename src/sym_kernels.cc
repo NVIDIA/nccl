@@ -347,10 +347,15 @@ static bool ncclSymkA2AComputeMode(struct ncclComm* comm, bool* hierarchicalOut)
   }
   int const domain = ncclSymkA2ADomainSize(comm);
   int const lsaRanks = (int)ncclTeamLsa(comm).nRanks;
-  if (domain <= 1 || domain % lsaRanks != 0) {
+  // A domain of one rank is the GIN-only case: hierarchical with nothing to do over NVLink. Since the CFT team must be whole
+  // LSA teams, it only arises when the LSA teams also have one rank. It needs a network to talk to, so a single-rank
+  // communicator is still rejected.
+  if (nRanks <= 1 || domain % lsaRanks != 0) {
     if (forced) {
-      WARN("NCCL_SYM_KERNEL=AlltoAll_Generic needs a CFT team of whole LSA teams, got %d ranks with LSA teams of %d",
-           domain, lsaRanks);
+      WARN(
+        "NCCL_SYM_KERNEL=AlltoAll_Generic needs at least 2 ranks and a CFT team of whole LSA teams, got %d ranks with "
+        "a CFT team of %d and LSA teams of %d",
+        nRanks, domain, lsaRanks);
     }
     return false;
   }
@@ -647,6 +652,20 @@ ncclResult_t ncclSymkInitOnce(struct ncclComm* comm) {
       }
     }
 
+    // AlltoAll_Generic resources, only when the kernel is forced: CFT endpoints and barrier. Hier allocates nothing of its own:
+    // it stages in the rail outbox, counts the arriving puts on the rail signals and syncs on the rail barrier, all provisioned
+    // above (hier needs NCCL_SYM_GIN_KERNELS_ENABLE=1, see ncclSymkA2AComputeMode). Nothing here asks for FULL GIN connectivity.
+    bool a2aHierarchical = false;
+    if (ncclSymkAlltoAllGenericForced(comm) && ncclSymkA2AResolveMode(comm, &a2aHierarchical)) {
+      reqs.cftCaps |= NCCL_CFT;
+      reqs.cftBarrierCount = ncclSymkMaxBlocks;
+      if (a2aHierarchical && !needRailGinProvisioned) {
+        WARN(
+          "AlltoAll_Generic: the hierarchical path needs the rail GIN outbox and signals, which were not provisioned");
+        return ncclInternalError;
+      }
+    }
+
     symk->kcomm.a2aGinChunkBytes = (uint32_t)ncclSymkA2AGinChunkBytes();
     symk->kcomm.a2aPeersPerIssue = ncclSymkA2APeersPerIssue();
     if (comm->rank == 0 && symk->kcomm.a2aGinChunkBytes != 0 && ncclSymkAlltoAllGenericForced(comm)) {
@@ -721,16 +740,26 @@ static bool ncclSymkImplemented(ncclFunc_t coll, int /*ncclDevRedOp_t*/ red, ncc
   }
 }
 
-// AlltoAll_Generic needs a transport, which comes next: it is not available yet.
-static bool ncclSymkA2AGenericAvailable(struct ncclComm*, ncclFunc_t, size_t, bool) {
+// AlltoAll_Generic: CFT moves whole 16-byte units, so it needs 16-byte aligned window offsets (the input offset, and the
+// output via the relative offset) and per-peer bytes (nElts is the count per peer).
+static bool ncclSymkA2AGenericAvailable(struct ncclComm* comm, ncclFunc_t coll, size_t nElts, bool symAligned16B,
+                                        bool symInputAligned16B) {
+#if defined(NCCL_OS_WINDOWS)
   return false;
+#else
+  if (coll != ncclFuncAlltoAll) return false;
+  if (!comm->symkState.initialized || nElts == 0) return false;
+  bool hierarchical;
+  if (!ncclSymkA2AResolveMode(comm, &hierarchical)) return false;
+  return symAligned16B && symInputAligned16B && nElts % 16 == 0;
+#endif
 }
 
 ncclSymkKernelMask ncclSymkMask(struct ncclComm* comm, ncclFunc_t coll, int /*ncclDevRedOp_t*/ red, ncclDataType_t ty,
-                                size_t nElts, bool symAligned16B) {
+                                size_t nElts, bool symAligned16B, bool symInputAligned16B) {
   ncclSymkKernelMask kmask = kernelMask_coll(coll);
   ncclSymkKernelMask const genericMask =
-    ncclSymkA2AGenericAvailable(comm, coll, nElts, symAligned16B) ? kernelMask_A2AGeneric : 0;
+    ncclSymkA2AGenericAvailable(comm, coll, nElts, symAligned16B, symInputAligned16B) ? kernelMask_A2AGeneric : 0;
   kmask &= ~kernelMask_A2AGeneric;
 
   bool const isReduction = coll == ncclFuncReduce || coll == ncclFuncAllReduce || coll == ncclFuncReduceScatter;

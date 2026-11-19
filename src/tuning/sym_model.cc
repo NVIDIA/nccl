@@ -50,8 +50,8 @@ ncclResult_t ncclTuningSymkModelSim(struct ncclTuningInput_t* const inputs, stru
   }
 
   ncclSymkKernelMask tuning_kmask = 1ull << tuning->symKernelId;
-  ncclSymkKernelMask valid_kmask =
-    ncclSymkMask(inputs->comm, inputs->func, devRedOp, inputs->datatype, inputs->countMax, inputs->symAligned16B);
+  ncclSymkKernelMask valid_kmask = ncclSymkMask(inputs->comm, inputs->func, devRedOp, inputs->datatype,
+                                                inputs->countMax, inputs->symAligned16B, inputs->symInputAligned16B);
   ncclSymkKernelMask window_optional_kmask = ncclSymkLLKernelMask() | ncclGenkKernelMask();
   // Kernels that don't support grouping -- these are symmetric LL kernels.
   ncclSymkKernelMask ungrouped_kmask = ncclSymkLLKernelMask() & ~ncclGenkKernelMask();

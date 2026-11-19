@@ -48,7 +48,7 @@ class Primitives<T, RedOp, Fan, Direct, ProtoSimple<SlicePerChunk, StepPerSlice,
   uint32_t connStepSize; // Connection step size in elements
   void* netDeviceHandle;
   uint64_t accSize;
-#if NCCL_NVLS_TMA_SCATTER_ARCH(__CUDA_ARCH__)
+#if NCCL_CUDA_ARCH_RUBIN_AND_LATER(__CUDA_ARCH__)
   uint8_t tmaState = 0; // 0: not set up, 1: set up, 2: set up and this thread issues TMA
 #endif
 
@@ -624,7 +624,7 @@ private:
     }
   }
 
-#if NCCL_NVLS_TMA_SCATTER_ARCH(__CUDA_ARCH__)
+#if NCCL_CUDA_ARCH_RUBIN_AND_LATER(__CUDA_ARCH__)
   __device__ __forceinline__ void tmaScatter(intptr_t inpIx, ssize_t totalElem, int peerElem, ssize_t peerOffset,
                                              int skip, int shift, uint32_t tileBytes) {
     assert((nthreads == WARP_SIZE || nthreads == 2 * WARP_SIZE || nthreads == 3 * WARP_SIZE) &&
@@ -850,7 +850,7 @@ public:
   }
 
   __device__ ~Primitives() {
-#if NCCL_NVLS_TMA_SCATTER_ARCH(__CUDA_ARCH__)
+#if NCCL_CUDA_ARCH_RUBIN_AND_LATER(__CUDA_ARCH__)
     if (tmaState == 2) ncclNvlsTmaScatterRelease(ncclShmemPerWarp);
 #endif
     if (flags & PatMode) {
@@ -1088,7 +1088,7 @@ public:
 
   __device__ __forceinline__ void scatter(intptr_t inpIx, ssize_t totalElem, int peerElem, ssize_t peerOffset, int skip,
                                           int shift, uint32_t tmaTileBytes = 0) {
-#if NCCL_NVLS_TMA_SCATTER_ARCH(__CUDA_ARCH__)
+#if NCCL_CUDA_ARCH_RUBIN_AND_LATER(__CUDA_ARCH__)
     if (NvlsTmaScatterCapable && tmaTileBytes != 0) {
       tmaScatter(inpIx, totalElem, peerElem, peerOffset, skip, shift, tmaTileBytes);
       return;

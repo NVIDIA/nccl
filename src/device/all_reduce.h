@@ -422,7 +422,7 @@ struct RunWorkColl<ncclFuncAllReduce, T, RedOp, NCCL_ALGO_NVLS, NCCL_PROTO_SIMPL
         // Scatter
         using Proto = ProtoSimple<1, 1, COLL_UNROLL>;
         int nThreads = nThreadsScatter;
-#if NCCL_NVLS_TMA_SCATTER_ARCH(__CUDA_ARCH__)
+#if NCCL_CUDA_ARCH_RUBIN_AND_LATER(__CUDA_ARCH__)
         if (work->nvlsTmaScatterTileBytes != 0) nThreads = 3 * WARP_SIZE;
 #endif
         if (tid < nThreads) {

@@ -31,6 +31,9 @@ extern const char* ncclProtoStr[NCCL_NUM_PROTOCOLS];
 #define NCCL_CUDA_ARCH 0
 #endif
 
+// RUBIN_AND_LATER (cudawrap.h) in __CUDA_ARCH__ units, usable from device code.
+#define NCCL_CUDA_ARCH_RUBIN_AND_LATER(arch) ((arch) >= 1070 && (arch) != 1100 && (arch) != 1200 && (arch) != 1210)
+
 #ifdef __CUDA_ARCH_SPECIFIC__
 #define NCCL_CUDA_ARCH_SPECIFIC __CUDA_ARCH_SPECIFIC__
 #elif defined(__CUDA_ARCH_HAS_FEATURE__)
@@ -566,9 +569,6 @@ __host__ __device__ constexpr int ncclNvlsUnroll(int bytePerPack, int cudaArch =
   return ncclCalcUnroll(bytePerPack, ncclNvlsUnrollInsns(cudaArch), ncclNvlsUnrollBytes(cudaArch));
 }
 
-// Must match RUBIN_AND_LATER (cudawrap.h), in cudaArch units.
-#define NCCL_NVLS_TMA_SCATTER_ARCH(arch) ((arch) >= 1070 && (arch) != 1100 && (arch) != 1200 && (arch) != 1210)
-
 constexpr int ncclNvlsTmaScatterMinTileBytes = 8 << 10;
 constexpr int ncclNvlsTmaScatterMaxTileBytes = 64 << 10;
 constexpr int ncclNvlsTmaScatterHeaderBytes = 128;
@@ -582,7 +582,7 @@ __host__ __device__ constexpr int ncclShmemScratchWarpSize(int cudaArch = NCCL_C
             /*LL    */ 0,
             /*LL128 */ (NCCL_LL128_SHMEM_ELEMS_PER_THREAD * WARP_SIZE) * sizeof(uint64_t),
             /*SIMPLE*/ (ncclCollUnroll(cudaArch) * WARP_SIZE + 1) * 16,
-            /*NVLS  */ NCCL_NVLS_TMA_SCATTER_ARCH(cudaArch) ? ncclNvlsTmaScatterWarpScratchBytes : 0) +
+            /*NVLS  */ NCCL_CUDA_ARCH_RUBIN_AND_LATER(cudaArch) ? ncclNvlsTmaScatterWarpScratchBytes : 0) +
           15) &
          -16; // pad to 16 bytes
 }
@@ -605,7 +605,7 @@ static_assert(ncclNvlsTmaScatterHeaderBytes + ncclNvlsTmaScatterMaxTileBytes <= 
 
 inline bool ncclNvlsTmaScatterEligible(int cudaArch, int func, int algorithm, int protocol, bool oneNode,
                                        bool registered, int nHeads, size_t nBytes) {
-  return NCCL_NVLS_TMA_SCATTER_ARCH(cudaArch) && func == ncclFuncAllReduce && algorithm == NCCL_ALGO_NVLS &&
+  return NCCL_CUDA_ARCH_RUBIN_AND_LATER(cudaArch) && func == ncclFuncAllReduce && algorithm == NCCL_ALGO_NVLS &&
          protocol == NCCL_PROTO_SIMPLE && oneNode && !registered && 0 < nHeads && nHeads <= WARP_SIZE &&
          nBytes >= ncclNvlsTmaScatterMinBytes;
 }

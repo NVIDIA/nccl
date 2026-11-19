@@ -396,7 +396,17 @@ struct RunWorkColl<ncclFuncAllReduce, T, RedOp, NCCL_ALGO_NVLS, NCCL_PROTO_SIMPL
     const int nranks = ncclShmem.comm.nRanks;
     const int totalWarps = NCCL_MAX_NTHREADS / WARP_SIZE;
     const int bcastWarps = hasOut ? (work->regUsed ? ((totalWarps - 2) >> 1) - 1 : 2) : 0;
-    const int reduceWarps = work->regUsed ? (totalWarps - bcastWarps - 2) : (hasOut ? 3 : nranks <= 6 ? 7 : 5);
+#if NCCL_CUDA_ARCH_RUBIN_AND_LATER(__CUDA_ARCH__)
+    // Single node on Rubin: 3 reduce warps, except 5 when TMA scatter is active on a domain of at most 16 heads.
+    const int oneNodeReduceWarps = (work->nvlsTmaScatterTileBytes != 0 && nvls->nHeads <= 16) ? 5 : 3;
+#else
+    const int oneNodeReduceWarps = 5;
+#endif
+    const int reduceWarps = work->regUsed ? (totalWarps - bcastWarps - 2) :
+                                            (hasOut        ? 3 :
+                                             nranks <= 6   ? 7 :
+                                             work->oneNode ? oneNodeReduceWarps :
+                                                             5);
     const int scatterWarps = work->regUsed ? 1 : (totalWarps - reduceWarps - bcastWarps + 1) >> 1;
     const int gatherWarps = work->regUsed ? 1 : (totalWarps - reduceWarps - bcastWarps) >> 1;
 
@@ -546,7 +556,14 @@ struct RunWorkColl<ncclFuncAllReduce, T, RedOp, NCCL_ALGO_NVLS_TREE, NCCL_PROTO_
     const bool hasUp = treeUp != -1;
     const int totalWarps = NCCL_MAX_NTHREADS / WARP_SIZE;
     const int bcastWarps = hasUp ? (work->regUsed ? ((totalWarps - 2) >> 1) - 1 : 4) : 0;
-    const int reduceWarps = work->regUsed ? (totalWarps - bcastWarps - 2) : (hasUp ? 5 : nranks <= 6 ? 7 : 5);
+#if NCCL_CUDA_ARCH_RUBIN_AND_LATER(__CUDA_ARCH__)
+    // Rubin: 3 reduce warps on domains of more than 16 heads.
+    const int largeReduceWarps = nvls->nHeads <= 16 ? 5 : 3;
+#else
+    const int largeReduceWarps = 5;
+#endif
+    const int reduceWarps =
+      work->regUsed ? (totalWarps - bcastWarps - 2) : (nranks <= 6 ? (hasUp ? 5 : 7) : largeReduceWarps);
     const int scatterWarps = work->regUsed ? 1 : (totalWarps - reduceWarps - bcastWarps + 1) >> 1;
     const int gatherWarps = work->regUsed ? 1 : (totalWarps - reduceWarps - bcastWarps) >> 1;
     ssize_t offset;

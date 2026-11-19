@@ -94,8 +94,13 @@ def gin_ops_kernel(
         # The local counter marks consumption of this put's source.
         gin.put(
             coop,
-            is_strong=False,  # No remote signal on this operation.
-            is_counter=True, counter_id=COUNTER_ID,
+            world,
+            DST_RANK,
+            recv,
+            send,
+            NUM_ELEMS - 1,
+            local_action=nccl_cute.GinCounterInc(COUNTER_ID),
+            descriptor=descriptor,
             given_release=nccl_cute.ThreadScope.THREAD,
             required_release=nccl_cute.ThreadScope.DEVICE,
         )
@@ -103,17 +108,14 @@ def gin_ops_kernel(
         if 0 == tidx:
             cute.printf(f"rank 0: put complete, counter={gin.read_counter(counter_id=COUNTER_ID)}")
 
-        # No source window: the value travels inline, sized by the
-        # destination tensor's element type.
-        gin.put_value(
-            world, DST_RANK, recv_win, recv_tail, SCALAR, coop,
-            is_strong=False,
-        )
+        gin.put_value(coop, world, DST_RANK, recv_tail, SCALAR)
 
         # A strong signal orders both preceding puts to this peer/context.
         gin.signal(
             coop,
-            is_strong=True,
+            world,
+            DST_RANK,
+            nccl_cute.GinSignalAdd(SIGNAL_ID, 1, strong=True),
         )
         # Drain this context before the kernel exits.
         gin.flush(coop, order=nccl_cute.MemoryOrder.RELEASE)

@@ -147,7 +147,7 @@ NCCL is built with CUDA Toolkit 13.4 or later and runs with a driver supporting
 CUDA 13.4. With earlier versions, NCCL may not identify a localized buffer
 before registration is attempted.
 
-Further, mixing buffers allocated with different allocators maybe result in undefined behavior.
+Further, mixing buffers allocated with different allocators may result in undefined behavior.
 
 Buffer Registration and PXN
 ---------------------------

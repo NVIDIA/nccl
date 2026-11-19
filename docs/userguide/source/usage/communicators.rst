@@ -472,9 +472,9 @@ within the group.
 Asynchronous errors and error handling
 --------------------------------------
 
-Some communication errors, and in particular network errors, are reported through the ncclCommGetAsyncError function.
-Operations experiencing an asynchronous error will usually not progress and never complete. When an asynchronous error happens, or if a peer experiences an error, calling ncclCommRevoke will locally cancel all communicator work on the stream, close peer connections, and prevent further work from being enqueued. A revoked communicator cannot issue collectives, but can be used with ncclCommShrink to create a smaller communicator to remove faulted peers. A revoked communicator should not call ncclCommDestroy or ncclCommFinalize, instead its resources must be freed through ncclCommAbort.
-When waiting for NCCL operations to complete, applications should call ncclCommGetAsyncError and destroy the
+Some communication errors, and in particular network errors, are reported through the :c:func:`ncclCommGetAsyncError` function.
+Operations experiencing an asynchronous error will usually not progress and never complete. When an asynchronous error happens, or if a peer experiences an error, calling :c:func:`ncclCommRevoke` will locally cancel all communicator work on the stream, close peer connections, and prevent further work from being enqueued. A revoked communicator cannot issue collectives, but can be used with :c:func:`ncclCommShrink` to create a smaller communicator to remove faulted peers. A revoked communicator should not call :c:func:`ncclCommDestroy` or :c:func:`ncclCommFinalize`, instead its resources must be freed through :c:func:`ncclCommAbort`.
+When waiting for NCCL operations to complete, applications should call :c:func:`ncclCommGetAsyncError` and destroy the
 communicator when an error happens.
 
 The following code shows how to wait on NCCL operations and poll for asynchronous errors, instead of using

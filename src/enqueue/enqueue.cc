@@ -2697,7 +2697,7 @@ static ncclResult_t p2pTaskAppend(struct ncclComm* comm, struct ncclInfo* info, 
                     comm->config.maxCTAs, 1, MAXCHANNELS);
     planner->p2pCollNeedsIsolation |= p2p->maxCTAs < MAXCHANNELS;
   }
-  p2p->launchCompletionEvent = ncclCollConfigGetLaunchCompletionEvent(&info->collConfig);
+  p2p->launchCompletionEvent = info->collConfig.size == 0 ? nullptr : info->collConfig.launchCompletionEvent;
   p2p->eActivationMask = ncclProfilerApiState.eActivationMask;
   p2p->groupApiEventHandle = ncclProfilerApiState.groupApiEventHandle;
   p2p->apiEventHandle = ncclProfilerApiState.p2pApiEventHandle;
@@ -3230,6 +3230,14 @@ static ncclResult_t rawTaskAppend(struct ncclComm* comm, struct ncclInfo* info) 
   NCCLCHECK(ncclPlannerSetCapturingGraph(comm, info));
   struct ncclApiProfiler profiler = {comm, info};
   NCCLCHECK(ncclApiProfilerStart(&profiler));
+  // RMA operations have no per-call API event and never emitted this warning.
+  if ((isColl || info->coll == ncclFuncSend || info->coll == ncclFuncRecv) &&
+      ncclCudaGraphValid(comm->planner.capturingGraph) && comm->config.graphUsageMode == 0) {
+    INFO((isColl ? NCCL_COLL : NCCL_P2P) | NCCL_ENV,
+         "Comm config graphUsageMode is set to %d but the user is capturing graphs on the stream. Violating "
+         "graphUsageMode semantics can lead to hangs!",
+         comm->config.graphUsageMode);
+  }
 
   if (info->coll == ncclFuncSend || info->coll == ncclFuncRecv) {
     t = ncclMemoryPoolAlloc<struct ncclRawTask>(&comm->memPool_ncclRawTask, &comm->memPermanent);

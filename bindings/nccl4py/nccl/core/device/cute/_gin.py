@@ -426,14 +426,14 @@ class Gin:
             cutlass.Int32(peer),
             dst.window._to_ptr(),
             _ir._SizeT(dst.byte_offset),
-            cutlass.Uint64(value),
-            _ir._SizeT(dst.element_size),
+            dst.dtype(value),
             *remote_args,
             coop._to_ptr(),
             *descriptor_args,
             _ir._CudaThreadScope(given_release),
             _ir._CudaThreadScope(required_release),
             cutlass.Uint32(optimization_flags),
+            dst.dtype,
         )
 
     def get(

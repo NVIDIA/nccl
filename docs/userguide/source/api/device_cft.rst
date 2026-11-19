@@ -217,7 +217,7 @@ CFT Operations
    .. cpp:function:: void putMultimem(OpCoop coop, ncclCftLeId leId, size_t leOffset, void* smemSource, uint32_t bytes)
 
       Multicast variant of :cpp:func:`ncclCft::put` where *leId* references a logical endpoint for which
-      the :c:macro:`NCCL_CFT_MULTIMEM` bit was set in the :c:macro:`cftCaps` bitmask at device communicator
+      the :c:enumerator:`NCCL_CFT_MULTIMEM <ncclCftCap_t.NCCL_CFT_MULTIMEM>` bit was set in the :c:member:`ncclDevCommRequirements.cftCaps` bitmask at device communicator
       creation time.
 
    .. cpp:function:: void putMultimemCpMask(OpCoop coop, ncclCftLeId leId, size_t leOffset, void* smemSource, uint32_t bytes, uint16_t cpMask)

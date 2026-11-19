@@ -226,10 +226,11 @@ one, point `NCCL_HOME` at that build as well.
 | `Coop.cta()`, `Coop.warp()`, `Coop.thread()`, `Coop.lanes()`, `Coop.warp_span()`; `thread_rank` / `num_threads` / `sync()` | 01, 04 |
 | `runtime.to_cute(dev_comm_resource)` / `runtime.to_cute(window_resource)` | 00, 07 |
 | `DevComm.rank` / `n_ranks` / `lsa_rank` / `lsa_size` | 01 |
-| `DevComm.team_world` / `team_lsa` / `team_rail`, `team_rank_to_world` / `team_rank_to_lsa` | 01 |
-| `DevComm.gin` | 04, 05 |
-| Default barrier factories (`lsa_default`, `world_gin`, `rail_gin`, `world_hybrid`) | 05 |
-| Default LSA multimem mapping and host-passed multimem handles | 03, 06 |
+| `runtime.to_cute(host_team)`, `Team(n_ranks=..., rank=..., stride=...)`; `Team.n_ranks` / `rank` / `stride` | 01 |
+| `DevComm.team_world` / `team_lsa` / `team_rail`, `team_rank_to_world` / `team_rank_to_lsa` | 01, 08 |
+| `DevComm.gin()` / `gin_all_contexts()` | 04, 05 |
+| Built-in barrier resources: `LsaBarrierSession.lsa`, `GinBarrierSession.world` / `.rail`, `HybridBarrierSession.world` / `.lsa` / `.rail` | 05 |
+| Default LSA multimem mapping and host-passed multimem handles | 03, 06, 08 |
 | `DevComm.resource_buffer_*` (all five) | 06 |
 | `Window.local_pointer` / `lsa_pointer` / `peer_pointer` | 02 |
 | `Window.multimem_pointer` / `lsa_multimem_pointer` | 03, 08 |

@@ -7,9 +7,9 @@
 #
 """Every barrier session type, built both ways.
 
-LSA (intra-node), GIN (inter-node) and hybrid barriers. Convenience
-factories select built-in teams and barrier resources; explicit factories
-take teams and host-requested handles. This runs both forms of all three.
+LSA (intra-node), GIN (inter-node) and hybrid barriers. Named constructors
+select built-in teams and barrier resources; explicit constructors take
+teams and host-requested handles. This runs both forms of all three.
 
 Needs a GIN-capable network; two nodes exercise it for real::
 
@@ -58,23 +58,10 @@ def barriers_kernel(
         gin_handle: separately requested GIN barrier handle.
     """
     tidx, _, _ = cute.arch.thread_idx()
-    coop = nccl_cute.cta()
-    gin = dev_comm.gin(0)
-
-    if 0 == tidx:
-        # The LSA handle names a slice of the devcomm's resource buffer; the
-        # GIN handle names the first of its signals.
-        cute.printf(
-            f"requested lsa handle: buf_handle={lsa_handle.buf_handle} "
-            f"n_barriers={lsa_handle.n_barriers}")
-        cute.printf(f"requested gin handle: signal0={gin_handle.signal0}")
+    coop = nccl_cute.Coop.cta()
+    gin = dev_comm.gin()
 
     # === LSA ===
-
-    # Convenience form selects the built-in LSA team and barrier.
-    default_lsa = nccl_cute.lsa_default(coop, dev_comm, index=INDEX)
-    default_lsa.sync(coop, nccl_cute.MemoryOrder.ACQ_REL)
-    default_lsa.destroy()
 
     # Explicit form on the separately requested handle. Only the LSA session
     # exposes arrive and wait as separate phases.
@@ -92,8 +79,6 @@ def barriers_kernel(
 
     # === GIN ===
 
-    # GIN_ALL_CONTEXTS fences every context on the comm rather than the one
-    # `gin` is bound to -- needed when puts span several contexts.
     # The fence level says what the barrier drains besides
     # synchronizing: NONE nothing, PUT inbound puts, GET this rank's gets.
 
@@ -108,25 +93,33 @@ def barriers_kernel(
     gin_rail.sync()
     gin_rail.close()
 
-    # Explicit form: a team and its host-requested GIN barrier handle.
-    explicit_gin = nccl_cute.gin_session(
-        coop, gin, dev_comm, dev_comm.team_world, gin_handle, index=INDEX)
-    explicit_gin.sync(
-        coop, nccl_cute.MemoryOrder.ACQ_REL, nccl_cute.GinFenceLevel.NONE)
-    explicit_gin.destroy()
+    gin_world = nccl_cute.GinBarrierSession.world(coop, gin, index=INDEX)
+    gin_world.sync(fence=nccl_cute.GinFenceLevel.PUT)
+    gin_world.close()
+
+    # Fence all contexts when puts span several contexts.
+    gin_explicit_all_contexts = nccl_cute.GinBarrierSession(
+        coop, dev_comm.gin_all_contexts(), dev_comm.team_world, gin_handle, index=INDEX
+    )
+    gin_explicit_all_contexts.sync()
+    gin_explicit_all_contexts.close()
+
+    gin_rail_all_contexts = nccl_cute.GinBarrierSession.rail(
+        coop, dev_comm.gin_all_contexts(), index=INDEX
+    )
+    gin_rail_all_contexts.sync()
+    gin_rail_all_contexts.close()
+
+    gin_world_all_contexts = nccl_cute.GinBarrierSession.world(
+        coop, dev_comm.gin_all_contexts(), index=INDEX
+    )
+    gin_world_all_contexts.sync(fence=nccl_cute.GinFenceLevel.PUT)
+    gin_world_all_contexts.close()
 
     # === Hybrid ===
 
-    # Built-in world barrier selects its LSA/GIN algorithm based on the
-    # connections, backend capabilities and requested fence.
-    world_hybrid = nccl_cute.world_hybrid(
-        coop, gin, dev_comm, index=INDEX)
-    world_hybrid.sync(
-        coop, nccl_cute.MemoryOrder.ACQ_REL, nccl_cute.GinFenceLevel.PUT)
-    world_hybrid.destroy()
-
     # Both stages named explicitly, using the separately requested handles.
-    explicit_hybrid = nccl_cute.hybrid_session(
+    hybrid_explicit = nccl_cute.HybridBarrierSession(
         coop,
         dev_comm.team_lsa,
         dev_comm.team_world,
@@ -218,10 +211,10 @@ def main():
     # Counts request built-in barrier resources; `resources` requests
     # standalone ones, returned in resource_handles in order.
     reqs = nccl.NCCLDevCommRequirements(
-        lsa_barrier_count=1,          # built-in LSA barrier
-        rail_gin_barrier_count=1,     # built-in rail GIN barrier
-        world_gin_barrier_count=1,    # built-in world GIN barrier
-        barrier_count=1,              # built-in world/hybrid barrier resources
+        lsa_barrier_count=1,  # built-in LSA barrier
+        rail_gin_barrier_count=1,  # built-in rail GIN barrier
+        world_gin_barrier_count=1,  # built-in world GIN barrier
+        barrier_count=1,  # built-in world/hybrid barrier resources
         gin_connection_type=nccl.NcclGinConnectionType.FULL,
         resources=(
             nccl.LsaBarrierRequirement(team=nccl_comm.team_lsa, n_barriers=N_EXTRA_BARRIERS),

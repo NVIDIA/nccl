@@ -237,20 +237,31 @@ ncclCommGetAsyncError
 .. c:function:: ncclResult_t ncclCommGetAsyncError(ncclComm_t comm, ncclResult_t* asyncError)
 
 Queries the progress and potential errors of asynchronous NCCL operations.
-Operations which do not require a stream argument (e.g. ncclCommFinalize) can be considered complete as soon
-as the function returns *ncclSuccess*; operations with a stream argument (e.g. ncclAllReduce) will return
-*ncclSuccess* as soon as the operation is posted on the stream but may also report errors through
-ncclCommGetAsyncError() until they are completed. If the return code of any NCCL function is *ncclInProgress*,
-it means the operation is in the process of being enqueued in the background, and users must query the states
-of the communicators until all the states become *ncclSuccess* before calling another NCCL function.
+Operations which do not require a stream argument (e.g.
+:c:func:`ncclCommFinalize`) can be considered complete as soon as the function
+returns :c:enumerator:`ncclSuccess <ncclResult_t.ncclSuccess>`; operations with
+a stream argument (e.g. :c:func:`ncclAllReduce`) will return
+:c:enumerator:`ncclSuccess <ncclResult_t.ncclSuccess>` as soon as the operation
+is posted on the stream but may also report errors through
+:c:func:`ncclCommGetAsyncError` until they are completed. If the return code of
+any NCCL function is :c:enumerator:`ncclInProgress
+<ncclResult_t.ncclInProgress>`, it means the operation is in the process of
+being enqueued in the background, and users must query the state of the
+communicator until it becomes :c:enumerator:`ncclSuccess
+<ncclResult_t.ncclSuccess>` before calling another NCCL function on the
+communicator.
 
-If an error occurs on the communicator, nothing can be assumed about the completion or correctness of operations
-enqueued on that communicator. Communicators which are in an error state are not permitted to call *ncclCommFinalize* or
-*ncclCommDestroy*, instead they should finalize with :c:func:`ncclCommRevoke` and :c:func:`ncclCommAbort`.  See also
+If an error occurs on the communicator, nothing can be assumed about the
+completion or correctness of operations enqueued on that communicator.
+Communicators which are in an error state are not permitted to call
+:c:func:`ncclCommFinalize` or :c:func:`ncclCommDestroy`, instead they should
+finalize with :c:func:`ncclCommRevoke` and :c:func:`ncclCommAbort`.  See also
 :ref:`ft`.
 
-*ncclCommGetAsyncError* returns *ncclSuccess* when it was able to complete the health queries, regardless of the result
-of the query, or the health of the communicator.
+:c:func:`ncclCommGetAsyncError` returns :c:enumerator:`ncclSuccess
+<ncclResult_t.ncclSuccess>` when it was able to complete the health queries,
+regardless of the result of the query, or the health of the communicator.
+
 
 ncclCommCount
 -------------
@@ -352,13 +363,13 @@ The *flags* parameter controls which resources are released:
 - ``NCCL_SUSPEND_MEM`` (``0x01``) -- Release dynamic GPU memory allocations held by the communicator.
 
 This function is a collective call: all ranks of *comm* must call it. When a single thread manages multiple ranks
-(multiple GPUs per thread), the calls must be grouped with *ncclGroupStart*/*ncclGroupEnd* to avoid a hang.
+(multiple GPUs per thread), the calls must be grouped with :c:func:`ncclGroupStart`/:c:func:`ncclGroupEnd` to avoid a hang.
 
-A group may contain *ncclCommSuspend* calls for multiple ranks, but it must not also contain other operations
+A group may contain :c:func:`ncclCommSuspend` calls for multiple ranks, but it must not also contain other operations
 on a communicator being suspended. All outstanding operations on each communicator must complete before it is
 suspended.
 
-A suspended communicator can be restored to an active state by calling *ncclCommResume*.
+A suspended communicator can be restored to an active state by calling :c:func:`ncclCommResume`.
 
 ncclCommResume
 --------------

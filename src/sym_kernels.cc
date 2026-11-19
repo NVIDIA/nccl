@@ -666,6 +666,19 @@ ncclResult_t ncclSymkInitOnce(struct ncclComm* comm) {
       }
     }
 
+    // AlltoAll_Generic puts from every CTA: one GIN context per CTA (CTA sharing mode) instead of the default hint of 4.
+    if (ncclSymkAlltoAllGenericForced(comm)) {
+      // Upper bound on the CTAs any call can use: the comm min/max CTA config, then the NCCL_SYM_CTAS override (same order as
+      // the rail GIN sizing above). A per-call config is itself clamped to the comm's maxCTAs, so this covers it.
+      int ctas = ncclSymkMaxBlocks;
+      ctas = std::max(ctas, comm->config.minCTAs);
+      ctas = std::min(ctas, comm->config.maxCTAs);
+      if (ncclParamSymCTAs() >= 1) ctas = (int)ncclParamSymCTAs();
+      ctas = std::min(ctas, ncclSymkMaxBlocks);
+      reqs.ginContextCount = std::max(reqs.ginContextCount, ctas);
+      if (comm->rank == 0) INFO(NCCL_INIT, "AlltoAll_Generic: %d GIN contexts requested", reqs.ginContextCount);
+    }
+
     symk->kcomm.a2aGinChunkBytes = (uint32_t)ncclSymkA2AGinChunkBytes();
     symk->kcomm.a2aPeersPerIssue = ncclSymkA2APeersPerIssue();
     if (comm->rank == 0 && symk->kcomm.a2aGinChunkBytes != 0 && ncclSymkAlltoAllGenericForced(comm)) {

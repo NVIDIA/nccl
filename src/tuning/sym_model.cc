@@ -82,6 +82,25 @@ ncclResult_t ncclTuningSymkModelSim(struct ncclTuningInput_t* const inputs, stru
     return ncclSuccess;
   }
 
+  // NVLink: peers write into our receive window, so it must be in a window. Hierarchical: peers pull from our send window
+  // and the rail peers put into our receive window, so both must be.
+  if (tuning->symKernelId == ncclSymkKernelId_AlltoAll_Generic) {
+    bool hierarchical = false;
+    bool valid = ncclSymkA2AResolveMode(inputs->comm, &hierarchical);
+    if (valid) {
+      bool const recvReg =
+        inputs->winRegType == ncclSymSendRegRecvReg || inputs->winRegType == ncclSymSendNonregRecvReg;
+      bool const sendReg =
+        inputs->winRegType == ncclSymSendRegRecvReg || inputs->winRegType == ncclSymSendRegRecvNonreg;
+      valid = hierarchical ? (sendReg && recvReg) : recvReg;
+    }
+    if (!valid) {
+      tuning->valid = 0;
+      tuning->timeUs = -1.0;
+      return ncclSuccess;
+    }
+  }
+
   if ((inputs->func == ncclFuncAllReduce && inputs->winRegType != ncclSymSendRegRecvReg &&
        (tuning_kmask & window_optional_kmask) == 0) ||
       ((inputs->func == ncclFuncBroadcast || inputs->func == ncclFuncAllGather) &&

@@ -39,8 +39,9 @@ static ncclResult_t fillCollTuningInput(struct ncclComm* comm, struct ncclRawTas
   in->forceAlgSelection = raw->algMask != 0 ? collConfig->forceAlgSelection : 0;
   // AllGather and Broadcast are counted in bytes from here on, matching the legacy enqueue
   // path: their device kernels are type agnostic and read the work count as a byte count.
+  // AlltoAll is counted in bytes starting from the new enqueue.
   // Normalizing the raw task keeps every consumer downstream of pre-tuning in those units.
-  if (raw->func == ncclFuncAllGather || raw->func == ncclFuncBroadcast) {
+  if (raw->func == ncclFuncAllGather || raw->func == ncclFuncBroadcast || raw->func == ncclFuncAlltoAll) {
     raw->count *= ncclTypeSize(raw->datatype);
     raw->datatype = ncclInt8;
   }

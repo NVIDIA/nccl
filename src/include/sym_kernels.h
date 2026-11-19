@@ -535,7 +535,7 @@ ncclSymkA2AVariant ncclSymkA2AGenericVariant(struct ncclComm* comm);
 // True when NCCL_SYM_KERNEL selects any symmetric AlltoAll kernel.
 bool ncclSymkAlltoAllForced(struct ncclComm* comm);
 ncclSymkKernelMask ncclSymkMask(struct ncclComm* comm, ncclFunc_t coll, int /*ncclDevRedOp_t*/ red, ncclDataType_t ty,
-                                size_t nElts, bool symAligned16B = true);
+                                size_t nElts, bool symAligned16B = true, bool symInputAligned16B = true);
 
 ncclResult_t ncclSymkMakeDevWork(struct ncclComm* comm, struct ncclTaskColl* task, struct ncclSymkDevWork* outDevWork);
 bool ncclSymkTmaAvailable(struct ncclComm* comm);

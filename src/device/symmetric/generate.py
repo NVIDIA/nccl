@@ -62,10 +62,11 @@ gin_algos = ["RailA2A_LsaLD", "RailA2A_LsaLDMC", "RailRing_LsaSTMC"]
 # carries its own registers and shared memory. Nvl: the CFT team is the communicator (no GIN). HierNvlGin: it is several
 # NVLink domains (GIN over the rail). The host picks the variant (ncclSymkA2AVariant in sym_kernels.h, keep in sync).
 # The kernel is layered in src/device/symmetric/alltoall/: an ordering (order.cuh), the routes (nvl.cuh,
-# hier_nvl_gin.cuh) and the CFT transport (transport_cft.cuh).
+# hier_nvl_gin.cuh) and the NVLink transport (transport_cft.cuh).
 # variant name -> template arguments (transport, Hier).
 generic_variants = {
-  # one entry per variant, added with the transport: name -> (transport, hierarchical)
+  "Nvl":        ("ncclSymkA2ANvlTransport", "false"),
+  "HierNvlGin": ("ncclSymkA2ANvlTransport", "true"),
 }
 alltoall_gin_algos = ["LL", "Generic"]
 
@@ -134,6 +135,10 @@ def required_cuda(k):
   if is_tma:
     cudart = max(cudart, 12000)
     arch = 900
+  if k.coll == "AlltoAll" and k.algo == "Generic":
+    # CFT needs CUDA 13.3 and sm_100.
+    cudart = max(cudart, 13030)
+    arch = 1000
   is_nvls = k.algo in nvls_algos_by_coll.get(k.coll, [])
   if is_nvls:
     cudart = max(cudart, 12010)

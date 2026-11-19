@@ -582,7 +582,7 @@ class Gin:
         team: Team,
         peer: int | cutlass.Integer,
         dst: SymmetricPointer,
-        value: int | cutlass.Integer,
+        value: float | cutlass.Numeric,
         *,
         remote_action: GinSignalInc | GinSignalAdd | None = None,
         descriptor: GinDescriptorSmem | None = None,
@@ -590,10 +590,7 @@ class Gin:
         required_release: ThreadScope = ThreadScope.DEVICE,
         optimization_flags: GinOptFlag = GinOptFlag.DEFAULT,
     ) -> None:
-        """Write one Uint8, Uint16, Uint32, or Uint64 scalar to ``peer``.
-
-        Python integers must fit ``dst.dtype``. DSL scalars must have the same
-        dtype as the destination; convert explicitly when needed.
+        """Write one scalar of the destination dtype to ``peer``.
 
         The value is passed by value, so there is no source buffer or local
         completion to wait for. This is collective over ``coop`` (same arguments
@@ -606,12 +603,13 @@ class Gin:
             team: The team in which ``peer`` is a rank.
             peer: Rank within ``team`` that receives the value; may be the local
                 rank.
-            dst: Destination in the memory of ``peer``. Its dtype selects the
-                width written, one of ``cutlass.Uint8``, ``Uint16``, ``Uint32``,
-                or ``Uint64``; ``dst.byte_offset`` is in bytes from the window
-                start.
-            value: The scalar to write: a Python integer in ``[0, 2**width)`` or
-                a DSL integer of the same dtype as ``dst``.
+            dst: Destination in the memory of ``peer``. Supported dtypes are signed
+                and unsigned 8-, 16-, 32-, and 64-bit integers, plus ``Float16``,
+                ``BFloat16``, ``Float32``, ``Float64``, ``Float8E4M3``, and
+                ``Float8E5M2``. ``dst.byte_offset`` is in bytes from the window start.
+            value: Integer destinations accept Python integers in range. Floating-point
+                destinations convert Python integers and floats to the destination dtype.
+                A DSL scalar must already have the destination dtype.
             remote_action: Optional :py:class:`GinSignalInc` or
                 :py:class:`GinSignalAdd` applied to a signal on ``peer`` once
                 the value has been written. ``None`` means no signal.
@@ -626,25 +624,23 @@ class Gin:
             optimization_flags: Combination of :py:class:`GinOptFlag`.
 
         Raises:
-            TypeError: If ``dst.dtype`` is not an unsigned 8/16/32/64-bit
-                integer, ``value`` is neither a Python integer nor a DSL integer
-                of the dtype of ``dst``, or an action or descriptor has the
-                wrong type.
-            OverflowError: If a Python integer ``value`` does not fit
-                ``dst.dtype``.
+            TypeError: If the destination dtype is unsupported or the value,
+                action, or descriptor has the wrong type.
+            OverflowError: If a Python integer is outside the range of an
+                integer destination.
         """
-        if dst.dtype not in (cutlass.Uint8, cutlass.Uint16, cutlass.Uint32, cutlass.Uint64):
-            raise TypeError("put_value requires a Uint8, Uint16, Uint32, or Uint64 destination")
-        if isinstance(value, cutlass.Integer):
-            if type(value) is not dst.dtype:
-                raise TypeError(
-                    "DSL scalar dtype must match the destination; convert it explicitly"
-                )
-        elif isinstance(value, int):
-            if not 0 <= value < (1 << dst.dtype.width):
-                raise OverflowError(f"value is out of range for {dst.dtype.__name__}")
-        else:
-            raise TypeError("value must be a Python int or a matching unsigned DSL scalar")
+        dtype = dst.dtype
+        if dtype not in _ir._IR_ALL_DTYPES:
+            raise TypeError(f"put_value does not support destination dtype {dtype}")
+        if isinstance(value, (int, float)):
+            if issubclass(dtype, cutlass.Integer):
+                if not isinstance(value, int):
+                    raise TypeError("an integer destination requires an integer value")
+                if not dtype.min <= value <= dtype.max:
+                    raise OverflowError(f"value is out of range for {dtype}")
+            value = dtype(value)
+        elif type(value) is not dtype:
+            raise TypeError(f"expected a Python literal or a DSL scalar of type {dtype}")
         remote_args = _remote_action_to_ir_args(remote_action)
         descriptor_args = _descriptor_to_ir_args(descriptor)
         _ir._nccl_ir_gin_put_value(
@@ -653,14 +649,14 @@ class Gin:
             cutlass.Int32(peer),
             dst.window._to_ptr(),
             _ir._SizeT(dst.byte_offset),
-            dst.dtype(value),
+            value,
             *remote_args,
             coop._to_ptr(),
             *descriptor_args,
             _ir._CudaThreadScope(given_release),
             _ir._CudaThreadScope(required_release),
             cutlass.Uint32(optimization_flags),
-            dst.dtype,
+            dtype,
         )
 
     def get(

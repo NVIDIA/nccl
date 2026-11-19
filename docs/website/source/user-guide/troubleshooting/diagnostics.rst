@@ -133,8 +133,9 @@ the anchor, wrapping around the client's device list (a single cross-device rota
 sharing a device are paired by occurrence -- the k-th such rank with the k-th on the paired
 node -- and measure the shared device concurrently, splitting its bandwidth; a single ``[INFO]``
 line from rank 0 notes when shared devices are present.
-Each rank measures only the device of its first channel; when ranks use more devices than the one
-tested (e.g. a merged device), a single ``[INFO]`` line from rank 0 notes it.
+Each rank tests only the first physical member of its first channel's selected logical device.
+For merged devices, rank 0 summarizes member counts and names the selected first member when
+both counts and names match across ranks.
 Every rank still runs at most one tool instance per phase, and within a phase all checks proceed
 in parallel. Nodes may differ in rank and device counts; a device without a same-named
 counterpart on the paired node anchors no check.
@@ -145,11 +146,16 @@ otherwise. The tool runs with the ``NCCL_IB_SL``, ``NCCL_IB_TC``, ``NCCL_IB_GID_
 ``NCCL_IB_PCI_RELAXED_ORDERING`` and ``NCCL_IB_OOO_RQ`` settings, and with the traffic class of the
 communicator when ``NCCL_IB_SL`` or ``NCCL_IB_TC`` is unset. With the internal IB network, unset
 settings follow NCCL's defaults and the GID index is the one NCCL selects.
-Successful runs are not reported individually;
-failed runs are reported per device pair. Each endpoint separately averages the successful same-NIC
+Successful runs are not reported individually. Rank 0 summarizes test failures and Data Direct
+fallbacks by affected rank count, even when no bandwidth measurement succeeds. Enable per-rank
+device details and per-pair failure and fallback details with
+``NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=DIAG``. Failure details include each endpoint's memory mode.
+When details are hidden, differing member counts, test failures or Data Direct fallbacks trigger
+one rerun hint per check.
+Each endpoint separately averages the successful same-NIC
 and cross-NIC measurements in which it participated; the per-rank averages are then shared across all
-ranks, and rank 0 prints the minimum, median, and maximum for each mode (tagged ``[OK]``, or
-``[INFO]`` when the mode has outliers or not every scheduled measurement produced a result) and
+ranks, and rank 0 prints the minimum, median, maximum and memory modes used for each mode (tagged
+``[OK]``, or ``[INFO]`` when there are outliers, mixed memory modes or incomplete tests) and
 emits an ``[INFO]``
 line for each rank deviating by more than 30 percent from that mode's median, in either direction
 (at most 8 such lines per mode; a final line reports the count of any further outliers).
@@ -158,12 +164,12 @@ in a mode are excluded from that comparison. Example output is shown below:
 
 .. code::
 
-  node0:24563 NCCL DIAG [OK] net bw: 376.1/391.5/398.2 Gbit/s min/median/max same-nic bw (across 8 ranks) in comm 0x7a3f9b2c41d05e88
-  node0:24563 NCCL DIAG [INFO] net bw: 265.1/391.5/398.0 Gbit/s min/median/max cross-nic bw (across 8 ranks) in comm 0x7a3f9b2c41d05e88
+  node0:24563 NCCL DIAG [OK] net bw: 376.1/391.5/398.2 Gbit/s min/median/max same-nic bw (across 8 ranks, memory=cuda+dmabuf) in comm 0x7a3f9b2c41d05e88
+  node0:24563 NCCL DIAG [INFO] net bw: 265.1/391.5/398.0 Gbit/s min/median/max cross-nic bw (across 8 ranks, memory=cuda+dmabuf) in comm 0x7a3f9b2c41d05e88
   node0:24563 NCCL DIAG [INFO] net bw: cross-nic rank 3 (node0): 265.1 Gbit/s, >30% off median 391.5 Gbit/s in comm 0x7a3f9b2c41d05e88
 
-Each measurement streams 1000 messages of NCCL's point-to-point network chunk size
-(``NCCL_P2P_NET_CHUNKSIZE``) per physical device. A healthy link completes a measurement in well
+Each measurement streams 1000 messages using NCCL's point-to-point network chunk size
+(``NCCL_P2P_NET_CHUNKSIZE``), adjusted for merged devices. A healthy link completes a measurement in well
 under a second; a severely degraded link runs into the per-tool timeout and is reported as
 ``tool run timed out``.
 The check runs under a fixed overall time allocation, separate from the per-tool timeout that

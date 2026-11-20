@@ -442,6 +442,7 @@ ncclResult_t ncclTuningCostModelInit(struct ncclComm* comm) {
   }
   // parseList resets the list it fills for each function it names. For those functions, selecting algorithms also
   // excludes symmetric kernels and vice versa; functions named by neither variable keep their default.
+  // GenK kernels count as algorithms here, not as symmetric kernels: see below.
   for (int f = 0; f < NCCL_NUM_TUNING_FUNCTIONS; f++) {
     int algoNamed = f < NCCL_NUM_FUNCTIONS ? algoForced[f] : 0;
     if (algoNamed && !symKernelForced[f]) {
@@ -469,6 +470,12 @@ ncclResult_t ncclTuningCostModelInit(struct ncclComm* comm) {
     if (i >= NCCL_TUNING_CE_METHOD_ID_OFFSET) continue;
     int algo, proto, symKernelId;
     NCCLCHECK(ncclTuningExpandId(i, &algo, &proto, &symKernelId, nullptr));
+    // A GenK kernel follows NCCL_ALGO and NCCL_PROTO, and the LL128 platform check, as the legacy kernel with its
+    // algorithm and protocol does. NCCL_SYM_KERNEL does not select GenK kernels.
+    if (symKernelId != ncclSymkKernelId_Count && ((ncclGenkKernelMask() >> symKernelId) & 1) != 0) {
+      NCCLCHECK(ncclGenkGetAlgorithmProtocol((enum ncclSymkKernelId)symKernelId, &algo, &proto));
+      symKernelId = ncclSymkKernelId_Count;
+    }
     for (int f = 0; f < NCCL_NUM_TUNING_FUNCTIONS; f++) {
       // Disable LL128 when 1) it is not supported on the platform, and 2) user did not explicitly request it.
       // protoEnable[..] == 2 indicates that user did not set NCCL_PROTO=LL128 explicitly.
@@ -492,7 +499,6 @@ ncclResult_t ncclTuningCostModelInit(struct ncclComm* comm) {
       }
     }
   }
-
   if (comm->rank == 0 && (algoStr || protoStr || symKernelIdStr)) {
     int length = tuningFormatMatrix(NULL, 0, tuningFuncStr, protoEnable, algoEnable, symKernelIdEnable);
     char* funcAlgoProtoSymKernelIdTuningStr = NULL;

@@ -357,14 +357,18 @@ static ncclResult_t tuningComputeForMask(struct ncclTuningInput_t* const input,
       // Start by searching through the tunings we already have for any non-symk results (this may include genk
       // or legacy).
       struct ncclTuningResult_t bestNonSymkTuning = NCCL_TUNING_RESULT_INIT;
-      uint64_t genkLLMask = (ncclSymkLLKernelMask() & ncclGenkKernelMask());
 
       NCCLCHECKGOTO(ncclTuningSelectBestTuning(&tunings, &bestNonSymkTuning, ncclSymkNonGenkKernelMask()), ret, exit);
 
-      if ((bestNonSymkTuning.symKernelId != ncclSymkKernelId_Count &&
-           ((1ULL << bestNonSymkTuning.symKernelId) & genkLLMask) == 0) ||
-          (bestNonSymkTuning.algo != NCCL_ALGO_UNDEF && bestNonSymkTuning.proto != NCCL_PROTO_UNDEF &&
-           bestNonSymkTuning.proto != NCCL_PROTO_LL) ||
+      // A GenK kernel counts as LL by its protocol, as the legacy kernel it replaces does.
+      int nonSymkAlgo = bestNonSymkTuning.algo;
+      int nonSymkProto = bestNonSymkTuning.proto;
+      if (bestNonSymkTuning.symKernelId != ncclSymkKernelId_Count) {
+        NCCLCHECKGOTO(ncclGenkGetAlgorithmProtocol((enum ncclSymkKernelId)bestNonSymkTuning.symKernelId, &nonSymkAlgo,
+                                                   &nonSymkProto),
+                      ret, exit);
+      }
+      if ((nonSymkAlgo != NCCL_ALGO_UNDEF && nonSymkProto != NCCL_PROTO_UNDEF && nonSymkProto != NCCL_PROTO_LL) ||
           bestNonSymkTuning.ceMethodId != ncclCeMethodId_Count) {
         // The best result excluding symk kernels is not LL.  Use it instead of the symk LL result.
         if (bestNonSymkTuning.algo != NCCL_ALGO_UNDEF && bestNonSymkTuning.proto != NCCL_PROTO_UNDEF) {
@@ -456,6 +460,8 @@ ncclResult_t ncclTuningCompute(struct ncclTuningInput_t* const input, struct ncc
   bool envForced = tuningFunc >= 0 && input->comm->tuningContext.forced[tuningFunc];
   uint64_t selection = envForced ? 0 : input->algSelection;
   if (selection == 0) return tuningComputeForMask(input, result);
+  // Selecting a legacy Ring or Tree kernel also selects the GenK kernel that takes its place.
+  selection |= ncclTuningGenkSelection(input->comm, input->func, selection);
 
   // A selection disjoint from the automatic menu goes straight to the automatic retune.
   if ((input->tuningMask & selection) != 0) {

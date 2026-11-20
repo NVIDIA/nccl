@@ -254,7 +254,7 @@ NCCL_PARAM(SymA2AGinChunkSize, "SYM_A2A_GIN_CHUNK_SIZE", -1)
 NCCL_PARAM(SymA2APeersPerIssue, "SYM_A2A_PEERS_PER_ISSUE", 0)
 NCCL_PARAM(SymTmaEnable, "SYM_TMA_ENABLE", 1)
 #ifdef SYM_GENK
-NCCL_PARAM(SymGenkEnable, "SYM_GENK_ENABLE", 0)
+NCCL_PARAM(SymGenkEnable, "SYM_GENK_ENABLE", 1)
 #else
 NCCL_PARAM(SymGenkEnableRequested, "SYM_GENK_ENABLE", 0)
 int64_t ncclParamSymGenkEnable() {
@@ -290,6 +290,14 @@ static bool ncclGenkGinAvailable(struct ncclComm* comm) {
   (void)comm;
 #endif
   return false;
+}
+
+// True if the communicator can run GenK kernels. False when the hardware does not support GenK, when
+// NCCL_SYM_GENK_ENABLE=0, or when NCCL was built without GenK.
+static bool ncclGenkAvailable(struct ncclComm* comm) {
+  if (ncclParamSymGenkEnable() == 0 || comm->minCompCap < 90) return false;
+  if (comm->nNodes > 1 && (!ncclSymGinKernelsEnabled(comm) || !ncclGenkGinAvailable(comm))) return false;
+  return true;
 }
 
 extern int64_t ncclParamSymCTAs();
@@ -826,7 +834,7 @@ ncclSymkKernelMask ncclSymkMask(struct ncclComm* comm, ncclFunc_t coll, int /*nc
 
   // CFT uses its own teams; other specialized kernels require direct NVLink.
   if (!comm->isAllDirectNvlink) kmask &= kernelMask_Genk | kernelMask_Cft;
-  if (ncclParamSymGenkEnable() == 0 || comm->minCompCap < 90) kmask &= ~kernelMask_Genk;
+  if (!ncclGenkAvailable(comm)) kmask &= ~kernelMask_Genk;
 
   bool const hasGin = ncclSymGinKernelsEnabled(comm);
   bool const hasMultipleLsaTeams = comm->devrState.lsaTeamSize < comm->nRanks;
@@ -837,7 +845,6 @@ ncclSymkKernelMask ncclSymkMask(struct ncclComm* comm, ncclFunc_t coll, int /*nc
   } else {
     kmask &= ~kernelMask_GinOnly;
   }
-  if (comm->nNodes > 1 && (!hasGin || !ncclGenkGinAvailable(comm))) kmask &= ~kernelMask_Genk;
   // Remove AlltoAll from kmask when it is unsupported.
   if (!comm->symkState.initialized || comm->p2pCrossClique || nBytes == 0 ||
       nBytes > comm->symkState.alltoAllLLProvisionBytes) {
@@ -847,11 +854,13 @@ ncclSymkKernelMask ncclSymkMask(struct ncclComm* comm, ncclFunc_t coll, int /*nc
 }
 
 bool ncclSymkAvailable(struct ncclComm* comm, ncclFunc_t coll, int /*ncclDevRedOp_t*/ red, ncclDataType_t ty,
-                       size_t nElts) {
-  if (!comm->symmetricSupport) return false;
-  if (!ncclSymkImplemented(coll, red, ty)) return false;
-
-  return (ncclSymkMask(comm, coll, red, ty, nElts) != 0);
+                       size_t nElts, bool symAligned16B, bool symInputAligned16B, ncclSymkKernelMask* kernelMask) {
+  ncclSymkKernelMask kmask = 0;
+  if (comm->symmetricSupport && ncclSymkImplemented(coll, red, ty)) {
+    kmask = ncclSymkMask(comm, coll, red, ty, nElts, symAligned16B, symInputAligned16B);
+  }
+  if (kernelMask != nullptr) *kernelMask = kmask;
+  return kmask != 0;
 }
 
 const char* ncclSymkKernelIdToString(int kernelId) {

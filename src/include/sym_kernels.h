@@ -521,8 +521,10 @@ ncclResult_t ncclGenkInitStart(struct ncclComm* comm, bool* needGenkDevComm);
 ncclResult_t ncclGenkInitEnd(struct ncclComm* comm);
 ncclResult_t ncclSymkFinalize(struct ncclComm* comm);
 
+// Returns true if a symmetric kernel can run the collective. If kernelMask is not null, it receives those kernels.
 bool ncclSymkAvailable(struct ncclComm* comm, ncclFunc_t coll, int /*ncclDevRedOp_t*/ red, ncclDataType_t ty,
-                       size_t nElts);
+                       size_t nElts, bool symAligned16B = true, bool symInputAligned16B = true,
+                       ncclSymkKernelMask* kernelMask = nullptr);
 bool ncclSymkAlltoAllLLForced(struct ncclComm* comm);
 // True when NCCL_SYM_KERNEL selects AlltoAll_Generic, which is opt-in only.
 bool ncclSymkAlltoAllGenericForced(struct ncclComm* comm);

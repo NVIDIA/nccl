@@ -6,6 +6,7 @@
  *************************************************************************/
 
 #include "cost_model.h"
+#include "bitops.h"
 #include "checks.h"
 #include "comm.h"
 #include "sym_kernels.h"
@@ -54,7 +55,7 @@ static ncclResult_t ncclTuningGenkGetChannels(struct ncclTuningInput_t* const in
   return ncclSuccess;
 }
 
-static ncclResult_t ncclGenkGetAlgorithmProtocol(enum ncclSymkKernelId kernelId, int* algorithm, int* protocol) {
+ncclResult_t ncclGenkGetAlgorithmProtocol(enum ncclSymkKernelId kernelId, int* algorithm, int* protocol) {
   if ((ncclGenkKernelMask() >> kernelId & 1) == 0) return ncclInternalError;
 
   bool const isTree = kernelId == ncclSymkKernelId_AllReduce_Tree_Simple ||
@@ -91,6 +92,31 @@ static ncclResult_t ncclGenkGetAlgorithmProtocol(enum ncclSymkKernelId kernelId,
     return ncclInternalError;
   }
   return ncclSuccess;
+}
+
+ncclSymkKernelMask ncclTuningGenkEnabledMask(struct ncclComm* comm, ncclFunc_t func) {
+  int const tuningFunc = ncclTuningFuncIndex(func);
+  if (tuningFunc < 0) return 0;
+  ncclSymkKernelMask enabledMask = 0;
+  ncclSymkKernelMask genkMask = ncclGenkKernelMask();
+  while (genkMask != 0) {
+    int const k = popFirstOneBit(&genkMask);
+    if (comm->tuningContext.enabled[NCCL_TUNING_SYM_KERNEL_ID_OFFSET + k][tuningFunc] != 0) enabledMask |= 1ull << k;
+  }
+  return enabledMask;
+}
+
+uint64_t ncclTuningGenkSelection(struct ncclComm* comm, ncclFunc_t func, uint64_t selection) {
+  uint64_t genkSelection = 0;
+  ncclSymkKernelMask genkMask = ncclTuningGenkEnabledMask(comm, func);
+  while (genkMask != 0) {
+    int const k = popFirstOneBit(&genkMask);
+    int algorithm;
+    int protocol;
+    if (ncclGenkGetAlgorithmProtocol((enum ncclSymkKernelId)k, &algorithm, &protocol) != ncclSuccess) continue;
+    if ((selection >> (algorithm * NCCL_NUM_PROTOCOLS + protocol)) & 1) genkSelection |= NCCL_TUNING_SYM_KERNEL_BIT(k);
+  }
+  return genkSelection;
 }
 
 ncclResult_t ncclTuningGenkModelSim(struct ncclTuningInput_t* const inputs, struct ncclTuningResult_t* const tuning) {

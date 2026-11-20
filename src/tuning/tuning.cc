@@ -375,9 +375,11 @@ static ncclResult_t tuningComputeForMask(struct ncclTuningInput_t* const input,
           NCCLCHECKGOTO(ncclTuningGetChannels(input, &bestNonSymkTuning, /*forceMaxTreeThreads=*/true), ret, exit);
         }
         bestTuning = bestNonSymkTuning;
-      } else if (ncclParamSymGenkEnable() == 0 && (input->tuningMask & NCCL_TUNING_MASK_GENERAL_KERNELS) == 0) {
-        // The search results we have don't include either genk kernels (because they are disabled) or legacy kernels
-        // (because they were not requested).  We need to check the legacy ones.
+      } else if ((ncclParamSymGenkEnable() == 0 || ncclTuningGenkEnabledMask(input->comm, input->func) == 0) &&
+                 (input->tuningMask & NCCL_TUNING_MASK_GENERAL_KERNELS) == 0) {
+        // The search results we have don't include either genk kernels (because none is enabled for this collective)
+        // or legacy kernels (because they were not requested).  We need to check the legacy ones.
+        // TODO: Test only ncclParamSymGenkEnable() == 0 when GenK kernels are enabled by hardware support alone.
         struct ncclTuningInput_t bestNonSymkInput = *input;
         bestNonSymkInput.tuningMask = NCCL_TUNING_MASK_GENERAL_KERNELS;
         bestNonSymkInput.algSelection = 0;

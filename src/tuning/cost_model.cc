@@ -499,6 +499,9 @@ ncclResult_t ncclTuningCostModelInit(struct ncclComm* comm) {
       }
     }
   }
+  // TODO: Remove when GenK kernels are enabled by hardware support alone.
+  ncclTuningGenkDisableByDefault(comm);
+
   if (comm->rank == 0 && (algoStr || protoStr || symKernelIdStr)) {
     int length = tuningFormatMatrix(NULL, 0, tuningFuncStr, protoEnable, algoEnable, symKernelIdEnable);
     char* funcAlgoProtoSymKernelIdTuningStr = NULL;

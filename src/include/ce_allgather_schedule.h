@@ -37,18 +37,23 @@ struct ncclCeMcCopyPlan {
     return step == 0 ? payloadBytes - startOffset : startOffset;
   }
 
+  static size_t rotationOffset(unsigned rank, size_t bytes) {
+    // Rotate complete 32 MiB regions so a partial region cannot create a tiny copy.
+    size_t span = bytes - bytes % ncclSymkMcPerRankOffsetBytes;
+    return ncclSymkMcStartOffset(rank, span);
+  }
+
   // Rank 1 has phase 1. If its offset is zero, every rank's offset is zero;
   // otherwise two copies are the collective's maximum, including when self is rank 0.
   static size_t maxCopies(int ranks, size_t bytes) {
-    return 1 + (ranks > 1 && ncclSymkMcStartOffset(1, bytes) != 0);
+    return 1 + (ranks > 1 && rotationOffset(1, bytes) != 0);
   }
 };
 
 inline struct ncclCeMcCopyPlan ncclCeAllGatherMcCopyPlan(const struct ncclComm* comm, size_t perRankBytes) {
-  // STMC/TmaSTMC rotate the aligned main region, then round to their instruction tile.
-  // CE supports byte-granular copies: rotate the whole payload and wrap once, without
-  // imposing SM tile sizes or splitting contiguous spans into extra dispatches.
-  size_t start = ncclSymkMcStartOffset(comm->devrState.lsaTeamSelf, perRankBytes);
+  // Keep STMC/TmaSTMC's rank ordering over complete rotation regions. Include the
+  // partial tail in the first contiguous copy, preserving at most two dispatches.
+  size_t start = ncclCeMcCopyPlan::rotationOffset(comm->devrState.lsaTeamSelf, perRankBytes);
   return {perRankBytes, start, 1 + size_t(start != 0)};
 }
 

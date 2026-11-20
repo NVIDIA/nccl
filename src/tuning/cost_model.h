@@ -89,6 +89,9 @@ ncclResult_t ncclTuningGenkModelSim(struct ncclTuningInput_t* const inputs, stru
 ncclSymkKernelMask ncclTuningGenkEnabledMask(struct ncclComm* comm, ncclFunc_t func);
 // Gives the algorithm and protocol that GenK kernel kernelId implements.
 ncclResult_t ncclGenkGetAlgorithmProtocol(enum ncclSymkKernelId kernelId, int* algorithm, int* protocol);
+// Called at communicator init. Stops the tuner from picking GenK kernels that are not enabled by default.
+// TODO: Remove when GenK kernels are enabled by hardware support alone.
+void ncclTuningGenkDisableByDefault(struct ncclComm* comm);
 // Returns the tuning mask bits of the GenK kernels enabled for collective func whose legacy Ring/Tree kernel, the one
 // with the same algorithm and protocol, is in selection.
 uint64_t ncclTuningGenkSelection(struct ncclComm* comm, ncclFunc_t func, uint64_t selection);

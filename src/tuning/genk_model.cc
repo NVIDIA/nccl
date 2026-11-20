@@ -106,6 +106,15 @@ ncclSymkKernelMask ncclTuningGenkEnabledMask(struct ncclComm* comm, ncclFunc_t f
   return enabledMask;
 }
 
+// TODO: Remove when GenK kernels are enabled by hardware support alone.
+void ncclTuningGenkDisableByDefault(struct ncclComm* comm) {
+  ncclSymkKernelMask disabledMask = ncclGenkKernelMask() & ~ncclGenkEnabledMask(comm);
+  while (disabledMask != 0) {
+    int const tuningId = NCCL_TUNING_SYM_KERNEL_ID_OFFSET + popFirstOneBit(&disabledMask);
+    for (int f = 0; f < NCCL_NUM_TUNING_FUNCTIONS; f++) comm->tuningContext.enabled[tuningId][f] = 0;
+  }
+}
+
 uint64_t ncclTuningGenkSelection(struct ncclComm* comm, ncclFunc_t func, uint64_t selection) {
   uint64_t genkSelection = 0;
   ncclSymkKernelMask genkMask = ncclTuningGenkEnabledMask(comm, func);

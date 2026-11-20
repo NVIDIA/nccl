@@ -26,13 +26,35 @@ constexpr ncclSymkKernelMask kernelMask_LDMC = 1ull << ncclSymkKernelId_AllReduc
                                                1ull << ncclSymkKernelId_ReduceScatter_LDMC |
                                                1ull << ncclSymkKernelId_ReduceScatter_RailA2A_LsaLDMC;
 
+constexpr ncclSymkKernelMask kernelMask_GenkSimple =
+  1ull << ncclSymkKernelId_AllReduce_Ring_Simple | 1ull << ncclSymkKernelId_AllReduce_Tree_Simple |
+  1ull << ncclSymkKernelId_AllGather_Ring_Simple | 1ull << ncclSymkKernelId_ReduceScatter_Ring_Simple |
+  1ull << ncclSymkKernelId_Broadcast_Ring_Simple | 1ull << ncclSymkKernelId_Reduce_Ring_Simple;
+constexpr ncclSymkKernelMask kernelMask_GenkLL =
+  1ull << ncclSymkKernelId_AllReduce_Ring_LL | 1ull << ncclSymkKernelId_AllReduce_Tree_LL |
+  1ull << ncclSymkKernelId_AllGather_Ring_LL | 1ull << ncclSymkKernelId_ReduceScatter_Ring_LL |
+  1ull << ncclSymkKernelId_Broadcast_Ring_LL | 1ull << ncclSymkKernelId_Reduce_Ring_LL;
 constexpr ncclSymkKernelMask kernelMask_GenkLL128 =
   1ull << ncclSymkKernelId_AllReduce_Ring_LL128 | 1ull << ncclSymkKernelId_AllReduce_Tree_LL128 |
   1ull << ncclSymkKernelId_AllGather_Ring_LL128 | 1ull << ncclSymkKernelId_ReduceScatter_Ring_LL128 |
   1ull << ncclSymkKernelId_Broadcast_Ring_LL128 | 1ull << ncclSymkKernelId_Reduce_Ring_LL128;
+constexpr ncclSymkKernelMask kernelMask_Genk = kernelMask_GenkSimple | kernelMask_GenkLL | kernelMask_GenkLL128;
+constexpr ncclSymkKernelMask kernelMask_GenkTree = 1ull << ncclSymkKernelId_AllReduce_Tree_Simple |
+                                                   1ull << ncclSymkKernelId_AllReduce_Tree_LL |
+                                                   1ull << ncclSymkKernelId_AllReduce_Tree_LL128;
+constexpr ncclSymkKernelMask kernelMask_GenkRing = kernelMask_Genk & ~kernelMask_GenkTree;
 constexpr ncclSymkKernelMask kernelMask_GenkLL128Reduce =
   1ull << ncclSymkKernelId_AllReduce_Ring_LL128 | 1ull << ncclSymkKernelId_AllReduce_Tree_LL128 |
   1ull << ncclSymkKernelId_ReduceScatter_Ring_LL128 | 1ull << ncclSymkKernelId_Reduce_Ring_LL128;
+constexpr ncclSymkKernelMask kernelMask_GenkReduce =
+  1ull << ncclSymkKernelId_AllReduce_Ring_Simple | 1ull << ncclSymkKernelId_AllReduce_Tree_Simple |
+  1ull << ncclSymkKernelId_ReduceScatter_Ring_Simple | 1ull << ncclSymkKernelId_Reduce_Ring_Simple |
+  1ull << ncclSymkKernelId_AllReduce_Ring_LL | 1ull << ncclSymkKernelId_AllReduce_Tree_LL |
+  1ull << ncclSymkKernelId_ReduceScatter_Ring_LL | 1ull << ncclSymkKernelId_Reduce_Ring_LL | kernelMask_GenkLL128Reduce;
+// GenK kernels enabled by default: all of them on a single LSA team, none with GIN.
+// TODO: Remove when GenK kernels are enabled by hardware support alone.
+constexpr ncclSymkKernelMask kernelMask_GenkDefault = kernelMask_Genk;
+constexpr ncclSymkKernelMask kernelMask_GenkDefaultGin = 0;
 
 constexpr ncclSymkKernelMask kernelMask_LL =
   1ull << ncclSymkKernelId_AllReduce_AGxLL_R | 1ull << ncclSymkKernelId_AllReduce_AGxLLMC_R |
@@ -98,19 +120,6 @@ constexpr ncclSymkKernelMask kernelMask_LSA =
 constexpr ncclSymkKernelMask kernelMask_GinOnly = 1ull << ncclSymkKernelId_ReduceScatter_RailA2A_LsaLD |
                                                   1ull << ncclSymkKernelId_ReduceScatter_RailA2A_LsaLDMC |
                                                   1ull << ncclSymkKernelId_AllGather_RailRing_LsaSTMC;
-
-constexpr ncclSymkKernelMask kernelMask_Genk =
-  1ull << ncclSymkKernelId_AllReduce_Ring_Simple | 1ull << ncclSymkKernelId_AllReduce_Tree_Simple |
-  1ull << ncclSymkKernelId_AllGather_Ring_Simple | 1ull << ncclSymkKernelId_ReduceScatter_Ring_Simple |
-  1ull << ncclSymkKernelId_Broadcast_Ring_Simple | 1ull << ncclSymkKernelId_Reduce_Ring_Simple |
-  1ull << ncclSymkKernelId_AllReduce_Ring_LL | 1ull << ncclSymkKernelId_AllReduce_Tree_LL |
-  1ull << ncclSymkKernelId_AllGather_Ring_LL | 1ull << ncclSymkKernelId_ReduceScatter_Ring_LL |
-  1ull << ncclSymkKernelId_Broadcast_Ring_LL | 1ull << ncclSymkKernelId_Reduce_Ring_LL | kernelMask_GenkLL128;
-constexpr ncclSymkKernelMask kernelMask_GenkReduce =
-  1ull << ncclSymkKernelId_AllReduce_Ring_Simple | 1ull << ncclSymkKernelId_AllReduce_Tree_Simple |
-  1ull << ncclSymkKernelId_ReduceScatter_Ring_Simple | 1ull << ncclSymkKernelId_Reduce_Ring_Simple |
-  1ull << ncclSymkKernelId_AllReduce_Ring_LL | 1ull << ncclSymkKernelId_AllReduce_Tree_LL |
-  1ull << ncclSymkKernelId_ReduceScatter_Ring_LL | 1ull << ncclSymkKernelId_Reduce_Ring_LL | kernelMask_GenkLL128Reduce;
 constexpr ncclSymkKernelMask kernelMask_GinCapable = kernelMask_GinOnly | kernelMask_Genk;
 
 constexpr ncclSymkKernelMask kernelMask_Tma =
@@ -290,6 +299,11 @@ static bool ncclGenkGinAvailable(struct ncclComm* comm) {
   (void)comm;
 #endif
   return false;
+}
+
+// TODO: Remove when GenK kernels are enabled by hardware support alone.
+ncclSymkKernelMask ncclGenkEnabledMask(struct ncclComm* comm) {
+  return ncclDevrIsOneLsaTeam(comm) ? kernelMask_GenkDefault : kernelMask_GenkDefaultGin;
 }
 
 // True if the communicator can run GenK kernels. False when the hardware does not support GenK, when

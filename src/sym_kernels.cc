@@ -301,9 +301,67 @@ static bool ncclGenkGinAvailable(struct ncclComm* comm) {
   return false;
 }
 
+// TODO: Remove NCCL_SYM_GENK_KERNELS_ENABLE and its parsing, down to ncclGenkUserMask, when GenK kernels are enabled
+// by hardware support alone.
+DEFINE_NCCL_PARAM(ncclParamSymGenkKernelsEnable, const char*, NCCL_SYM_GENK_KERNELS_ENABLE, nullptr,
+                  NCCL_PARAM_FLAG_NONE, NCCL_PARAM_DEFAULT,
+                  "Comma-separated GenK kernels to enable, replacing the defaults; a leading ^ enables all but "
+                  "those listed. Accepts kernel names (e.g. AllReduce_Ring_Simple) and the groups ALL, NONE, RING, "
+                  "TREE, LL, LL128, SIMPLE, AllReduce, ReduceScatter, AllGather, Broadcast, Reduce.");
+
+// Names in NCCL_SYM_GENK_KERNELS_ENABLE that select several GenK kernels.
+static const ncclOption<ncclSymkKernelMask> ncclGenkGroups[] = {
+  {"ALL", kernelMask_Genk, nullptr},
+  {"NONE", 0, nullptr},
+  {"RING", kernelMask_GenkRing, nullptr},
+  {"TREE", kernelMask_GenkTree, nullptr},
+  {"LL", kernelMask_GenkLL, nullptr},
+  {"LL128", kernelMask_GenkLL128, nullptr},
+  {"SIMPLE", kernelMask_GenkSimple, nullptr},
+  {"AllReduce", (kernelMask_AR & kernelMask_Genk), nullptr},
+  {"ReduceScatter", (kernelMask_RS & kernelMask_Genk), nullptr},
+  {"AllGather", (kernelMask_AG & kernelMask_Genk), nullptr},
+  {"Broadcast", (kernelMask_Bcast & kernelMask_Genk), nullptr},
+  {"Reduce", (kernelMask_Reduce & kernelMask_Genk), nullptr},
+};
+constexpr int ncclGenkGroupCount = sizeof(ncclGenkGroups) / sizeof(ncclGenkGroups[0]);
+
+constexpr int ncclGenkFirstKernelId = ncclSymkKernelId_AllReduce_Ring_Simple;
+constexpr int ncclGenkKernelIdCount = ncclSymkKernelId_Reduce_Ring_LL128 - ncclGenkFirstKernelId + 1;
+static_assert(kernelMask_Genk == ((1ull << ncclGenkKernelIdCount) - 1) << ncclGenkFirstKernelId,
+              "GenK kernel IDs must be contiguous");
+
+// Every name NCCL_SYM_GENK_KERNELS_ENABLE accepts: each GenK kernel, then the groups.
+static ncclOptionSet<ncclSymkKernelMask, ncclGenkKernelIdCount + ncclGenkGroupCount> ncclGenkKernelNames() {
+  ncclOptionSet<ncclSymkKernelMask, ncclGenkKernelIdCount + ncclGenkGroupCount> names = {};
+  for (int i = 0; i < ncclGenkKernelIdCount; i++) {
+    int const id = ncclGenkFirstKernelId + i;
+    names.options[i] = {ncclSymKernelStr[id], 1ull << id, nullptr};
+  }
+  for (int g = 0; g < ncclGenkGroupCount; g++) names.options[ncclGenkKernelIdCount + g] = ncclGenkGroups[g];
+  return names;
+}
+
+// GenK kernels listed in NCCL_SYM_GENK_KERNELS_ENABLE. False if it is unset, empty or invalid.
+static bool ncclGenkUserMask(ncclSymkKernelMask* mask) {
+  const char* list = ncclParamSymGenkKernelsEnable();
+  // An empty value counts as unset, as it does for NCCL_PARAM integers.
+  bool set = list != nullptr && list[0] != '\0';
+  if (set && ncclParamBitsetOf<ncclSymkKernelMask>(ncclGenkKernelNames()).resolve(list, *mask) != ncclSuccess) {
+    ATTN("NCCL_SYM_GENK_KERNELS_ENABLE=%s has an unknown GenK kernel or group; ignoring it", list);
+    set = false;
+  }
+  // A leading ^ sets every bit that was not named, including bits that are not GenK kernels.
+  *mask &= kernelMask_Genk;
+  return set;
+}
+
 // TODO: Remove when GenK kernels are enabled by hardware support alone.
 ncclSymkKernelMask ncclGenkEnabledMask(struct ncclComm* comm) {
-  return ncclDevrIsOneLsaTeam(comm) ? kernelMask_GenkDefault : kernelMask_GenkDefaultGin;
+  ncclSymkKernelMask genkUserEnableMask = 0;
+  return ncclGenkUserMask(&genkUserEnableMask) ? genkUserEnableMask :
+         ncclDevrIsOneLsaTeam(comm)            ? kernelMask_GenkDefault :
+                                                 kernelMask_GenkDefaultGin;
 }
 
 // True if the communicator can run GenK kernels. False when the hardware does not support GenK, when

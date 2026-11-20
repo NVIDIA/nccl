@@ -637,7 +637,7 @@ constexpr int ncclSymkAlign256BDeepBytePerChunk =
   ncclSymkGetBytesPerChunk(ncclSymkMinWarpsPerBlock, ncclSymkAlign256BDeepUnrollPacks);
 
 int64_t ncclParamSymGenkEnable();
-// GenK kernels enabled by default for this communicator.
+// GenK kernels enabled for this communicator: those listed in NCCL_SYM_GENK_KERNELS_ENABLE, or the defaults.
 // TODO: Remove when GenK kernels are enabled by hardware support alone.
 ncclSymkKernelMask ncclGenkEnabledMask(struct ncclComm* comm);
 #endif

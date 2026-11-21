@@ -6,6 +6,7 @@
 """CuTeDSL rank-group values and device operations."""
 
 from dataclasses import dataclass
+from typing import Self
 
 import cutlass
 from cutlass.cutlass_dsl import ir
@@ -41,7 +42,7 @@ class Team:
     """Stride between consecutive team ranks in world-rank numbering."""
 
     @classmethod
-    def _from_ptr(cls, ptr: ir.Value) -> "Team":
+    def _from_ptr(cls, ptr: ir.Value) -> Self:
         """Read a Team value from initialized native storage."""
         native = _ir._NcclTeam._load(ptr)
         return cls(n_ranks=native.n_ranks, rank=native.rank, stride=native.stride)

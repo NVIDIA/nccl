@@ -10,7 +10,6 @@ resolving various buffer specifications (arrays, tensors, tuples) into the raw
 pointers, counts, and dtypes required by NCCL operations.
 """
 
-from __future__ import annotations
 import math
 import sys
 

@@ -122,7 +122,6 @@ aggregation, completion, synchronization, and performance measurement.
 - The same prerequisites as building NCCL from source.
 - Users can optionally add `MPI_HOME` for an MPI library in a non-standard
   location.
-- Python 3 is required if you want to run the `python/` variants.
 
 ## Build Steps
 The examples can be built while building the NCCL library from source. Users can

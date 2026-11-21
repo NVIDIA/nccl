@@ -19,18 +19,6 @@ such as :py:class:`DevComm` and :py:class:`Window` (see :ref:`cute_jit_args`).
 Kernels use those views to perform communication.
 """
 
-try:
-    import cutlass.cute  # noqa: F401
-except ModuleNotFoundError as e:
-    if e.name not in ("cutlass", "cutlass.cute"):
-        raise
-    raise ImportError(
-        "nccl.core.device.cute requires the nvidia-cutlass-dsl package. "
-        "Install it via the matching extra:\n"
-        "    pip install 'nccl4py[cu12]'   # for CUDA 12\n"
-        "    pip install 'nccl4py[cu13]'   # for CUDA 13"
-    ) from e
-
 from . import runtime
 from ._barrier import GinBarrierSession, GinFenceLevel, HybridBarrierSession, LsaBarrierSession
 from ._comm import CftTeamMode, DevComm

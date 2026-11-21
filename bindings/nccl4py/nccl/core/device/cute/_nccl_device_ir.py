@@ -24,7 +24,7 @@ result wrapping.
 
 import os
 from pathlib import Path
-from typing import TypeAlias, TypeVar
+from typing import Self, TypeAlias, TypeVar
 
 import cutlass
 from cuda.pathfinder import find_bitcode_lib
@@ -302,7 +302,7 @@ class _NativeStructMemoryMixin:
 
     @classmethod
     @dsl_user_op
-    def _load(cls, ptr, *, loc=None, ip=None):
+    def _load(cls, ptr, *, loc=None, ip=None) -> Self:
         """Load an SSA snapshot from a pointer satisfying this type's ABI alignment."""
         return cutlass.Pointer(ptr, dtype=cls, loc=loc, ip=ip).load(
             alignment=cls._memory_alignment,

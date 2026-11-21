@@ -5,6 +5,8 @@
 
 """Device-side cooperative groups for NCCL operations."""
 
+from typing import Self
+
 import cutlass
 from cutlass.cutlass_dsl import ir
 
@@ -40,11 +42,11 @@ class Coop:
     def __extract_mlir_values__(self) -> list[ir.Value]:
         return [self._ptr]
 
-    def __new_from_mlir_values__(self, values: list[ir.Value]) -> "Coop":
+    def __new_from_mlir_values__(self, values: list[ir.Value]) -> Self:
         return type(self)._from_ptr(values[0])
 
     @classmethod
-    def _from_ptr(cls, ptr: ir.Value) -> "Coop":
+    def _from_ptr(cls, ptr: ir.Value) -> Self:
         obj = object.__new__(cls)
         obj._ptr = ptr
         return obj
@@ -53,7 +55,7 @@ class Coop:
         return self._ptr
 
     @classmethod
-    def thread(cls) -> "Coop":
+    def thread(cls) -> Self:
         """Create a group containing only the calling thread.
 
         Returns:
@@ -64,7 +66,7 @@ class Coop:
         return cls._from_ptr(ptr)
 
     @classmethod
-    def warp(cls) -> "Coop":
+    def warp(cls) -> Self:
         """Create a group spanning the calling warp.
 
         All 32 lanes of the warp must make each collective call.
@@ -77,7 +79,7 @@ class Coop:
         return cls._from_ptr(ptr)
 
     @classmethod
-    def lanes(cls, lane_mask: int | cutlass.Integer) -> "Coop":
+    def lanes(cls, lane_mask: int | cutlass.Integer) -> Self:
         """Create a group of selected lanes within the calling warp.
 
         Collective operations require every selected lane to participate with
@@ -108,7 +110,7 @@ class Coop:
         warp0: int | cutlass.Integer,
         n_warps: int | cutlass.Integer,
         id: int | cutlass.Integer,
-    ) -> "Coop":
+    ) -> Self:
         """Create a nonempty span of consecutive warps within a 1D CTA.
 
         Every thread of the span's warps must make each collective call. The
@@ -142,7 +144,7 @@ class Coop:
         return cls._from_ptr(ptr)
 
     @classmethod
-    def cta(cls) -> "Coop":
+    def cta(cls) -> Self:
         """Create a group spanning a one-dimensional CTA.
 
         Every thread of the CTA must make each collective call.

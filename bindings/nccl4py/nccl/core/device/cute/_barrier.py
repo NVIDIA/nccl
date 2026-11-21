@@ -18,9 +18,8 @@ Coop. Passing a session through a helper or control flow preserves its state;
 it does not create an independent copy.
 """
 
-from __future__ import annotations
-
 from enum import IntFlag
+from typing import Self
 
 import cutlass
 from cutlass.cutlass_dsl import ir
@@ -75,7 +74,7 @@ class _BarrierSession:
     def __extract_mlir_values__(self) -> list[ir.Value]:
         return [self._ptr, *self._coop.__extract_mlir_values__()]
 
-    def __new_from_mlir_values__(self, values: list[ir.Value]):
+    def __new_from_mlir_values__(self, values: list[ir.Value]) -> Self:
         obj = object.__new__(type(self))
         obj._ptr = values[0]
         obj._coop = self._coop.__new_from_mlir_values__(values[1:])
@@ -159,7 +158,7 @@ class LsaBarrierSession(_BarrierSession):
         *,
         index: int | cutlass.Integer,
         multimem: bool | cutlass.Boolean = False,
-    ) -> LsaBarrierSession:
+    ) -> Self:
         """Create a session on the communicator's provisioned LSA team and
         barrier.
 
@@ -299,7 +298,7 @@ class GinBarrierSession(_BarrierSession):
         gin: Gin | GinAllContexts,
         *,
         index: int | cutlass.Integer,
-    ) -> GinBarrierSession:
+    ) -> Self:
         """Create a session on the communicator's provisioned world-team
         barrier.
 
@@ -339,7 +338,7 @@ class GinBarrierSession(_BarrierSession):
         gin: Gin | GinAllContexts,
         *,
         index: int | cutlass.Integer,
-    ) -> GinBarrierSession:
+    ) -> Self:
         """Create a session on the communicator's provisioned rail-team barrier.
 
         Args:
@@ -487,7 +486,7 @@ class HybridBarrierSession(_BarrierSession):
         *,
         index: int | cutlass.Integer,
         multimem: bool | cutlass.Boolean = False,
-    ) -> HybridBarrierSession:
+    ) -> Self:
         """Create a session on the communicator's provisioned hybrid
         world-barrier resources.
 
@@ -523,7 +522,7 @@ class HybridBarrierSession(_BarrierSession):
         *,
         index: int | cutlass.Integer,
         multimem: bool | cutlass.Boolean = False,
-    ) -> HybridBarrierSession:
+    ) -> Self:
         """Create a session that uses only the LSA stage of the hybrid barrier
         resources.
 
@@ -563,7 +562,7 @@ class HybridBarrierSession(_BarrierSession):
         gin: Gin,
         *,
         index: int | cutlass.Integer,
-    ) -> HybridBarrierSession:
+    ) -> Self:
         """Create a session that uses only the GIN stage of the hybrid rail
         barrier resources.
 

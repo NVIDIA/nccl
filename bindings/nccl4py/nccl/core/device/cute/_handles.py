@@ -8,7 +8,7 @@
 Keep the owning device communicator open until device work completes.
 """
 
-from typing import ClassVar, Generic, TypeVar
+from typing import ClassVar, Generic, Self, TypeVar
 
 import cutlass
 from cutlass.cutlass_dsl import ir
@@ -56,7 +56,7 @@ class _Handle(Generic[_HostHandle]):
             return None
         return self._value.__extract_mlir_values__()
 
-    def __new_from_mlir_values__(self, values: list[ir.Value]):
+    def __new_from_mlir_values__(self, values: list[ir.Value]) -> Self:
         obj = object.__new__(type(self))
         obj._host_handle = None
         obj._value = type(self)._native_type(values[0])

@@ -1,7 +1,7 @@
 [project]
 name = "nccl4py"
 dynamic = ["version"]
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 description = "NCCL4Py: Python bindings for NCCL"
 readme = {file = "DESCRIPTION.rst", content-type = "text/x-rst"}
 license = "Apache-2.0"
@@ -21,11 +21,11 @@ classifiers = [
     "Topic :: Software Development :: Libraries",
     "Programming Language :: Cython",
     "Programming Language :: Python :: 3 :: Only",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Programming Language :: Python :: Implementation :: CPython",
     "Environment :: GPU :: NVIDIA CUDA",
     "Environment :: GPU :: NVIDIA CUDA :: 12",
@@ -43,12 +43,12 @@ dependencies = [
 cu12 = [
     "nvidia-nccl-cu12; platform_system == 'Linux'",
     "cuda-bindings~=12.0",
-    "nvidia-cutlass-dsl~=4.8",
+    "nvidia-cutlass-dsl~=4.8; python_version < '3.15'",
 ]
 cu13 = [
     "nvidia-nccl-cu13; platform_system == 'Linux'",
     "cuda-bindings~=13.0",
-    "nvidia-cutlass-dsl[cu13]~=4.8",
+    "nvidia-cutlass-dsl[cu13]~=4.8; python_version < '3.15'",
 ]
 
 [dependency-groups]
@@ -109,7 +109,7 @@ line-length = 100
 [tool.pyright]
 include = ["nccl", "tests"]
 exclude = ["build", "dist", "*.egg-info"]
-pythonVersion = "3.10"
+pythonVersion = "3.11"
 typeCheckingMode = "basic"
 
 [tool.pytest.ini_options]
@@ -118,7 +118,7 @@ testpaths = ["tests"]
 python_files = ["test_*.py"]
 
 [tool.cibuildwheel]
-build = "cp310-* cp311-* cp312-* cp313-* cp314-* cp314t-*"
+build = "cp311-* cp312-* cp313-* cp314-* cp314t-* cp315-* cp315t-*"
 skip = "*-musllinux_*"
 build-verbosity = 1
 

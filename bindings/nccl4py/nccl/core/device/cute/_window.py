@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Self
 
 import cutlass
 from cutlass import cute
@@ -76,7 +76,7 @@ class Window:
             return None
         return [self._value]
 
-    def __new_from_mlir_values__(self, values: list[ir.Value]) -> Window:
+    def __new_from_mlir_values__(self, values: list[ir.Value]) -> Self:
         obj = object.__new__(type(self))
         obj._resource = None
         obj._value = values[0]
@@ -378,7 +378,7 @@ class SymmetricPointer:
     def __extract_mlir_values__(self) -> list[ir.Value]:
         return [self.window._to_ptr(), cutlass.Uint64(self.byte_offset).ir_value()]
 
-    def __new_from_mlir_values__(self, values: list[ir.Value]) -> SymmetricPointer:
+    def __new_from_mlir_values__(self, values: list[ir.Value]) -> Self:
         return type(self)(
             self.window.__new_from_mlir_values__(values[:1]), self.dtype, cutlass.Uint64(values[1])
         )
@@ -395,7 +395,7 @@ class SymmetricPointer:
             raise ValueError("Sub-byte elements have no whole-byte size; use a packed dtype")
         return self.dtype.bytes
 
-    def __add__(self, count: int | cutlass.Integer) -> SymmetricPointer:
+    def __add__(self, count: int | cutlass.Integer) -> Self:
         """Advance by ``count`` elements.
 
         Args:
@@ -410,7 +410,7 @@ class SymmetricPointer:
         byte_offset = cutlass.Uint64(self.byte_offset).ir_value() + delta
         return type(self)(self.window, self.dtype, cutlass.Uint64(byte_offset))
 
-    def __sub__(self, count: int | cutlass.Integer) -> SymmetricPointer:
+    def __sub__(self, count: int | cutlass.Integer) -> Self:
         """Move back by ``count`` elements.
 
         Args:

@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from functools import cache, wraps
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Self
 
 import numpy as _np
 from packaging.version import Version
@@ -233,8 +234,8 @@ class UniqueId:
     def __setstate__(self, state: bytes) -> None:
         self._internal = _nccl_bindings.UniqueId.from_buffer(state)
 
-    @staticmethod
-    def from_bytes(b: bytes | bytearray | memoryview) -> UniqueId:
+    @classmethod
+    def from_bytes(cls, b: bytes | bytearray | memoryview) -> Self:
         """Reconstructs a UniqueId from a bytes-like buffer.
 
         Args:
@@ -244,7 +245,7 @@ class UniqueId:
         Returns:
             Reconstructed :py:class:`UniqueId`.
         """
-        return UniqueId(_nccl_bindings.UniqueId.from_buffer(b))
+        return cls(_nccl_bindings.UniqueId.from_buffer(b))
 
     @property
     def ptr(self) -> int:

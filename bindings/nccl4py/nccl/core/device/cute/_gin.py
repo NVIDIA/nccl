@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import IntEnum, IntFlag
-from typing import TYPE_CHECKING, NamedTuple, overload
+from typing import TYPE_CHECKING, NamedTuple, Self, overload
 
 import cutlass
 from cutlass import cute
@@ -242,7 +242,7 @@ class GinDescriptorSmem:
     def __extract_mlir_values__(self) -> list[ir.Value]:
         return [self._ptr]
 
-    def __new_from_mlir_values__(self, values: list[ir.Value]) -> GinDescriptorSmem:
+    def __new_from_mlir_values__(self, values: list[ir.Value]) -> Self:
         obj = object.__new__(type(self))
         obj._ptr = values[0]
         return obj
@@ -267,11 +267,11 @@ class GinRequest:
     def __extract_mlir_values__(self) -> list[ir.Value]:
         return [self._ptr]
 
-    def __new_from_mlir_values__(self, values: list[ir.Value]) -> GinRequest:
+    def __new_from_mlir_values__(self, values: list[ir.Value]) -> Self:
         return type(self)._from_ptr(values[0])
 
     @classmethod
-    def _from_ptr(cls, ptr: ir.Value) -> GinRequest:
+    def _from_ptr(cls, ptr: ir.Value) -> Self:
         obj = object.__new__(cls)
         obj._ptr = ptr
         return obj
@@ -304,7 +304,7 @@ class GinAllContexts:
     def __extract_mlir_values__(self) -> list[ir.Value] | None:
         return self._dev_comm.__extract_mlir_values__()
 
-    def __new_from_mlir_values__(self, values: list[ir.Value]) -> GinAllContexts:
+    def __new_from_mlir_values__(self, values: list[ir.Value]) -> Self:
         return type(self)(self._dev_comm.__new_from_mlir_values__(values))
 
 
@@ -466,11 +466,11 @@ class Gin:
     def __extract_mlir_values__(self) -> list[ir.Value]:
         return [self._ptr]
 
-    def __new_from_mlir_values__(self, values: list[ir.Value]) -> Gin:
+    def __new_from_mlir_values__(self, values: list[ir.Value]) -> Self:
         return type(self)._from_ptr(values[0])
 
     @classmethod
-    def _from_ptr(cls, ptr: ir.Value) -> Gin:
+    def _from_ptr(cls, ptr: ir.Value) -> Self:
         obj = object.__new__(cls)
         obj._ptr = ptr
         return obj

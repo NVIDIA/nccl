@@ -11,8 +11,6 @@ for DLPack and CUDA Array Interface compatibility. It provides type-safe
 interfaces for NCCL operations with comprehensive type hints.
 """
 
-from __future__ import annotations
-
 from enum import IntEnum, IntFlag
 from typing import Any, Protocol, TypeAlias
 

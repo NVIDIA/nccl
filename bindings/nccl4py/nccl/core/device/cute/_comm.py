@@ -6,6 +6,7 @@
 """Opaque CuTeDSL view over a host-initialized device communicator."""
 
 from enum import IntEnum
+from typing import Self
 
 import cutlass
 from cutlass import cute
@@ -90,7 +91,7 @@ class DevComm:
             return None
         return self._value.__extract_mlir_values__()
 
-    def __new_from_mlir_values__(self, values: list[ir.Value]) -> "DevComm":
+    def __new_from_mlir_values__(self, values: list[ir.Value]) -> Self:
         obj = object.__new__(type(self))
         obj._resource = None
         obj._value = _ir._NcclIrDevComm(values[0])

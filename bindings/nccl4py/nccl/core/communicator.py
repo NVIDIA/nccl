@@ -13,8 +13,10 @@ registration, custom reduction operators, and resource management.
 """
 
 from __future__ import annotations
+
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, Sequence
+from typing import Any, Self
 
 import numpy as _np
 
@@ -935,7 +937,7 @@ class Communicator:
         self._children_in_progress = []
 
     @classmethod
-    def _from_comm(cls, comm: _nccl_bindings.Comm) -> Communicator:
+    def _from_comm(cls, comm: _nccl_bindings.Comm) -> Self:
         """Constructs a communicator from an internal binding wrapper."""
         obj = cls()
         obj._comm = comm
@@ -989,7 +991,7 @@ class Communicator:
         rank: int,
         unique_id: UniqueId | Sequence[UniqueId],
         config: NCCLConfig | None = None,
-    ) -> Communicator:
+    ) -> Self:
         """Initializes a new NCCL communicator.
 
         Creates a communicator that connects multiple ranks. This is a
@@ -1017,7 +1019,7 @@ class Communicator:
     def init_all(
         cls,
         devices: int | Sequence[int] | None = None,
-    ) -> list[Communicator]:
+    ) -> list[Self]:
         """Initializes multiple NCCL communicators for single-process multi-GPU operations.
 
         Creates an array of NCCL communicators, one for each device, within a
@@ -1120,7 +1122,7 @@ class Communicator:
     # --- Communicator APIs ---
     def split(
         self, color: int | None = None, key: int = 0, config: NCCLConfig | None = None
-    ) -> Communicator:
+    ) -> Self:
         """Splits this communicator into sub-communicators based on color values.
 
         Ranks that pass the same ``color`` value will be part of the same
@@ -1172,7 +1174,7 @@ class Communicator:
         exclude_ranks: Sequence[int] | None = None,
         config: NCCLConfig | None = None,
         flag: CommShrinkFlag = CommShrinkFlag.DEFAULT,
-    ) -> Communicator:
+    ) -> Self:
         """Creates a new communicator by removing specified ranks from this one.
 
         Ranks listed in ``exclude_ranks`` are excluded from the new
@@ -1252,7 +1254,7 @@ class Communicator:
         unique_id: UniqueId | None = None,
         rank: int | None = None,
         config: NCCLConfig | None = None,
-    ) -> Communicator:
+    ) -> Self:
         """Grows the communicator by adding new ranks.
 
         Creates a **new** communicator that includes both existing ranks from

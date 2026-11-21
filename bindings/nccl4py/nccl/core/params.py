@@ -9,8 +9,6 @@
 :py:func:`dump_params` -- print parameters to stdout.
 """
 
-from __future__ import annotations
-
 from collections.abc import Iterator, Mapping
 
 from nccl.bindings import nccl as _nccl_bindings

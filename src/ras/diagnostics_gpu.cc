@@ -539,18 +539,12 @@ exit:
 }
 
 // *************************************************************************
-// Per-NVLink presence, operational state and speed check.
+// Per-NVLink presence, operational state and speed check, plus NVLink fabric issues.
 // *************************************************************************
-struct rasDiagnosticsNvLinkData {
-  uint8_t nLinks;
-  uint8_t nInactive;
-  uint32_t minSpeedMBps;
-  uint32_t maxSpeedMBps;
-};
-
 static ncclResult_t rasDiagnosticsNvLinkFillLocalData(const struct rasDiagnosticsCommSnapshot* comm, void* checkData) {
   struct rasDiagnosticsNvLinkData* nvlData = (struct rasDiagnosticsNvLinkData*)checkData;
   nvmlFieldValue_t linkCount = {};
+  nvmlGpuFabricInfoV_t fabricInfo = {};
   unsigned int nUnreadable = 0;
   nvmlDevice_t device;
 
@@ -587,6 +581,12 @@ static ncclResult_t rasDiagnosticsNvLinkFillLocalData(const struct rasDiagnostic
     }
     // Links whose state NVML cannot report leave nothing to check, so treat the device as having no NVLink.
     if (nUnreadable == nvlData->nLinks) *nvlData = {};
+    // The fabric does not depend on the links. Without one, the state stays NVML_GPU_FABRIC_STATE_NOT_SUPPORTED (0).
+    if (ncclNvmlDeviceGetGpuFabricInfoV(device, &fabricInfo) == ncclSuccess) {
+      nvlData->fabricState = fabricInfo.state;
+      nvlData->fabricStatus = (int32_t)fabricInfo.status;
+      nvlData->fabricHealthMask = fabricInfo.healthMask;
+    }
   }
   return ncclSuccess;
 }
@@ -600,6 +600,112 @@ ncclResult_t rasDiagnosticsNvLinkCollectLocal(const struct rasDiagnosticsContext
 
 static const struct rasDiagnosticsNvLinkData* rasDiagnosticsNvLinkDataFromRecord(const char* record) {
   return (const struct rasDiagnosticsNvLinkData*)(record + sizeof(struct rasDiagnosticsRankHeader));
+}
+
+// Issues the NVLink fabric can report about a device, in the order they are reported.
+enum rasDiagnosticsNvLinkFabricIssue {
+  RAS_DIAG_NVLINK_FABRIC_NOT_COMPLETED = 0,
+  RAS_DIAG_NVLINK_FABRIC_FAILED,
+  RAS_DIAG_NVLINK_FABRIC_DEGRADED_BW,
+  RAS_DIAG_NVLINK_FABRIC_ROUTE_UNHEALTHY,
+  RAS_DIAG_NVLINK_FABRIC_ROUTE_RECOVERY,
+  RAS_DIAG_NVLINK_FABRIC_ACCESS_TIMEOUT_RECOVERY,
+  RAS_DIAG_NVLINK_FABRIC_INCORRECT_CONFIG,
+  RAS_DIAG_NVLINK_FABRIC_NO_PARTITION,
+  RAS_DIAG_NVLINK_FABRIC_MANAGER_DISCONNECTED,
+  RAS_DIAG_NVLINK_FABRIC_ISSUE_COUNT
+};
+
+static const char* const kRasDiagNvLinkFabricIssues[RAS_DIAG_NVLINK_FABRIC_ISSUE_COUNT] = {
+  "fabric registration not completed", "fabric registration failed",
+  "degraded fabric bandwidth",         "unhealthy fabric route",
+  "fabric route recovery in progress", "fabric access timeout recovery in progress",
+  "incorrect fabric configuration",    "no fabric partition assigned",
+  "fabric manager disconnected",
+};
+
+// Indexed by the incorrect-configuration field of the health mask.
+static const char* const kRasDiagNvLinkFabricConfigs[] = {"not supported",
+                                                          "none",
+                                                          "incorrect SysGUID",
+                                                          "incorrect chassis serial number",
+                                                          "no partition",
+                                                          "insufficient NVLinks",
+                                                          "incompatible GPU firmware",
+                                                          "invalid location",
+                                                          "GPU state invalid"};
+
+// Returns 0 without the issue, and otherwise 1, or for an incorrect configuration the value naming the problem.
+static unsigned int rasDiagnosticsNvLinkFabricIssueValue(const struct rasDiagnosticsNvLinkData* nvlData, int issue) {
+  const unsigned int mask = nvlData->fabricHealthMask;
+  unsigned int config;
+
+  if (nvlData->fabricState == NVML_GPU_FABRIC_STATE_NOT_SUPPORTED) return 0;
+
+  switch (issue) {
+  case RAS_DIAG_NVLINK_FABRIC_NOT_COMPLETED:
+    return nvlData->fabricState != NVML_GPU_FABRIC_STATE_COMPLETED;
+  case RAS_DIAG_NVLINK_FABRIC_FAILED:
+    return nvlData->fabricState == NVML_GPU_FABRIC_STATE_COMPLETED && nvlData->fabricStatus != NVML_SUCCESS;
+  case RAS_DIAG_NVLINK_FABRIC_DEGRADED_BW:
+    return NVML_GPU_FABRIC_HEALTH_TEST(mask, _DEGRADED_BW, _TRUE);
+  case RAS_DIAG_NVLINK_FABRIC_ROUTE_UNHEALTHY:
+    return NVML_GPU_FABRIC_HEALTH_TEST(mask, _ROUTE_UNHEALTHY, _TRUE);
+  case RAS_DIAG_NVLINK_FABRIC_ROUTE_RECOVERY:
+    return NVML_GPU_FABRIC_HEALTH_TEST(mask, _ROUTE_RECOVERY, _TRUE);
+  case RAS_DIAG_NVLINK_FABRIC_ACCESS_TIMEOUT_RECOVERY:
+    return NVML_GPU_FABRIC_HEALTH_TEST(mask, _ACCESS_TIMEOUT_RECOVERY, _TRUE);
+  case RAS_DIAG_NVLINK_FABRIC_INCORRECT_CONFIG:
+    config = NVML_GPU_FABRIC_HEALTH_GET(mask, _INCORRECT_CONFIGURATION);
+    return config > NVML_GPU_FABRIC_HEALTH_MASK_INCORRECT_CONFIGURATION_NONE ? config : 0;
+  case RAS_DIAG_NVLINK_FABRIC_NO_PARTITION:
+    return NVML_GPU_FABRIC_HEALTH_TEST(mask, _PARTITION_ASSIGNED, _FALSE);
+  case RAS_DIAG_NVLINK_FABRIC_MANAGER_DISCONNECTED:
+    return NVML_GPU_FABRIC_HEALTH_TEST(mask, _GFM_STATE, _DISCONNECTED);
+  default:
+    return 0;
+  }
+}
+
+static bool rasDiagnosticsNvLinkFabricHasIssue(const struct rasDiagnosticsNvLinkData* nvlData) {
+  for (int issue = 0; issue < RAS_DIAG_NVLINK_FABRIC_ISSUE_COUNT; issue++) {
+    if (rasDiagnosticsNvLinkFabricIssueValue(nvlData, issue) != 0) return true;
+  }
+  return false;
+}
+
+static ncclResult_t rasDiagnosticsNvLinkFabricReport(const struct rasDiagnosticsReporter* reporter, const char* records,
+                                                     size_t recordStride, int start, int end) {
+  const struct rasDiagnosticsRankHeader* startRank = rasDiagnosticsRankHeaderFromRecord(records + start * recordStride);
+  const unsigned int nConfigs = sizeof(kRasDiagNvLinkFabricConfigs) / sizeof(kRasDiagNvLinkFabricConfigs[0]);
+
+  for (int issue = 0; issue < RAS_DIAG_NVLINK_FABRIC_ISSUE_COUNT; issue++) {
+    const bool byConfig = issue == RAS_DIAG_NVLINK_FABRIC_INCORRECT_CONFIG;
+    const unsigned int maxValue = byConfig ? NVML_GPU_FABRIC_HEALTH_MASK_WIDTH_INCORRECT_CONFIGURATION : 1;
+
+    for (unsigned int value = 1; value <= maxValue; value++) {
+      int ranks[RAS_DIAG_RANK_SET_MAX];
+      int nStored = 0, nRanks = 0;
+      char reason[64] = "";
+      char rankSet[128];
+
+      for (int i = start; i < end; i++) {
+        const char* record = records + i * recordStride;
+        if (rasDiagnosticsNvLinkFabricIssueValue(rasDiagnosticsNvLinkDataFromRecord(record), issue) != value) continue;
+        if (nStored < RAS_DIAG_RANK_SET_MAX) ranks[nStored++] = rasDiagnosticsRankHeaderFromRecord(record)->commRank;
+        nRanks++;
+      }
+      if (nRanks == 0) continue;
+
+      if (byConfig && value < nConfigs) snprintf(reason, sizeof(reason), " (%s)", kRasDiagNvLinkFabricConfigs[value]);
+      else if (byConfig) snprintf(reason, sizeof(reason), " (reason %u)", value);
+      rasDiagnosticsFormatRankSet(rankSet, sizeof(rankSet), ranks, nStored, nRanks);
+      NCCLCHECK(rasDiagnosticsReport(
+        reporter, RAS_DIAG_TAG_INFO, "NVLink: %s%s on rank(s) %s across %d ranks in comm 0x%lx",
+        kRasDiagNvLinkFabricIssues[issue], reason, rankSet, startRank->commNRanks, startRank->commId.commHash));
+    }
+  }
+  return ncclSuccess;
 }
 
 ncclResult_t rasDiagnosticsNvLinkSummarize(const struct rasDiagnosticsContext* ctx,
@@ -642,6 +748,10 @@ ncclResult_t rasDiagnosticsNvLinkSummarize(const struct rasDiagnosticsContext* c
     int nCountMismatchStored = 0, nCountMismatch = 0;
     int nInactiveStored = 0, nInactive = 0;
     int nSpeedMismatchStored = 0, nSpeedMismatch = 0;
+    int noFabricRanks[RAS_DIAG_RANK_SET_MAX];
+    int nNoFabricStored = 0, nNoFabric = 0;
+    int nFabricIssue = 0;
+    int nWithFabric = 0;
     int nWithLinks = 0;
     int end = start;
 
@@ -667,18 +777,31 @@ ncclResult_t rasDiagnosticsNvLinkSummarize(const struct rasDiagnosticsContext* c
         if (nSpeedMismatchStored < RAS_DIAG_RANK_SET_MAX) speedMismatchRanks[nSpeedMismatchStored++] = rank->commRank;
         nSpeedMismatch++;
       }
+      if (nvlData->fabricState != NVML_GPU_FABRIC_STATE_NOT_SUPPORTED) {
+        nWithFabric++;
+      } else if (nvlData->nLinks > 0) {
+        if (nNoFabricStored < RAS_DIAG_RANK_SET_MAX) noFabricRanks[nNoFabricStored++] = rank->commRank;
+        nNoFabric++;
+      }
+      if (rasDiagnosticsNvLinkFabricHasIssue(nvlData)) nFabricIssue++;
       end++;
     }
+    // GPUs with links but no fabric are an issue only when other ranks report one.
+    if (nWithFabric == 0) nNoFabric = 0;
 
     if (end - start != commNRanks) {
       NCCLCHECKGOTO(rasDiagnosticsReportIncomplete(reporter, "NVLink", startRank, end - start), ret, exit);
-    } else if (nWithLinks == 0) {
-      // Nothing to check: either no device exposes NVLink (e.g. PCIe-only), or NVML cannot report it.
-    } else if (nCountMismatch == 0 && nInactive == 0 && nSpeedMismatch == 0) {
+    } else if (nWithLinks == 0 && nFabricIssue == 0) {
+      // No links to check (PCIe-only device, or NVML cannot report them) and no fabric issue to report.
+    } else if (nCountMismatch == 0 && nInactive == 0 && nSpeedMismatch == 0 && nFabricIssue == 0 && nNoFabric == 0) {
+      // Either every GPU has a fabric or none has; without one, only the links were checked.
       NCCLCHECKGOTO(rasDiagnosticsReport(reporter, RAS_DIAG_TAG_OK,
-                                         "NVLink: %d links per GPU, all active at consistent speed across %d ranks "
+                                         "NVLink: %d links per GPU, all active at consistent speed%s across %d ranks "
                                          "in comm 0x%lx",
-                                         refData->nLinks, commNRanks, startRank->commId.commHash),
+                                         refData->nLinks,
+                                         nWithFabric == commNRanks ? ", no fabric issues" :
+                                                                     ", fabric health not reported",
+                                         commNRanks, startRank->commId.commHash),
                     ret, exit);
     } else {
       if (nCountMismatch > 0) {
@@ -708,6 +831,16 @@ ncclResult_t rasDiagnosticsNvLinkSummarize(const struct rasDiagnosticsContext* c
                                            rankSet, commNRanks, startRank->commId.commHash),
                       ret, exit);
       }
+      if (nNoFabric > 0) {
+        char rankSet[128];
+        rasDiagnosticsFormatRankSet(rankSet, sizeof(rankSet), noFabricRanks, nNoFabricStored, nNoFabric);
+        NCCLCHECKGOTO(rasDiagnosticsReport(reporter, RAS_DIAG_TAG_INFO,
+                                           "NVLink: fabric health not reported on rank(s) %s across %d ranks "
+                                           "in comm 0x%lx",
+                                           rankSet, commNRanks, startRank->commId.commHash),
+                      ret, exit);
+      }
+      NCCLCHECKGOTO(rasDiagnosticsNvLinkFabricReport(reporter, records, recordStride, start, end), ret, exit);
     }
 
     start = end;

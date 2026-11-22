@@ -629,7 +629,8 @@ The report includes results for the following checks:
   where it was detected, and classifies it into predefined guidance groups using the
   `Xid Error Catalog <https://docs.nvidia.com/deploy/xid-errors/analyzing-xid-catalog.html>`_ and
   `Fabric Manager guide <https://docs.nvidia.com/hgx-platforms/fabric-manager-user-guide/index.html>`_.
-* **NVLink state:** Checks that ranks report the same number of NVLinks, that every link is active, and that all active
+* **NVLink state:** Reports the issues the NVLink fabric raises for a GPU, such as degraded bandwidth or an unhealthy
+  route. Also checks that ranks report the same number of NVLinks, that every link is active, and that all active
   links run at the same speed.
 * **Network-device consistency:** Checks the network devices the network plugin exposes:
 
@@ -756,7 +757,7 @@ For example, an on-demand report with no reported issues might look like:
   node042:12345 NCCL DIAG [OK]   GPU inventory: 4x NVIDIA H100 per node consistent across 8 ranks in comm 0x1234
   node042:12345 NCCL DIAG [OK]   CUDA driver version: 13000 consistent across 8 ranks in comm 0x1234
   node042:12345 NCCL DIAG [OK]   ECC: no uncorrected volatile errors across 8 ranks in comm 0x1234
-  node042:12345 NCCL DIAG [OK]   NVLink: 18 links per GPU, all active at consistent speed across 8 ranks in comm 0x1234
+  node042:12345 NCCL DIAG [OK]   NVLink: 18 links per GPU, all active at consistent speed, no fabric issues across 8 ranks in comm 0x1234
   node042:12345 NCCL DIAG [OK]   NCCL environment: NCCL_* env vars consistent across 8 ranks in comm 0x1234
   node042:12345 NCCL DIAG [OK]   rdma_topo check: passed on 8/8 ranks in comm 0x1234
   node042:12345 NCCL DIAG [OK]   Xid/SXid: no events requiring immediate attention across 2 hosts

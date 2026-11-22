@@ -61,6 +61,20 @@ ncclResult_t rasDiagnosticsNetDeviceCollectLocal(const struct rasDiagnosticsCont
 ncclResult_t rasDiagnosticsNetDeviceSummarize(
   const struct rasDiagnosticsContext* ctx, const struct rasDiagnosticsReporter* reporter, const char* data, int nData);
 
+// The NVLink check's wire record is declared here, rather than kept private to diagnostics_gpu.cc, so that the unit
+// test can build payloads and drive the summary directly.
+struct rasDiagnosticsNvLinkData {
+  uint8_t nLinks;
+  uint8_t nInactive;
+  uint32_t minSpeedMBps;
+  uint32_t maxSpeedMBps;
+  // NVLink fabric registration of the device, as NVML reports it. A device without one has state
+  // NVML_GPU_FABRIC_STATE_NOT_SUPPORTED (0), and the status is meaningful once the state is COMPLETED.
+  uint8_t fabricState;
+  int32_t fabricStatus;
+  uint32_t fabricHealthMask;
+};
+
 // The NET-device check's wire record and the helpers producing it are declared here, rather than kept
 // private to diagnostics_net.cc, so that the unit test can build payloads and drive them directly.
 #define RAS_DIAG_NET_DEVICE_NAME_LEN 64

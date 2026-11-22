@@ -385,9 +385,14 @@ static ncclResult_t ncclGinIbGdakiValidateDeviceSupport(struct ncclGinIbCollComm
     status = ncclInvalidUsage;
   } else if (ddpMode == -1 && !ddpAllSupported) {
     cComm->ddpEnabled = false;
-    INFO(NCCL_NET, "GIN/GDAKI: DDP disabled, using IBTA ordering");
   } else if (ddpMode != 0 && ddpAllSupported) {
     cComm->ddpEnabled = true;
+  }
+
+  if (status == ncclSuccess) {
+    INFO(NCCL_NET, "[%d] GIN/GDAKI: DDP %s, using %s ordering (device %s, mode %d, all ranks supported %d)",
+         cComm->rank, cComm->ddpEnabled ? "enabled" : "disabled", cComm->ddpEnabled ? "OOO_ALL" : "IBTA",
+         ncclIbDevs[cComm->dev].devName, ddpMode, ddpAllSupported);
   }
 
 out:

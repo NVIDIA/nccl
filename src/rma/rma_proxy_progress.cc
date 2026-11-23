@@ -8,6 +8,7 @@
 #include "nccl.h"
 #include "checks.h"
 #include "compiler.h"
+#include "gdrwrap.h"
 #include "comm.h"
 #include "rma/rma.h"
 #include "rma/rma_proxy.h"
@@ -99,9 +100,9 @@ static ncclResult_t ncclRmaProxyPollNonPersistCompletion(ncclRma_t* ncclRma, str
          "Rank %d ncclRmaProxyPollNonPersistCompletion: peer=%d type=%d descSeq=%lu COMPLETED, updating doneSeq",
          ctx->comm->rank, peer, head->rmaDescType, head->opSeq);
 
-    // Update the doneSeq with RELEASE to ensure GPU sees it
-    // sync with the custreamWait acquire semantic
+    // Publish completion to the GPU stream wait; release atomics alone do not drain WC writes.
     COMPILER_ATOMIC_STORE(head->doneSeq, head->opSeq, std::memory_order_release);
+    if (ncclGdrNeedsStoreFence(head->doneSeqGdrHandle)) wc_store_fence();
     // Dequeue and free the completed Desc
     ncclIntruQueueDequeue(&ctx->inProgressQueues[peer]);
     NCCLCHECK(ncclRmaProxyDestroyDesc(ctx->comm, &head));
@@ -171,6 +172,7 @@ static ncclResult_t ncclRmaProxyFlushNicGpuPath(ncclRma_t* ncclRma, struct ncclR
 }
 
 // Poll persistent descriptors for a given peer (graph mode).
+// Fence readySeq resets before publishing doneSeq, then fence doneSeq for the GPU stream wait.
 static ncclResult_t ncclRmaProxyPollPersistDesc(ncclRma_t* ncclRma, struct ncclRmaProxyCtx* ctx, int peer) {
   struct ncclRmaProxyDesc* desc = ncclIntruQueueHead(&ctx->persistentQueues[peer]);
   while (desc != nullptr) {
@@ -190,6 +192,7 @@ static ncclResult_t ncclRmaProxyPollPersistDesc(ncclRma_t* ncclRma, struct ncclR
 
           NCCLCHECK(ncclRmaProxyIssuePutSignal(ncclRma, ctx, &desc->putSignal));
           COMPILER_ATOMIC_STORE(desc->readySeq, (uint64_t)0, std::memory_order_relaxed);
+          if (ncclGdrNeedsStoreFence(desc->readySeqGdrHandle)) wc_store_fence();
           desc->rmaDescState = ncclRmaDescStateInProgress;
           INFO(NCCL_COLL, "Rank %d ncclRmaProxyPollPersistDesc: peer=%d PutSignal issued", ctx->comm->rank, peer);
         }
@@ -198,6 +201,7 @@ static ncclResult_t ncclRmaProxyPollPersistDesc(ncclRma_t* ncclRma, struct ncclR
         NCCLCHECK(ncclRmaProxyTestPutSignal(ncclRma, ctx, &desc->putSignal, &done));
         if (done) {
           COMPILER_ATOMIC_STORE(desc->doneSeq, (uint64_t)1, std::memory_order_release);
+          if (ncclGdrNeedsStoreFence(desc->doneSeqGdrHandle)) wc_store_fence();
           desc->rmaDescState = ncclRmaDescStateReady;
           INFO(NCCL_COLL, "Rank %d ncclRmaProxyPollPersistDesc: peer=%d PutSignal completed, doneSeq set",
                ctx->comm->rank, peer);
@@ -215,6 +219,7 @@ static ncclResult_t ncclRmaProxyPollPersistDesc(ncclRma_t* ncclRma, struct ncclR
           NCCLCHECK(ncclRmaProxyProgressPutSignalGroup(ncclRma, ctx, &desc->putSignalGroup));
           if (desc->putSignalGroup.nIssued > 0) {
             COMPILER_ATOMIC_STORE(desc->readySeq, (uint64_t)0, std::memory_order_relaxed);
+            if (ncclGdrNeedsStoreFence(desc->readySeqGdrHandle)) wc_store_fence();
             desc->rmaDescState = ncclRmaDescStateInProgress;
             INFO(NCCL_COLL, "Rank %d ncclRmaProxyPollPersistDesc: peer=%d Group(nOps=%d) issued", ctx->comm->rank, peer,
                  desc->putSignalGroup.nOps);
@@ -224,6 +229,7 @@ static ncclResult_t ncclRmaProxyPollPersistDesc(ncclRma_t* ncclRma, struct ncclR
         NCCLCHECK(ncclRmaProxyProgressPutSignalGroup(ncclRma, ctx, &desc->putSignalGroup));
         if (desc->putSignalGroup.nCompleted == desc->putSignalGroup.nOps) {
           COMPILER_ATOMIC_STORE(desc->doneSeq, (uint64_t)1, std::memory_order_release);
+          if (ncclGdrNeedsStoreFence(desc->doneSeqGdrHandle)) wc_store_fence();
           desc->rmaDescState = ncclRmaDescStateReady;
           INFO(NCCL_COLL, "Rank %d ncclRmaProxyPollPersistDesc: peer=%d Group complete, doneSeq set", ctx->comm->rank,
                peer);
@@ -234,6 +240,7 @@ static ncclResult_t ncclRmaProxyPollPersistDesc(ncclRma_t* ncclRma, struct ncclR
         uint64_t readyVal = COMPILER_ATOMIC_LOAD(desc->readySeq, std::memory_order_acquire);
         if (readyVal == 1) {
           COMPILER_ATOMIC_STORE(desc->readySeq, (uint64_t)0, std::memory_order_relaxed);
+          if (ncclGdrNeedsStoreFence(desc->readySeqGdrHandle)) wc_store_fence();
           desc->rmaDescState = ncclRmaDescStateInProgress;
           INFO(NCCL_COLL, "Rank %d ncclRmaProxyPollPersistDesc: peer=%d WaitSignal ready, start polling signals",
                ctx->comm->rank, peer);
@@ -262,6 +269,7 @@ static ncclResult_t ncclRmaProxyPollPersistDesc(ncclRma_t* ncclRma, struct ncclR
           }
 
           COMPILER_ATOMIC_STORE(desc->doneSeq, (uint64_t)1, std::memory_order_release);
+          if (ncclGdrNeedsStoreFence(desc->doneSeqGdrHandle)) wc_store_fence();
           desc->rmaDescState = ncclRmaDescStateReady;
           INFO(NCCL_COLL, "Rank %d ncclRmaProxyPollPersistDesc: peer=%d WaitSignal all arrived, doneSeq set",
                ctx->comm->rank, peer);

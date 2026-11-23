@@ -133,7 +133,13 @@ typedef struct gdr_mem_desc {
   size_t gdrOffset;
   size_t gdrMapSize;
   gdr_mh_t gdrMh;
+  bool needsStoreFence;
 } gdr_mem_desc_t;
+
+static inline bool ncclGdrNeedsStoreFence(const void* gdrHandle) {
+  const auto* md = static_cast<const gdr_mem_desc_t*>(gdrHandle);
+  return md != nullptr && md->needsStoreFence;
+}
 
 static gdr_t ncclGdrInit() {
   int libMajor = 0, libMinor = 0, drvMajor = 0, drvMinor = 0;
@@ -269,6 +275,8 @@ static ncclResult_t ncclGdrCudaCalloc(T** ptr, T** devPtr, size_t nelem, void** 
   md->gdrMapSize = mapSize;
   md->gdrOffset = off+align;
   md->gdrMh = mh;
+  // Only a reported cached mapping can skip the fence. Legacy get_info may leave the type unknown.
+  md->needsStoreFence = info.mapping_type != GDR_MAPPING_TYPE_CACHING;
   if (manager) (void)COMPILER_ATOMIC_ADD_FETCH(&manager->gdrMappingCount, 1, std::memory_order_relaxed);
   *gdrHandle = md;
 

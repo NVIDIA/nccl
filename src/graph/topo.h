@@ -242,7 +242,7 @@ ncclResult_t ncclTopoProcessNet(ncclXml* xml, const char* dumpXmlFile, struct nc
 ncclResult_t ncclTopoGetXmlCpuArch(ncclXml* xml, int* cpuArch);
 ncclResult_t ncclTopoGetFusionEnv(int* mergeLevel, const char** forceMerge, int cudaCompCap, int cpuArch);
 
-// Owned subset of network properties that remains valid after the topology lock is released.
+// Owned plugin properties for a logical device or physical member.
 struct ncclTopoNetPropertiesSnapshot {
   bool propertiesValid;
   ncclNetVDeviceProps_t vProps;
@@ -251,14 +251,16 @@ struct ncclTopoNetPropertiesSnapshot {
   int16_t railId;
   int16_t planeId;
   ncclNetDeviceType netDeviceType;
+  int ptrSupport;
   char name[PATH_MAX];
   char pciPath[PATH_MAX];
 };
 
-// Caller keeps comm and its network plugin alive. When requireCommInitialized is true, the plugin is queried only
-// after communicator initialization succeeds. The caller owns *snapshots.
-ncclResult_t ncclTopoGetNetPropertiesSnapshot(struct ncclComm* comm, bool requireCommInitialized,
-                                              struct ncclTopoNetPropertiesSnapshot** snapshots, int* nSnapshots);
+// Caller keeps the initialized plugin alive and owns *snapshots.
+// Failed device queries leave propertiesValid false.
+ncclResult_t ncclTopoGetPluginPropertiesSnapshot(ncclResult_t (*devices)(int*),
+                                                 ncclResult_t (*getProperties)(int, ncclNetProperties_t*),
+                                                 struct ncclTopoNetPropertiesSnapshot** snapshots, int* nSnapshots);
 
 #define NCCL_TOPO_XML_MAX_NODES 256
 #define NCCL_GRAPH_XML_MAX_NODES 65536

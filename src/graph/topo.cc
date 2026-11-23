@@ -1937,44 +1937,33 @@ ncclResult_t ncclTopoGetMergePolicy(int* mergePolicy, int cudaCompCap, int cpuAr
 
 static std::mutex netMutex;
 
-ncclResult_t ncclTopoGetNetPropertiesSnapshot(struct ncclComm* comm, bool requireCommInitialized,
-                                              struct ncclTopoNetPropertiesSnapshot** snapshots, int* nSnapshots) {
-  ncclResult_t ret = ncclSuccess;
+ncclResult_t ncclTopoGetPluginPropertiesSnapshot(ncclResult_t (*devices)(int*),
+                                                 ncclResult_t (*getProperties)(int, ncclNetProperties_t*),
+                                                 struct ncclTopoNetPropertiesSnapshot** snapshots, int* nSnapshots) {
   int count = 0;
-
-  if (comm == nullptr || snapshots == nullptr || nSnapshots == nullptr) {
-    WARN("invalid arguments for network properties snapshot");
-    return ncclInvalidArgument;
-  }
+  if (snapshots == nullptr || nSnapshots == nullptr) return ncclInvalidArgument;
   *snapshots = nullptr;
   *nSnapshots = 0;
 
+  // Share the lock with topology's virtual-device creation.
   std::lock_guard<std::mutex> lock(netMutex);
-  if (requireCommInitialized) {
-    ncclResult_t initState = COMPILER_ATOMIC_LOAD(&comm->initState, std::memory_order_acquire);
-    if (initState != ncclSuccess) return initState;
-  }
-
-  ncclNet_t* net = comm->ncclNet;
-  if (net == nullptr) return ncclSuccess;
-  if (net->devices == nullptr || net->getProperties == nullptr) {
-    WARN("network plugin has invalid properties callbacks");
-    return ncclInvalidArgument;
-  }
-  NCCLCHECKGOTO(net->devices(&count), ret, exit);
+  if (devices == nullptr) return ncclInvalidArgument;
+  NCCLCHECK(devices(&count));
   if (count < 0) {
     WARN("network plugin returned invalid device count %d", count);
-    ret = ncclInternalError;
-    goto exit;
+    return ncclInternalError;
   }
-  if (count == 0) goto exit;
+  if (count == 0) return ncclSuccess;
+  if (getProperties == nullptr) return ncclInvalidArgument;
 
-  NCCLCHECKGOTO(ncclCalloc(snapshots, count), ret, exit);
-  for (int dev = 0; dev < count; dev++) {
-    struct ncclTopoNetPropertiesSnapshot* snapshot = *snapshots + dev;
+  NCCLCHECK(ncclCalloc(snapshots, count));
+  for (int pluginDev = 0; pluginDev < count; pluginDev++) {
+    struct ncclTopoNetPropertiesSnapshot* snapshot = *snapshots + pluginDev;
     ncclNetProperties_t properties = {};
+    properties.planeId = NCCL_NET_ID_UNDEF;
+    snapshot->planeId = NCCL_NET_ID_UNDEF;
 
-    if (net->getProperties(dev, &properties) != ncclSuccess) continue;
+    if (getProperties(pluginDev, &properties) != ncclSuccess) continue;
     snapshot->propertiesValid = true;
     snapshot->vProps = properties.vProps;
     snapshot->speed = properties.speed;
@@ -1982,6 +1971,7 @@ ncclResult_t ncclTopoGetNetPropertiesSnapshot(struct ncclComm* comm, bool requir
     snapshot->railId = properties.railId;
     snapshot->planeId = properties.planeId;
     snapshot->netDeviceType = properties.netDeviceType;
+    snapshot->ptrSupport = properties.ptrSupport;
     if (properties.name != nullptr) {
       int n = snprintf(snapshot->name, sizeof(snapshot->name), "%s", properties.name);
       if (n < 0 || (size_t)n >= sizeof(snapshot->name)) snapshot->name[0] = '\0';
@@ -1992,9 +1982,7 @@ ncclResult_t ncclTopoGetNetPropertiesSnapshot(struct ncclComm* comm, bool requir
     }
   }
   *nSnapshots = count;
-
-exit:
-  return ret;
+  return ncclSuccess;
 }
 
 ncclResult_t ncclTopoGetSystem(struct ncclComm* comm, struct ncclTopoSystem** system, const char* dumpXmlFile) {

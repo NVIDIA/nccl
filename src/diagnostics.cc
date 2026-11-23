@@ -76,6 +76,18 @@ int ncclDiagChildRun(const char* command, int timeoutSec, char* output, int outp
   return ncclDiagChildRunStream(command, timeoutSec, output, outputSize, nullptr, nullptr, outputTruncated);
 }
 
+ncclResult_t ncclDiagAllRanksReady(ncclComm* comm, bool* votes, bool localReady, bool* allReady) {
+  *allReady = false;
+  votes[comm->rank] = localReady;
+  ncclResult_t result = bootstrapAllGather(comm->bootstrap, votes, sizeof(*votes));
+  if (result != ncclSuccess) return result;
+  for (int rank = 0; rank < comm->nRanks; rank++) {
+    if (!votes[rank]) return ncclSuccess;
+  }
+  *allReady = true;
+  return ncclSuccess;
+}
+
 static ncclResult_t ncclDiagDetectTransportMask(struct ncclComm* comm, unsigned int* outUnionMask) {
   ncclResult_t ret = ncclSuccess;
   unsigned int* allPathMasks = nullptr;

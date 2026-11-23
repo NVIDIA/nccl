@@ -525,7 +525,7 @@ static void rasDiagnosticsPciSnapshotNet(struct ncclComm* comm, bool requireComm
   bool selectedNetDevice = false;
 
   snapshot->netState = RAS_DIAG_PCI_NET_UNAVAILABLE;
-  ret = ncclTopoGetNetPropertiesSnapshot(comm, requireCommInitialized, &rawProperties, &nProperties);
+  ret = rasDiagnosticsGetNetPropertiesSnapshot(comm, requireCommInitialized, &rawProperties, &nProperties);
   if (ret == ncclInProgress) {
     snapshot->netState = RAS_DIAG_PCI_NET_TOPOLOGY_NOT_READY;
     return;

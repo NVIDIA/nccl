@@ -16,22 +16,11 @@
 #include "comm.h"
 #include "compiler.h"
 #include "diagnostics_checks_common.h"
+#include "../diagnostics.h"
 #include "graph/topo.h"
 #include "ras_internal.h"
 #include "transport.h"
 #include "transport/net_ib/common.h"
-
-// Matches a known verbs plugin name (InfiniBand or RoCE) exactly or followed by a delimiter, rejecting
-// prefix-sharing names. Only these plugins name their devices the way sysfs does.
-static bool rasDiagnosticsNetPluginSupported(const char* name) {
-  static const char* const kPluginNames[] = {"IB", "IBext", "SPCX", "NCCL RDMA Plugin"};
-  if (name == nullptr) return false;
-  for (const char* plugin : kPluginNames) {
-    const size_t len = strlen(plugin);
-    if (strncmp(name, plugin, len) == 0 && (name[len] == '\0' || name[len] == '_' || name[len] == ' ')) return true;
-  }
-  return false;
-}
 
 void rasDiagnosticsCommSnapshotInit(struct rasDiagnosticsCommSnapshot* snapshot, const struct ncclComm* comm) {
   snapshot->rank.commId.commHash = comm->commHash;
@@ -47,7 +36,7 @@ void rasDiagnosticsCommSnapshotInit(struct rasDiagnosticsCommSnapshot* snapshot,
   snapshot->hostHash = comm->peerInfo[comm->rank].hostHash;
   const char* netPlugin = comm->ncclNet != nullptr ? comm->ncclNet->name : nullptr;
   snprintf(snapshot->netPlugin, sizeof(snapshot->netPlugin), "%s", netPlugin != nullptr ? netPlugin : "");
-  snapshot->netIbVerbs = rasDiagnosticsNetPluginSupported(netPlugin);
+  snapshot->netIbVerbs = ncclDiagNetIsIbPlugin(netPlugin);
   snapshot->netMergeByRail = false;
   snapshot->netProps = nullptr;
   snapshot->nNetProps = 0;
@@ -112,6 +101,28 @@ static bool rasDiagnosticsNetMergesByRail(struct ncclComm* comm) {
   return mergePolicy == NCCL_NET_MERGE_POLICY_RAIL;
 }
 
+ncclResult_t rasDiagnosticsGetNetPropertiesSnapshot(struct ncclComm* comm, bool requireCommInitialized,
+                                                    struct ncclTopoNetPropertiesSnapshot** snapshots, int* nSnapshots) {
+  if (comm == nullptr || snapshots == nullptr || nSnapshots == nullptr) {
+    WARN("invalid arguments for network properties snapshot");
+    return ncclInvalidArgument;
+  }
+  *snapshots = nullptr;
+  *nSnapshots = 0;
+
+  if (requireCommInitialized) {
+    ncclResult_t initState = COMPILER_ATOMIC_LOAD(&comm->initState, std::memory_order_acquire);
+    if (initState != ncclSuccess) return initState;
+  }
+  ncclNet_t* net = comm->ncclNet;
+  if (net == nullptr) return ncclSuccess;
+  if (net->devices == nullptr || net->getProperties == nullptr) {
+    WARN("network plugin has invalid properties callbacks");
+    return ncclInvalidArgument;
+  }
+  return ncclTopoGetPluginPropertiesSnapshot(net->devices, net->getProperties, snapshots, nSnapshots);
+}
+
 ncclResult_t rasDiagnosticsCollectCommSnapshots(const struct rasDiagnosticsContext* ctx, bool collectNetDevices,
                                                 struct rasDiagnosticsCommSnapshot** snapshots, int* nSnapshots) {
   ncclUniquePtr<struct rasDiagnosticsCommSnapshot> result;
@@ -130,11 +141,10 @@ ncclResult_t rasDiagnosticsCollectCommSnapshots(const struct rasDiagnosticsConte
     if (comm != nullptr && rasDiagnosticsCommMatchesContext(ctx, comm)) {
       struct rasDiagnosticsCommSnapshot* snapshot = result.get() + j++;
       rasDiagnosticsCommSnapshotInit(snapshot, comm);
-      // Unscoped (client-triggered) runs wait for the comm to finish initializing; a comm-scoped run
-      // is triggered by that comm's own initialization.
+      // Comm-scoped checks run during initialization; external requests require it to finish.
       if (collectNetDevices && snapshot->netIbVerbs) {
-        (void)ncclTopoGetNetPropertiesSnapshot(comm, /*requireCommInitialized=*/!ctx->hasCommFilter,
-                                               &snapshot->netProps, &snapshot->nNetProps);
+        (void)rasDiagnosticsGetNetPropertiesSnapshot(comm, /*requireCommInitialized=*/!ctx->hasCommFilter,
+                                                     &snapshot->netProps, &snapshot->nNetProps);
         if (comm->ncclNet == &ncclNetIb) rasDiagnosticsNetApplyLiveSpeed(snapshot);
         if (snapshot->nNetProps > 0) snapshot->netMergeByRail = rasDiagnosticsNetMergesByRail(comm);
       }

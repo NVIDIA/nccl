@@ -33,6 +33,12 @@ void rasDiagnosticsCommSnapshotInit(struct rasDiagnosticsCommSnapshot* snapshot,
 int rasDiagnosticsCommIdCompare(const struct rasCommId* id1, const struct rasCommId* id2);
 bool rasDiagnosticsCommMatchesContext(const struct rasDiagnosticsContext* ctx, const struct ncclComm* comm);
 size_t rasDiagnosticsLocalRecordStride(size_t checkDataSize);
+
+// Caller holds ncclCommsMutex and owns *snapshots.
+// Only the communicator's post-topology hook may bypass the initialization check.
+ncclResult_t rasDiagnosticsGetNetPropertiesSnapshot(struct ncclComm* comm, bool requireCommInitialized,
+                                                    struct ncclTopoNetPropertiesSnapshot** snapshots, int* nSnapshots);
+
 ncclResult_t rasDiagnosticsCollectCommSnapshots(const struct rasDiagnosticsContext* ctx, bool collectNetDevices,
                                                 struct rasDiagnosticsCommSnapshot** snapshots, int* nSnapshots);
 void rasDiagnosticsFreeCommSnapshots(struct rasDiagnosticsCommSnapshot* snapshots, int nSnapshots);

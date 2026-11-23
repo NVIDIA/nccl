@@ -123,56 +123,55 @@ each measurement connects to the server endpoint's host name, so host names must
 between the nodes of the communicator. See :doc:`networking_troubleshooting` for instructions on
 running the tool manually.
 
+The check uses NCCL's preferred local NET assignment for each rank.
+RMA/GIN endpoints outside the combined NET assignment on a host are reported as not covered.
+CollNet coverage reuses NET devices. Assumptions:
+
+* Processes on each host have the same ordered device inventory for each plugin.
+* Each exposed RDMA device has one verbs port, identified through sysfs. This concerns system
+  configuration; the underlying NIC may have multiple physical ports.
+* Merged devices have equal member counts across paired hosts. Matching positions in the
+  plugin's member lists identify the intended connections (subnet-aware routing is not supported).
+
 Nodes (ordered by their first rank) form a ring and are checked pairwise in exactly two phases:
 pairs starting at even positions run in phase 0 and pairs starting at odd positions in phase 1
 (on an odd ring the wrapping pair is skipped; its nodes are covered by their other neighbors).
-Within a pair, every device of the server node that the client node also has anchors one check
-against that same-named client device; when the selected NCCL topology enables cross-NIC
-communication (``NCCL_CROSS_NIC``), phase 0 instead checks against the client's next device after
-the anchor, wrapping around the client's device list (a single cross-device rotation). Ranks
-sharing a device are paired by occurrence -- the k-th such rank with the k-th on the paired
-node -- and measure the shared device concurrently, splitting its bandwidth; a single ``[INFO]``
-line from rank 0 notes when shared devices are present.
-Each rank tests only the first physical member of its first channel's selected logical device.
-For merged devices, rank 0 summarizes member counts and names the selected first member when
-both counts and names match across ranks.
-Every rank still runs at most one tool instance per phase, and within a phase all checks proceed
-in parallel. Nodes may differ in rank and device counts; a device without a same-named
-counterpart on the paired node anchors no check.
+Tests run in at most two sequential batches (one per phase), with tests within each batch running
+in parallel. Both batches are same-rail unless an active NCCL graph uses cross-NIC; then the second
+batch prefers one cross-rail rotation, falling back to same-rail for device groups with no cross-rail
+candidates. Same-rail tests require matching topology rails and planes; cross-rail tests require
+matching planes. Duplicate physical pairs run once per direction across
+ranks. Pairs that would reuse an endpoint are skipped; omitted same-rail tests are reported as incomplete
+coverage. Physical-plane conflicts are summarized without changing the pairing.
 
-Both phases measure from GPU memory, including DMA-BUF and Data Direct, when NCCL uses GPU Direct
-RDMA with the device and both endpoints and the installed tool support it, and from host memory
-otherwise. The tool runs with the ``NCCL_IB_SL``, ``NCCL_IB_TC``, ``NCCL_IB_GID_INDEX``,
+Each physical pair uses an assigned rank at each endpoint, preferring common CUDA with DMA-BUF,
+then CUDA, then host buffers, with Data Direct when supported. Equivalent ranks share tests in
+round-robin order across both batches. GPU tests use that rank's GPU; host tests inherit its CPU affinity.
+Matching RMA/GIN endpoints assigned to the same rank contribute settings without adding tests.
+The tool runs with the ``NCCL_IB_SL``, ``NCCL_IB_TC``, ``NCCL_IB_GID_INDEX``,
 ``NCCL_IB_PCI_RELAXED_ORDERING`` and ``NCCL_IB_OOO_RQ`` settings, and with the traffic class of the
 communicator when ``NCCL_IB_SL`` or ``NCCL_IB_TC`` is unset. With the internal IB network, unset
 settings follow NCCL's defaults and the GID index is the one NCCL selects.
-Successful runs are not reported individually. Rank 0 summarizes test failures and Data Direct
-fallbacks by affected rank count, even when no bandwidth measurement succeeds. Enable per-rank
-device details and per-pair failure and fallback details with
-``NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=DIAG``. Failure details include each endpoint's memory mode.
-When details are hidden, differing member counts, test failures or Data Direct fallbacks trigger
-one rerun hint per check.
-Each endpoint separately averages the successful same-NIC
-and cross-NIC measurements in which it participated; the per-rank averages are then shared across all
-ranks, and rank 0 prints the minimum, median, maximum and memory modes used for each mode (tagged
-``[OK]``, or ``[INFO]`` when there are outliers, mixed memory modes or incomplete tests) and
-emits an ``[INFO]``
-line for each rank deviating by more than 30 percent from that mode's median, in either direction
-(at most 8 such lines per mode; a final line reports the count of any further outliers).
-Ranks without a successful measurement
-in a mode are excluded from that comparison. Example output is shown below:
+Built-in RMA/GIN traffic-class selection also uses ``NCCL_GIN_IB_TC``.
+
+Rank 0 reports minimum, median, and maximum bandwidth across physical tests, separately for
+same-rail and sampled cross-rail coverage. Summaries include completed-test counts, memory modes,
+and deviations greater than 20 percent from the median. Up to eight outlier pairs per category
+are listed with their hosts, NICs, ranks, and bandwidth; any remaining outliers are counted.
+Incomplete coverage produces an ``[INFO]`` reason and retains successful measurements.
+For details, rerun with
+``NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=DIAG``. Example output is shown below:
 
 .. code::
 
-  node0:24563 NCCL DIAG [OK] net bw: 376.1/391.5/398.2 Gbit/s min/median/max same-nic bw (across 8 ranks, memory=cuda+dmabuf) in comm 0x7a3f9b2c41d05e88
-  node0:24563 NCCL DIAG [INFO] net bw: 265.1/391.5/398.0 Gbit/s min/median/max cross-nic bw (across 8 ranks, memory=cuda+dmabuf) in comm 0x7a3f9b2c41d05e88
-  node0:24563 NCCL DIAG [INFO] net bw: cross-nic rank 3 (node0): 265.1 Gbit/s, >30% off median 391.5 Gbit/s in comm 0x7a3f9b2c41d05e88
+  node0:24563 NCCL DIAG [OK] net bw: 376.1/391.5/398.2 Gbit/s min/median/max same-rail bw (8/8 physical tests, memory=cuda+dmabuf; no outliers) in comm 0x7a3f9b2c41d05e88
+  node0:24563 NCCL DIAG [INFO] net bw: incomplete coverage: physical tests failed: 1; for details, rerun with NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=DIAG in comm 0x7a3f9b2c41d05e88
+  node0:24563 NCCL DIAG [INFO] net bw: 376.1/391.5/398.2 Gbit/s min/median/max same-rail bw (7/8 physical tests, memory=cuda+dmabuf; incomplete coverage; no outliers) in comm 0x7a3f9b2c41d05e88
 
 Each measurement streams 1000 messages using NCCL's point-to-point network chunk size
-(``NCCL_P2P_NET_CHUNKSIZE``), adjusted for merged devices. A healthy link completes a measurement in well
-under a second; a severely degraded link runs into the per-tool timeout and is reported as
-``tool run timed out``.
-The check runs under a fixed overall time allocation, separate from the per-tool timeout that
+(``NCCL_P2P_NET_CHUNKSIZE``), adjusted for merged devices. Measurements exceeding the per-tool
+timeout are reported as ``tool run timed out``.
+The check defaults to a 20-second overall time allocation, separate from the per-tool timeout that
 guards each individual ``ib_write_bw`` run. When that time runs out, all nodes skip the remaining
-measurements together and a ``test unable to complete in allocated time`` line reports how many
-test phases completed.
+measurements together and report incomplete coverage. The deadline is checked before each batch;
+already-started tools finish under their own ten-second watchdog.

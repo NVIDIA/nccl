@@ -22,6 +22,25 @@ uint8_t rasProgressMonitorStateForQuery(ncclCounterMonitorState state, uint64_t 
   return ncclCounterWaitingFirstSample;
 }
 
+const char* rasProgressMonitorReason(uint8_t state) {
+  switch (state) {
+  case ncclCounterInitializing:
+    return "INITIALIZING";
+  case ncclCounterRunning:
+    return "NONE";
+  case ncclCounterInitFailed:
+    return "INIT_FAILED";
+  case ncclCounterWaitingFirstSample:
+    return "WAITING_FIRST_SAMPLE";
+  case ncclCounterSnapshotStale:
+    return "SNAPSHOT_EXPIRED";
+  case ncclCounterFirstSampleStale:
+    return "FIRST_SAMPLE_TIMEOUT";
+  default:
+    return "UNKNOWN_MONITOR_STATE";
+  }
+}
+
 static bool rasProgressSlotPending(const struct rasCollComms::comm::rank* rank, int slot) {
   if (rasProgressSlotActive(rank, slot)) return true;
   return rasProgressHostDeviceCountsComparable(rank, slot) &&

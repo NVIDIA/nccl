@@ -669,6 +669,8 @@ static inline uint64_t rasProgressAgeThresholdSec(int64_t sec) {
 uint8_t rasProgressMonitorStateForQuery(ncclCounterMonitorState state, uint64_t refreshed, uint64_t started,
                                         uint64_t now, uint64_t staleNs);
 
+const char* rasProgressMonitorReason(uint8_t state);
+
 // The rank has a fresh snapshot. Every other enabled rank is either stale or unavailable.
 static inline bool rasProgressSnapshotUsable(const struct rasCollComms::comm::rank* rank) {
   return rank->devCounterEnabled && rank->devCounterSnapshotFresh;
@@ -683,6 +685,11 @@ static inline bool rasProgressCounterStale(const struct rasCollComms::comm::rank
 // Counters are enabled, but setup has not succeeded or the first sample is still pending.
 static inline bool rasProgressCounterUnavailable(const struct rasCollComms::comm::rank* rank) {
   return rank->devCounterEnabled && !rasProgressSnapshotUsable(rank) && !rasProgressCounterStale(rank);
+}
+
+// The slot's completed count is fresh and covers all of this rank's work on the slot.
+static inline bool rasProgressSlotUsable(const struct rasCollComms::comm::rank* rank, int slot) {
+  return rasProgressSnapshotUsable(rank) && !(rank->uninstrumentedSlotMask & (1ULL << slot));
 }
 
 // Raw GPU active bit; callers check the snapshot and coverage first.

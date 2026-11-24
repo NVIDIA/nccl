@@ -76,7 +76,8 @@ We've got a job consisting of 32 GPUs (1 GPU per process) running on 4 nodes.
 The GPUs are split into 8 communicators, 1 GPU per node.  RAS attempts to make the summary output as short as possible
 by grouping together objects having the same size and other important properties.
 
-For jobs that are actively communicating during the RAS query, the following output can sometimes be observed:
+When GPU progress collection is disabled or unavailable, jobs that are actively communicating during the RAS query
+can sometimes show a host-counter mismatch:
 
 .. code::
 
@@ -112,7 +113,8 @@ RAS groups together the ranks with the same relevant property (the count of issu
 this case; starting with NCCL 2.26, this is broken down per collective operation type).  If a group constitutes an
 outlier, RAS prints additional information about each group member.  By default
 this is done if the group size is at most 25% of the total *and* the group has no more than 10 members; enabling verbose
-output relaxes this to under 50% of the total and lifts the group size limit.
+output relaxes this to under 50% of the total and lifts the group size limit.  With GPU progress counters enabled,
+each listed rank of a count mismatch also shows its GPU progress in parentheses (see :ref:`ras_gpu_progress`).
 
 The particular case above should not be a cause for concern, as long as the counts increase across repeated queries.
 NCCL collectives, being optimized for speed, can easily outpace the RAS collective queries, especially if the size of
@@ -206,6 +208,199 @@ will declare the process dead (permanently):
 
 RAS will simply stop attempting to communicate with such processes over the RAS network anymore, leaving it up to the
 user to determine if any additional action is warranted.
+
+.. _ras_gpu_progress:
+
+GPU Progress Diagnostics
+------------------------
+
+GPU progress counters extend status queries with completed-work counts, active operation types, and host-observed
+no-progress ages. They do not trace individual phases inside a kernel. Collection is disabled by default. To enable
+it, set ``NCCL_RAS_DEVICE_ENABLE=1`` in every application process before communicator initialization, with
+``NCCL_RAS_ENABLE=1`` (the RAS default). Exactly ``1`` enables collection; setting the variable only on the
+``ncclras`` client does not enable counters in an already-running application.
+
+.. code::
+
+  NCCL_RAS_ENABLE=1 NCCL_RAS_DEVICE_ENABLE=1 <application> [arguments]
+
+From another terminal, query the running job:
+
+.. code::
+
+  ncclras
+  ncclras -v
+
+These are status queries, separate from the ``-D`` readiness checks described in :ref:`ras_diagnostics` and the
+peer-event monitoring mode described below.
+
+No-Progress Threshold
+^^^^^^^^^^^^^^^^^^^^^
+
+``NCCL_RAS_AGE_THRESHOLD_SEC``, set on the application processes, is how long an operation type may go without
+progress before RAS reports a verdict on it. The default is 30 seconds; values of 0 or less use the default, and values
+above 65534 (about 18 hours) are capped at 65534. A rank's no-progress age only grows while it has work in flight, so
+an idle job is not reported as hung.
+
+If the counters cannot be set up, communicator initialization still succeeds: those ranks report
+``DEVICE_COUNTER_UNAVAILABLE``, and the host-side membership, count and error reporting stays available. Queries read
+the latest published counters and do not run anything on the GPU.
+
+Interpreting Results
+^^^^^^^^^^^^^^^^^^^^
+
+* ``STUCK``: all communicator ranks responded, all are active on the same operation type, and every rank's
+  no-progress age for that type exceeds the threshold.
+* ``BLOCKED``: responding ranks have a known mixture of active and inactive states for an operation type, and at
+  least one active rank exceeds the no-progress threshold. Inactive ranks are not necessarily the fault source.
+* ``MISMATCH``: communicator membership/lifecycle or operation counts differ. With fresh, fully covered GPU evidence,
+  a count mismatch requires at least one pending rank for that operation type to exceed the no-progress threshold.
+  If no rank is pending, as when only the root of a Reduce has fallen behind, the ranks that launched more must
+  instead have kept their completed counts unchanged for longer than the threshold.
+  When any responding rank lacks a fresh snapshot or coverage is incomplete, the original host-count mismatch
+  reporting is retained without this time gate. Membership/lifecycle mismatches are also not time-gated.
+* ``COUNTER_MIRROR_STALE``: the snapshot expired, or the first sample did not arrive in time. It is not proof of
+  a failed GPU or of the initiating bad rank; stale evidence is not used for GPU-derived verdicts.
+* ``DEVICE_COUNTER_UNAVAILABLE``: setup has not succeeded or the first sample is still pending within its waiting
+  window. This can coexist with a host-side ``MISMATCH``.
+
+GPU-derived verdicts use only ranks with fresh snapshots; ranks whose counters are stale, unavailable or disabled are
+treated like missing ranks. ``STUCK`` requires fresh snapshots from every communicator rank; ``MISMATCH`` and
+``BLOCKED`` may describe the fresh subset, which the detail output identifies as partial evidence. The detail output
+summarizes excluded ranks by reason and lists each one with its reason and snapshot age: by default inside a
+``MISMATCH`` or ``BLOCKED`` block whose GPU-derived details exclude them, and with ``-v`` also in a standalone
+``COUNTER_MIRROR_STALE`` block. If no rank has a fresh snapshot, there are no GPU-derived verdicts.
+The status ``RUNNING`` means that a communicator is initialized and not finalizing or aborted; it does not guarantee
+forward progress and can coexist with ``STUCK`` or ``BLOCKED`` in the ``Errors`` column.
+
+For example, consider four active AllReduce ranks with launched counts of 100, completed counts of 99, and
+no-progress ages of 40, 35, 42 and 45 seconds. With fresh snapshots and the default 30-second threshold, an
+illustrative response is:
+
+.. code::
+
+  Group     Comms     Nodes     Ranks     Ranks     Ranks    Status  Errors      No progress  Counter snapshot
+      #  in group  per comm  per node  per comm  in group
+      0         1         1         4         4         4   RUNNING  STUCK       45.0s
+
+  Warnings
+  ========
+
+  #0-0 (0000000000001234) STUCK: AllReduce; all 4 ranks active; no progress for 45.0s
+    Counters: launched=100, completed=99
+    Rank placement (1 node, 4 ranks):
+      rank=0 host=10.0.0.1 pid=10000 gpu=0
+      rank=1 host=10.0.0.1 pid=10001 gpu=1
+      rank=2 host=10.0.0.1 pid=10002 gpu=2
+      rank=3 host=10.0.0.1 pid=10003 gpu=3
+
+The summary's ``No progress`` column shows the maximum rank age for operation types with qualified progress
+verdicts in that communicator group, not a communicator-wide timer. The fresh-snapshot column is blank. If the ages
+were instead 40, 35, 2 and 45 seconds, with the same counts and active states, no progress verdict would qualify:
+the summary would show ``RUNNING`` / ``OK`` with a blank ``No progress`` column. ``OK`` means no reported condition
+was established by the query, not proof that the application is healthy.
+
+Default progress-detail selection uses ``STUCK > MISMATCH > BLOCKED``. The summary retains all detected conditions;
+membership/lifecycle and ungated host mismatches are not severity-filtered. Use ``-v`` to bypass severity filtering.
+There is no limit on the number of MISMATCH/STUCK detail blocks. Rank placement prints one line per rank when the
+group is expanded, and is bounded as follows:
+
+* Count MISMATCH lists the ranks of each count group that meets the outlier conditions above; its count
+  summaries are always retained.
+* STUCK/BLOCKED rank placement is expanded only for groups of at most 10 ranks, or 100 with ``-v``. These two
+  verdicts do not use the percentage-based outlier conditions. Larger groups retain the verdict and counter summary,
+  followed by a line stating that placement was omitted; per-rank locations remain available in the JSON output.
+
+Additional Status Examples
+^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+The following independent examples use illustrative identifiers and the default 30-second no-progress threshold.
+Unless stated otherwise, all ranks responded and GPU snapshots are fresh with complete counter coverage. They
+illustrate the classification and output, not confirmed hardware failures.
+
+Partial Activity: BLOCKED
+"""""""""""""""""""""""""
+
+Four ranks have each launched 100 AllReduce operations and completed 99. Ranks 0 and 1 are active, with no progress
+for 40 and 35 seconds; ranks 2 and 3 are not active and have only recently become pending. Counts agree across ranks,
+so this case produces ``BLOCKED`` without a count mismatch:
+
+.. code::
+
+  #0-0 (0000000000001235) BLOCKED: partial-active AllReduce (2 of 4 ranks active=1); no progress for 40.0s
+    2 of 4 ranks active on AllReduce: launched=100 completed=99
+    Inactive rank placement (1 node, 2 ranks):
+      rank=2 host=10.0.0.2 pid=10002 gpu=0
+      rank=3 host=10.0.0.2 pid=10003 gpu=1
+
+The placement identifies the inactive ranks, not necessarily the root cause. The active ranks may be waiting for
+them, but this output alone does not establish a dependency or explain why a rank has not become active.
+
+GPU Completion-Count Mismatch Across Nodes
+""""""""""""""""""""""""""""""""""""""""""
+
+All eight ranks have launched 100 AllReduce operations. Six completed all 100 and are inactive; ranks 1 and
+5 completed 99, remain active, and have made no observed progress for 40 and 42 seconds. The summary reports
+``MISMATCH,BLOCKED``. Default detail selection displays the MISMATCH block; ``-v`` also shows the BLOCKED detail:
+
+.. code::
+
+  #0-0 (0000000000001236) MISMATCH
+    Communicator ranks have different AllReduce completed operation counts
+    6 ranks have completed up to operation 100
+    2 ranks have completed up to operation 99
+    Rank 1 -- GPU 1 managed by process 10001 on node 10.0.0.1 (launched=100, pending=1, active=1, no progress=40.0s)
+    Rank 5 -- GPU 1 managed by process 10005 on node 10.0.0.2 (launched=100, pending=1, active=1, no progress=42.0s)
+
+Here the two lagging ranks are 25% of the communicator and pass the default outlier conditions. Rank numbers are
+communicator-local, while GPU numbers are local to the corresponding processes. If the difference were recent and
+no pending rank exceeded the age threshold, the GPU count difference alone would not qualify as a MISMATCH verdict.
+
+Unavailable Counters with a Host Mismatch
+"""""""""""""""""""""""""""""""""""""""""
+
+Suppose counter collection was requested, but the counters could not be set up on any of four ranks.
+The host counts are 100, 100, 100 and 99. The summary reports ``MISMATCH,DEVICE_COUNTER_UNAVAILABLE``, and the host
+count difference is still reported without a GPU no-progress age:
+
+.. code::
+
+  #0-0 (0000000000001237) MISMATCH
+    GPU progress evidence is unavailable; GPU-derived details are unknown
+    Device counters unavailable: 4/4 ranks (INIT_FAILED 4)
+    Communicator ranks have different AllReduce operation counts
+    3 ranks have launched up to operation 100
+    Rank 3 has launched up to operation 99 -- GPU 1 managed by process 10003 on node 10.0.0.2 (GPU progress unavailable)
+
+``INIT_FAILED`` covers any counter setup failure; consult NCCL logs for the underlying failure. This differs from
+intentionally disabled counters, which are not themselves reported as ``DEVICE_COUNTER_UNAVAILABLE``. Neither case
+prevents the original host-count mismatch reporting.
+
+A Stale Snapshot Is Not STUCK
+"""""""""""""""""""""""""""""
+
+Suppose every rank's last accepted counter sample is eight seconds old, and those samples show all four ranks active
+on AllReduce with 40 seconds of no progress. With the default five-second freshness limit, the old active bits,
+counts and ages cannot establish a verdict: the summary reports only ``COUNTER_MIRROR_STALE``, leaves
+``No progress`` blank, and shows the oldest snapshot age in ``Counter snapshot``. The detail block is printed only
+with ``-v``:
+
+.. code::
+
+  Group     Comms     Nodes     Ranks     Ranks     Ranks    Status  Errors      No progress  Counter snapshot
+      #  in group  per comm  per node  per comm  in group
+      0         1         1         4         4         4   RUNNING  COUNTER_MIRROR_STALE                stale 8.0s
+
+  #0-0 (0000000000001238) COUNTER_MIRROR_STALE
+    GPU counter snapshot stale: 4/4 ranks, max age 8.0s (SNAPSHOT_EXPIRED 4)
+    Excluded rank placement (1 node, 4 ranks):
+      rank=0 host=10.0.0.1 pid=10000 gpu=0: SNAPSHOT_EXPIRED, age 8.0s
+      rank=1 host=10.0.0.1 pid=10001 gpu=1: SNAPSHOT_EXPIRED, age 8.0s
+      rank=2 host=10.0.0.1 pid=10002 gpu=2: SNAPSHOT_EXPIRED, age 8.0s
+      rank=3 host=10.0.0.1 pid=10003 gpu=3: SNAPSHOT_EXPIRED, age 8.0s
+
+A stale snapshot does not identify a failed GPU; the sampler may have been delayed. If host counts also differ, a
+host MISMATCH can coexist with the stale-counter condition, and its detail block includes the stale summary line.
 
 .. _ras_json:
 

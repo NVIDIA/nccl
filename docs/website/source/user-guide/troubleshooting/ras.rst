@@ -230,6 +230,7 @@ From another terminal, query the running job:
 
   ncclras
   ncclras -v
+  ncclras -f json
 
 These are status queries, separate from the ``-D`` readiness checks described in :ref:`ras_diagnostics` and the
 peer-event monitoring mode described below.
@@ -297,8 +298,8 @@ illustrative response is:
 The summary's ``No progress`` column shows the maximum rank age for operation types with qualified progress
 verdicts in that communicator group, not a communicator-wide timer. The fresh-snapshot column is blank. If the ages
 were instead 40, 35, 2 and 45 seconds, with the same counts and active states, no progress verdict would qualify:
-the summary would show ``RUNNING`` / ``OK`` with a blank ``No progress`` column. ``OK`` means no reported condition
-was established by the query, not proof that the application is healthy.
+the summary would show ``RUNNING`` / ``OK`` with a blank ``No progress`` column. Per-rank JSON can still report the
+individual ages. ``OK`` means no reported condition was established by the query, not proof that the application is healthy.
 
 Default progress-detail selection uses ``STUCK > MISMATCH > BLOCKED``. The summary retains all detected conditions;
 membership/lifecycle and ungated host mismatches are not severity-filtered. Use ``-v`` to bypass severity filtering.
@@ -410,8 +411,8 @@ JSON Output
 Starting with NCCL 2.28.7, RAS can generate output in JSON format to support machine-parsable metrics collection.
 
 The ``ncclras`` binary gains an additional option ``-f`` followed by an argument: ``text`` or ``json``, with ``text``
-being the default.  The equivalent wire-level protocol command is ``SET FORMAT <format>``.  Sample output can be found
-below:
+being the default.  The equivalent wire-level protocol command is ``SET FORMAT <format>``.  The abbreviated example
+below shows the original status fields; GPU progress extensions are described after it:
 
 .. code::
 
@@ -472,9 +473,9 @@ below:
     }
   }
 
-As can be observed, the JSON output is considerably more verbose than the text one (which is optimized for human
-consumption).  It is essentially a dump of all raw data collected by RAS; the analysis and interpretation is left to the
-consumer.
+The JSON output is considerably more verbose than the text one, which is optimized for human consumption. Current
+status responses include the collected rank data and the same progress classification used by text output, without
+the human-oriented detail filtering or placement limits.
 
 Most of the fields should be fairly self-explanatory, with the possible exception of:
 
@@ -488,6 +489,45 @@ Most of the fields should be fairly self-explanatory, with the possible exceptio
 * ``unresponsive``: `true` if RAS was unable to reach the rank when collecting data -- this is the most common
   reason why a rank would be considered missing.  There are, however, corner cases during communicator initialization
   and termination when a process may be reachable but does not consider itself to be a member of a given communicator.
+
+GPU Progress Fields
+^^^^^^^^^^^^^^^^^^^
+
+Status JSON with these fields declares ``schema_version: 2``; the earlier output, without the fields and without
+``schema_version``, counts as version 1.  Version 2 preserves ``collective_counts`` for existing consumers.
+The progress fields correspond to :ref:`ras_gpu_progress`:
+
+* Per-communicator ``analysis`` includes ``errors``, time-qualified ``hang_verdicts``, affected operation-type lists
+  (such as ``stuck_slots`` and ``blocked_slots``), and ``complete_rank_set``. ``host_count_mismatch_slots`` lists the
+  operation types whose differing launched counts the text output reports: at once when GPU evidence is missing
+  (counters disabled, stale or unavailable on any rank, or operations outside the counters), and otherwise only once
+  pending work, or a leading rank's last completion when nothing is pending, is older than the age threshold.
+* Per-rank ``diagnostics`` includes ``counter_enabled``, ``counter_monitor.status`` and ``reason``, and
+  ``snapshot.fresh`` and ``age_ms``. ``fresh`` tells whether RAS used the rank's GPU evidence, with the freshness
+  limit of that job. ``age_ms`` is the time since the last sample was read or, if the first sample is late, since
+  monitor setup; it is ``null`` while ``counter_monitor.status`` is ``disabled`` or ``unavailable``.
+* ``diagnostics.slots`` contains ``launched``, ``completed``, ``active``, ``coverage``,
+  ``launched_device_comparable`` and ``no_progress_sec`` for each operation type with activity. An operation type that
+  is not listed has, while ``snapshot.fresh`` is ``true``, ``completed`` 0, ``active`` ``false`` and
+  ``no_progress_sec`` 0; with ``fresh`` ``false`` its GPU values are unknown. Only the operation types in
+  ``collective_counts`` have a host count: one of them missing from a non-null ``slots`` has ``launched`` 0, and
+  every other type always reports ``launched`` and ``launched_device_comparable`` as ``null``.
+  ``launched_device_comparable`` is
+  ``false`` when graph replays are missing from the host count or coverage is incomplete, and ``null`` while
+  ``fresh`` is ``false``; ``launched`` and ``completed`` must then not be subtracted to infer pending work.
+  ``age_ms`` and ``no_progress_sec`` are local host-observed durations in milliseconds and in whole seconds, not
+  timestamps to compare between hosts. ``slots`` is
+  ``null`` when ``counter_enabled`` is ``false``; the host counts remain in ``collective_counts``.
+* Unknown or unusable values are ``null``, not zero or ``false``. With incomplete coverage, a fresh ``active: true``
+  can remain valid while ``completed`` is ``null``; an absent active bit is then reported as ``null`` rather than
+  ``false``.
+* The top-level ``ras`` object adds ``age_threshold_sec`` and ``hang_severity``: the most severe verdict in any
+  communicator's ``hang_verdicts`` (``STUCK``, then ``MISMATCH``, then ``BLOCKED``), or ``NONE``. ``NONE`` does not
+  exclude other conditions in ``errors``, such as ``ERROR``, ``INCOMPLETE``, unavailable or stale counters, or a
+  membership/lifecycle or ungated host-count ``MISMATCH``. A communicator with no fresh snapshot on any rank (counters
+  disabled, stale or unavailable) has empty ``hang_verdicts``, and a host-count mismatch then appears only in
+  ``errors`` and ``host_count_mismatch_slots``; with counters disabled on every rank of the job, ``hang_severity`` is
+  ``NONE``.
 
 Monitoring Mode
 ---------------

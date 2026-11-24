@@ -80,6 +80,18 @@ typedef enum {
   RAS_ACE_DEVICE_COUNTER_UNAVAILABLE = 64 // setup failed or the first sample is pending
 } rasACError;
 
+// Names of the communicator errors, for both the text and the JSON output.  The order is part of the output format.
+static const struct {
+  unsigned int flag;
+  const char* name;
+} rasACErrorNames[] = {{RAS_ACE_INCOMPLETE, "INCOMPLETE"},
+                       {RAS_ACE_ERROR, "ERROR"},
+                       {RAS_ACE_MISMATCH, "MISMATCH"},
+                       {RAS_ACE_STUCK, "STUCK"},
+                       {RAS_ACE_BLOCKED, "BLOCKED"},
+                       {RAS_ACE_COUNTER_MIRROR_STALE, "COUNTER_MIRROR_STALE"},
+                       {RAS_ACE_DEVICE_COUNTER_UNAVAILABLE, "DEVICE_COUNTER_UNAVAILABLE"}};
+
 static void rasFormatACErrors(unsigned int errors, char* buf, size_t size) {
   if (size == 0) return;
   if (errors == RAS_ACE_OK) {
@@ -88,27 +100,16 @@ static void rasFormatACErrors(unsigned int errors, char* buf, size_t size) {
   }
   int pos = 0;
   buf[0] = '\0';
-#define RAS_APPEND_ERROR(flag, name) \
-  do { \
-    if (errors & (flag)) { \
-      int n = snprintf(buf + pos, size - pos, "%s%s", pos ? "," : "", name); \
-      if (n < 0) return; \
-      pos += n; \
-      if (pos >= (int)size) { \
-        buf[size - 1] = '\0'; \
-        return; \
-      } \
-    } \
-  } while (0)
-  // The order is part of the output format.
-  RAS_APPEND_ERROR(RAS_ACE_INCOMPLETE, "INCOMPLETE");
-  RAS_APPEND_ERROR(RAS_ACE_ERROR, "ERROR");
-  RAS_APPEND_ERROR(RAS_ACE_MISMATCH, "MISMATCH");
-  RAS_APPEND_ERROR(RAS_ACE_STUCK, "STUCK");
-  RAS_APPEND_ERROR(RAS_ACE_BLOCKED, "BLOCKED");
-  RAS_APPEND_ERROR(RAS_ACE_COUNTER_MIRROR_STALE, "COUNTER_MIRROR_STALE");
-  RAS_APPEND_ERROR(RAS_ACE_DEVICE_COUNTER_UNAVAILABLE, "DEVICE_COUNTER_UNAVAILABLE");
-#undef RAS_APPEND_ERROR
+  for (size_t i = 0; i < sizeof(rasACErrorNames) / sizeof(rasACErrorNames[0]); i++) {
+    if (!(errors & rasACErrorNames[i].flag)) continue;
+    int n = snprintf(buf + pos, size - pos, "%s%s", pos ? "," : "", rasACErrorNames[i].name);
+    if (n < 0) return;
+    pos += n;
+    if (pos >= (int)size) {
+      buf[size - 1] = '\0';
+      return;
+    }
+  }
 }
 
 // Auxiliary structure used when processing the results of the RAS_COLL_COMMS query.  For each communicator, caches
@@ -212,19 +213,18 @@ static bool rasCountIsOutlier(int count, bool verbose, int totalCount = -1);
 
 // CUDA version information - shared across functions.
 static void rasDumpCommsToJSON(struct rasClient* client, struct rasCollComms* commsData, struct rasCollective* coll,
-                               const int* peerIdxConv);
+                               const int* peerIdxConv, const struct rasAuxComm* auxComms, uint32_t severityMask);
 static void jsonWriteHeader(const char* ncclVersion, int cudaRuntime, int cudaDriver, const char* timestamp,
                             int commsCount);
 static void jsonStartCommunicator(unsigned long commHash, unsigned long hostHash, unsigned long pidHash, int commSize,
                                   int ranksCount, int missingCount, bool firstComm);
-static void jsonWriteRankData(int rank, const char* host, int pid, int cudaDev, int nvmlDev, int initState,
-                              int asyncError, bool finalizeCalled, bool destroyFlag, bool abortFlag,
-                              const unsigned long* collCounts, bool firstRank);
+static void jsonWriteAnalysis(const struct rasAuxComm* auxComm);
+static void jsonWriteRankData(const struct rasCollComms::comm::rank* rank, const char* host, int pid, bool firstRank);
 static void jsonStartMissingRanks();
 static void jsonWriteMissingRank(int rank, const char* host, int pid, int cudaDev, int nvmlDev, bool unresponsive,
                                  bool dead, bool firstMissing);
 static void jsonEndCommunicator();
-static void jsonWriteFooter(double collectionTime, int timeoutsCount);
+static void jsonWriteFooter(double collectionTime, int timeoutsCount, uint32_t severityMask);
 
 static bool rasPeersOnSameNode(int peerIdx1, int peerIdx2) {
   if (peerIdx1 < 0 || peerIdx2 < 0) return peerIdx1 < 0 && peerIdx2 < 0;
@@ -356,8 +356,9 @@ static void rasOutBoundedRankPlacement(const char* label, struct rasAuxCommRank*
     rasOutRankPlacement(label, ranks, nRanks, peerIdxConv, showSnapshotState);
   } else
     rasOutAppend("  %s omitted (%d ranks; %s)\n", label, nRanks,
-                 verbose ? "too many to list" :
-                           "use -v for up to " STR(RAS_CLIENT_VERBOSE_COUNTER_DETAIL_THRESHOLD) " ranks");
+                 verbose ?
+                   "see JSON output for all ranks" :
+                   "use -v for up to " STR(RAS_CLIENT_VERBOSE_COUNTER_DETAIL_THRESHOLD) " ranks, or JSON output");
 }
 
 // Print partial membership and counter availability; with listExcluded, also place ranks without
@@ -1608,20 +1609,8 @@ static ncclResult_t rasClientRunComms(struct rasClient* client) {
                                                                sizeof(*coll->peers), ncclSocketsCompare) -
                              coll->peers;
 
-  // Check output format and call appropriate dump function for JSON.
-  if (client->outputFormat == RAS_OUTPUT_JSON) {
-    rasDumpCommsToJSON(client, commsData, coll, peerIdxConv);
-    msgLen = rasOutLength();
-    NCCLCHECKGOTO(rasClientAllocMsg(&msg, msgLen), ret, fail);
-    rasOutExtract(msg);
-    rasClientEnqueueMsg(client, msg, msgLen);
-    msg = nullptr;
-    client->status = RAS_CLIENT_FINISHED;
-    goto exit;
-  }
-
-  // Default TEXT format continues below.
-  rasOutAppend(" (%.3fs)\n=============\n\n", (double)(clockNano() - coll->startTime) / CLOCK_UNITS_PER_SEC);
+  if (client->outputFormat == RAS_OUTPUT_TEXT)
+    rasOutAppend(" (%.3fs)\n=============\n\n", (double)(clockNano() - coll->startTime) / CLOCK_UNITS_PER_SEC);
 
   // Fill in the remaining fields of auxComm's.
   for (int commIdx = 0; commIdx < commsData->nComms; commIdx++) {
@@ -1777,6 +1766,18 @@ static ncclResult_t rasClientRunComms(struct rasClient* client) {
     if (anyStuck) severityMask = RAS_ACE_STUCK;
     else if (anyMismatch) severityMask = RAS_ACE_MISMATCH;
     else if (anyBlocked) severityMask = RAS_ACE_BLOCKED;
+  }
+
+  // JSON needs only the classification above, not the text grouping and details below.
+  if (client->outputFormat == RAS_OUTPUT_JSON) {
+    rasDumpCommsToJSON(client, commsData, coll, peerIdxConv, auxComms, severityMask);
+    msgLen = rasOutLength();
+    NCCLCHECKGOTO(rasClientAllocMsg(&msg, msgLen), ret, fail);
+    rasOutExtract(msg);
+    rasClientEnqueueMsg(client, msg, msgLen);
+    msg = nullptr;
+    client->status = RAS_CLIENT_FINISHED;
+    goto exit;
   }
 
   // Sort it by size/nNodes/status/errors/missing ranks.
@@ -2601,6 +2602,7 @@ static int rasAuxCommRanksValueCompare(const void* p1, const void* p2) {
 static void jsonWriteHeader(const char* ncclVersion, int cudaRuntime, int cudaDriver, const char* timestamp,
                             int commsCount) {
   rasOutAppend("{\n");
+  rasOutAppend("  \"schema_version\": 2,\n");
   rasOutAppend("  \"nccl_version\": \"%s\",\n", ncclVersion);
   rasOutAppend("  \"cuda_runtime_version\": %d,\n", cudaRuntime);
   rasOutAppend("  \"cuda_driver_version\": %d,\n", cudaDriver);
@@ -2619,37 +2621,141 @@ static void jsonStartCommunicator(unsigned long commHash, unsigned long hostHash
   rasOutAppend("      \"size\": %d,\n", commSize);
   rasOutAppend("      \"ranks_count\": %d,\n", ranksCount);
   rasOutAppend("      \"missing_ranks_count\": %d,\n", missingCount);
-  rasOutAppend("      \"ranks\": [\n");
 }
 
-// Writes detailed rank information including status and collective operation counts.
-static void jsonWriteRankData(int rank, const char* host, int pid, int cudaDev, int nvmlDev, int initState,
-                              int asyncError, bool finalizeCalled, bool destroyFlag, bool abortFlag,
-                              const unsigned long* collCounts, bool firstRank) {
+static void jsonWriteSlotMask(uint64_t mask) {
+  bool first = true;
+  rasOutAppend("[");
+  for (int slot = 0; slot < NCCL_NUM_PROGRESS_COUNTERS; slot++) {
+    if (!(mask & (1ULL << slot))) continue;
+    rasOutAppend("%s\"%s\"", first ? "" : ", ", rasProgressSlotName(slot));
+    first = false;
+  }
+  rasOutAppend("]");
+}
+
+static void jsonWriteErrors(unsigned int errors) {
+  bool first = true;
+  rasOutAppend("[");
+  for (size_t i = 0; i < sizeof(rasACErrorNames) / sizeof(rasACErrorNames[0]); i++) {
+    if (!(errors & rasACErrorNames[i].flag)) continue;
+    rasOutAppend("%s\"%s\"", first ? "" : ", ", rasACErrorNames[i].name);
+    first = false;
+  }
+  rasOutAppend("]");
+}
+
+static void jsonWriteAnalysis(const struct rasAuxComm* auxComm) {
+  const struct rasCollComms::comm* comm = auxComm->comm;
+
+  rasOutAppend("      \"analysis\": {\n");
+  rasOutAppend("        \"errors\": ");
+  jsonWriteErrors(auxComm->errors);
+  rasOutAppend(",\n        \"hang_verdicts\": ");
+  jsonWriteErrors(auxComm->hangErrors);
+  rasOutAppend(",\n        \"host_count_mismatch_slots\": ");
+  jsonWriteSlotMask(auxComm->progress.ungatedHostMismatchMask | auxComm->progress.qualifiedHostMismatchMask);
+  rasOutAppend(",\n        \"qualified_counter_mismatch_slots\": ");
+  jsonWriteSlotMask(auxComm->progress.qualifiedCounterMismatchMask);
+  rasOutAppend(",\n        \"stuck_slots\": ");
+  jsonWriteSlotMask(auxComm->progress.stuckSlotMask);
+  rasOutAppend(",\n        \"blocked_slots\": ");
+  jsonWriteSlotMask(auxComm->progress.blockedSlotMask);
+  rasOutAppend(",\n        \"complete_rank_set\": %s\n",
+               comm->nMissingRanks == 0 && comm->nRanks == comm->commNRanks ? "true" : "false");
+  rasOutAppend("      },\n");
+}
+
+// Writes the raw rank snapshot used by the analysis above.
+static void jsonWriteRankData(const struct rasCollComms::comm::rank* rank, const char* host, int pid, bool firstRank) {
   if (!firstRank) rasOutAppend(",\n");
   rasOutAppend("        {\n");
-  rasOutAppend("          \"rank\": %d,\n", rank);
+  rasOutAppend("          \"rank\": %d,\n", rank->commRank);
   rasOutAppend("          \"host\": \"%s\",\n", host);
   rasOutAppend("          \"pid\": %d,\n", pid);
-  rasOutAppend("          \"cuda_dev\": %d,\n", cudaDev);
-  rasOutAppend("          \"nvml_dev\": %d,\n", nvmlDev);
+  rasOutAppend("          \"cuda_dev\": %d,\n", rank->cudaDev);
+  rasOutAppend("          \"nvml_dev\": %d,\n", rank->nvmlDev);
 
   // Status object.
   rasOutAppend("          \"status\": {\n");
-  rasOutAppend("            \"init_state\": %d,\n", initState);
-  rasOutAppend("            \"async_error\": %d,\n", asyncError);
-  rasOutAppend("            \"finalize_called\": %s,\n", finalizeCalled ? "true" : "false");
-  rasOutAppend("            \"destroy_flag\": %s,\n", destroyFlag ? "true" : "false");
-  rasOutAppend("            \"abort_flag\": %s\n", abortFlag ? "true" : "false");
+  rasOutAppend("            \"init_state\": %d,\n", rank->status.initState);
+  rasOutAppend("            \"async_error\": %d,\n", rank->status.asyncError);
+  rasOutAppend("            \"finalize_called\": %s,\n", rank->status.finalizeCalled ? "true" : "false");
+  rasOutAppend("            \"destroy_flag\": %s,\n", rank->status.destroyFlag ? "true" : "false");
+  rasOutAppend("            \"abort_flag\": %s\n", rank->status.abortFlag ? "true" : "false");
   rasOutAppend("          },\n");
 
-  // Collective counts object.
+  // Preserve collective_counts for existing consumers.
   rasOutAppend("          \"collective_counts\": {\n");
   for (int op = 0; op < NCCL_NUM_FUNCTIONS; op++) {
-    rasOutAppend("            \"%s\": %lu", ncclFuncToString((ncclFunc_t)op), collCounts[op]);
+    rasOutAppend("            \"%s\": %llu", ncclFuncToString((ncclFunc_t)op),
+                 (unsigned long long)rank->enqueuedCollOpCounts[op]);
     if (op < NCCL_NUM_FUNCTIONS - 1) rasOutAppend(",");
     rasOutAppend("\n");
   }
+  rasOutAppend("          },\n");
+
+  rasOutAppend("          \"diagnostics\": {\n");
+  rasOutAppend("            \"counter_enabled\": %s,\n", rank->devCounterEnabled ? "true" : "false");
+  rasOutAppend("            \"counter_monitor\": {\"status\": \"%s\", \"reason\": ", rasProgressCounterStatus(rank));
+  if (rank->devCounterEnabled) rasOutAppend("\"%s\"},\n", rasProgressMonitorReason(rank->devCounterMonitorState));
+  else rasOutAppend("null},\n");
+  rasOutAppend("            \"snapshot\": {\n");
+  rasOutAppend("              \"fresh\": %s,\n", rank->devCounterSnapshotFresh ? "true" : "false");
+  // A fresh or stale snapshot has an age; a stale first sample counts it from monitor setup.
+  if (rank->devCounterSnapshotFresh || rasProgressCounterStale(rank))
+    rasOutAppend("              \"age_ms\": %u\n", rank->devCounterSnapshotAgeMs);
+  else rasOutAppend("              \"age_ms\": null\n");
+  rasOutAppend("            },\n");
+  // Without counters there is no per-slot data; the host counts are in collective_counts.
+  if (!rank->devCounterEnabled) {
+    rasOutAppend("            \"slots\": null\n");
+    rasOutAppend("          }\n");
+    rasOutAppend("        }");
+    return;
+  }
+  // Slots without activity are left out.
+  rasOutAppend("            \"slots\": {");
+  bool firstSlot = true;
+  for (int slot = 0; slot < NCCL_NUM_PROGRESS_COUNTERS; slot++) {
+    bool slotUsable = rasProgressSlotUsable(rank, slot);
+    bool activityUsable = rasProgressSlotActivityUsable(rank, slot);
+    bool uninstrumented = rank->uninstrumentedSlotMask & (1ULL << slot);
+    if (!(slot < NCCL_NUM_FUNCTIONS && rank->enqueuedCollOpCounts[slot] != 0) && !uninstrumented &&
+        !(slotUsable && rank->completedOpCounts[slot] != 0) &&
+        !(activityUsable && (rasProgressSlotActive(rank, slot) || rank->noProgressSecAgo[slot] != 0)))
+      continue;
+    const char* coverage = !rasProgressSnapshotUsable(rank) ? "snapshot_unavailable" :
+                           uninstrumented                   ? "uninstrumented_path" :
+                                                              "available";
+    rasOutAppend("%s\n              \"%s\": {\n", firstSlot ? "" : ",", rasProgressSlotName(slot));
+    firstSlot = false;
+    if (slot < NCCL_NUM_FUNCTIONS) {
+      rasOutAppend("                \"launched\": %llu,\n", (unsigned long long)rank->enqueuedCollOpCounts[slot]);
+      rasOutAppend("                \"launched_device_comparable\": %s,\n",
+                   !rasProgressSnapshotUsable(rank)                  ? "null" :
+                   rasProgressHostDeviceCountsComparable(rank, slot) ? "true" :
+                                                                       "false");
+    } else {
+      rasOutAppend("                \"launched\": null,\n");
+      rasOutAppend("                \"launched_device_comparable\": null,\n");
+    }
+    rasOutAppend("                \"coverage\": \"%s\",\n", coverage);
+    if (slotUsable) {
+      rasOutAppend("                \"completed\": %llu,\n", (unsigned long long)rank->completedOpCounts[slot]);
+    } else {
+      rasOutAppend("                \"completed\": null,\n");
+    }
+    if (activityUsable) {
+      rasOutAppend("                \"active\": %s,\n", rasProgressSlotActive(rank, slot) ? "true" : "false");
+    } else {
+      rasOutAppend("                \"active\": null,\n");
+    }
+    if (activityUsable) rasOutAppend("                \"no_progress_sec\": %d\n", rank->noProgressSecAgo[slot]);
+    else rasOutAppend("                \"no_progress_sec\": null\n");
+    rasOutAppend("              }");
+  }
+  rasOutAppend("%s}\n", firstSlot ? "" : "\n            ");
   rasOutAppend("          }\n");
   rasOutAppend("        }");
 }
@@ -2687,10 +2793,20 @@ static void jsonEndCommunicator() {
   rasOutAppend("    }");
 }
 
+static const char* jsonSeverityName(uint32_t severityMask) {
+  if (severityMask == RAS_ACE_STUCK) return "STUCK";
+  if (severityMask == RAS_ACE_MISMATCH) return "MISMATCH";
+  if (severityMask == RAS_ACE_BLOCKED) return "BLOCKED";
+  // NONE means no hang verdict; ERROR, INCOMPLETE or stale counters may still exist.
+  return "NONE";
+}
+
 // Writes the JSON document footer with RAS metadata and closes the document.
-static void jsonWriteFooter(double collectionTime, int timeoutsCount) {
+static void jsonWriteFooter(double collectionTime, int timeoutsCount, uint32_t severityMask) {
   rasOutAppend("\n  ],\n");
   rasOutAppend("  \"ras\": {\n");
+  rasOutAppend("    \"age_threshold_sec\": %" PRIu64 ",\n", rasAgeThresholdSec());
+  rasOutAppend("    \"hang_severity\": \"%s\",\n", jsonSeverityName(severityMask));
   rasOutAppend("    \"collection_time_sec\": %.3f,\n", collectionTime);
   rasOutAppend("    \"timeouts_count\": %d\n", timeoutsCount);
   rasOutAppend("  }\n");
@@ -2775,7 +2891,7 @@ const char* ncclSocketToHost(const union ncclSocketAddress* addr, char* buf, siz
 
 // Dump communicator data to JSON format - build JSON in output buffer.
 static void rasDumpCommsToJSON(struct rasClient* client, struct rasCollComms* commsData, struct rasCollective* coll,
-                               const int* peerIdxConv) {
+                               const int* peerIdxConv, const struct rasAuxComm* auxComms, uint32_t severityMask) {
   char hostBuf[256], timeBuf[64];
 
   time_t timestampSec = time(NULL);
@@ -2787,12 +2903,13 @@ static void rasDumpCommsToJSON(struct rasClient* client, struct rasCollComms* co
   jsonWriteHeader(STR(NCCL_MAJOR) "." STR(NCCL_MINOR) "." STR(NCCL_PATCH) NCCL_SUFFIX, cudaRuntimeVersion,
                                                               cudaDriverVersion, timeBuf, commsData->nComms);
 
-  struct rasCollComms::comm* comm = commsData->comms;
-
   // Iterate through communicators.
   for (int commIdx = 0; commIdx < commsData->nComms; commIdx++) {
+    struct rasCollComms::comm* comm = auxComms[commIdx].comm;
     jsonStartCommunicator(comm->commId.commHash, comm->commId.hostHash, comm->commId.pidHash, comm->commNRanks,
                           comm->nRanks, comm->nMissingRanks, (commIdx == 0));
+    jsonWriteAnalysis(auxComms + commIdx);
+    rasOutAppend("      \"ranks\": [\n");
 
     // Add each rank.
     for (int rankIdx = 0; rankIdx < comm->nRanks; rankIdx++) {
@@ -2807,9 +2924,7 @@ static void rasDumpCommsToJSON(struct rasClient* client, struct rasCollComms* co
         pid = rasPeers[rasPeerIdx].pid;
       }
 
-      jsonWriteRankData(rank->commRank, host, pid, rank->cudaDev, rank->nvmlDev, rank->status.initState,
-                        rank->status.asyncError, rank->status.finalizeCalled, rank->status.destroyFlag,
-                        rank->status.abortFlag, rank->enqueuedCollOpCounts, (rankIdx == 0));
+      jsonWriteRankData(rank, host, pid, rankIdx == 0);
     }
 
     // Start missing ranks section.
@@ -2837,14 +2952,10 @@ static void rasDumpCommsToJSON(struct rasClient* client, struct rasCollComms* co
     }
 
     jsonEndCommunicator();
-
-    // Move to the next communicator.
-    comm = (struct rasCollComms::comm*)(((char*)(comm + 1)) + comm->nRanks * sizeof(*comm->ranks) +
-                                        comm->nMissingRanks * sizeof(struct rasCollCommsMissingRank));
   }
 
   // Write JSON footer with RAS metadata.
-  jsonWriteFooter((double)(clockNano() - coll->startTime) / CLOCK_UNITS_PER_SEC, coll->nLegTimeouts);
+  jsonWriteFooter((double)(clockNano() - coll->startTime) / CLOCK_UNITS_PER_SEC, coll->nLegTimeouts, severityMask);
 }
 
 // Determines if the given count constitutes an outlier.

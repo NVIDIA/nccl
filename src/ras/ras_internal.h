@@ -687,6 +687,13 @@ static inline bool rasProgressCounterUnavailable(const struct rasCollComms::comm
   return rank->devCounterEnabled && !rasProgressSnapshotUsable(rank) && !rasProgressCounterStale(rank);
 }
 
+static inline const char* rasProgressCounterStatus(const struct rasCollComms::comm::rank* rank) {
+  return !rank->devCounterEnabled        ? "disabled" :
+         rasProgressSnapshotUsable(rank) ? "available" :
+         rasProgressCounterStale(rank)   ? "stale" :
+                                           "unavailable";
+}
+
 // The slot's completed count is fresh and covers all of this rank's work on the slot.
 static inline bool rasProgressSlotUsable(const struct rasCollComms::comm::rank* rank, int slot) {
   return rasProgressSnapshotUsable(rank) && !(rank->uninstrumentedSlotMask & (1ULL << slot));

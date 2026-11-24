@@ -6,6 +6,7 @@ dist/
 # Cython compiled outputs
 nccl/**/*.cpp
 nccl/**/*.so
+nccl/**/*.pyd
 
 __pycache__
 

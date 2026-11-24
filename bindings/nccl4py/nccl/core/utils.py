@@ -12,17 +12,32 @@ initialization, and error string utilities for NCCL operations.
 from __future__ import annotations
 
 import mmap
+import os
 import re
+import sys
 from dataclasses import dataclass
 from functools import cache, wraps
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as _np
-from cuda.pathfinder import load_nvidia_dynamic_lib
 from packaging.version import Version
 
 from nccl.bindings import nccl as _nccl_bindings
 from nccl.core._version import __version__
+
+if sys.platform == "win32":
+    def load_nvidia_dynamic_lib(libname: str) -> SimpleNamespace:
+        nccl_home = os.environ.get("NCCL_HOME")
+        if nccl_home:
+            for name in ("nccl.dll", "nccl64_2.dll"):
+                path = os.path.join(nccl_home, "bin", name)
+                if os.path.isfile(path):
+                    return SimpleNamespace(abs_path=path)
+        return SimpleNamespace(abs_path=None)
+
+else:
+    from cuda.pathfinder import load_nvidia_dynamic_lib
 
 __all__ = [
     "LibraryInfo",

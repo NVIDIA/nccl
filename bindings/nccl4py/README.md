@@ -6,9 +6,19 @@ It supports multi-GPU and multi-node communication from Python.
 
 ## Installation
 
-nccl4py supports Linux and Python 3.10 or later. Running NCCL operations
-requires a supported NVIDIA GPU and compatible NVIDIA driver. Choose the extra
-matching the CUDA major version of the other CUDA packages in your environment:
+nccl4py requires Python 3.10+.
+
+### Support matrix
+
+| Platform                       | `cu12` | `cu13` |
+| ------------------------------ | :----: | :----: |
+| Linux x86_64                   |  Yes   |  Yes   |
+| Linux aarch64                  |  Yes   |  Yes   |
+| Windows x86_64 (experimental)  |  Yes   |  Yes   |
+| Windows ARM64 (experimental)   |   No   |  Yes   |
+
+Windows support is experimental. On Windows the extras do not install the NCCL
+runtime; set `NCCL_HOME` so that `%NCCL_HOME%\bin` contains `nccl.dll`.
 
 ```bash
 python -m pip install "nccl4py[cu12]"
@@ -66,13 +76,9 @@ Building the extension modules requires:
 - Python 3.10 or later
 - a C++ compiler
 - CUDA Toolkit 12.x or 13.x, including its headers
-- `CUDA_HOME` pointing to that CUDA Toolkit
-
-Set `CUDA_HOME` to the CUDA Toolkit used for the build. For example:
-
-```bash
-export CUDA_HOME=/usr/local/cuda
-```
+- `CUDA_HOME` or `CUDA_PATH` pointing at that CUDA Toolkit (`include/` must exist).
+  If both are set, `CUDA_HOME` takes precedence.
+  
 
 ### Development with the Makefile
 

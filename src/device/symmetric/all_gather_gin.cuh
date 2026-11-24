@@ -44,6 +44,7 @@ __device__ __forceinline__ void ncclSymkRun_AllGather_RailRing_LsaSTMC(struct nc
 
     if (threadIdx.x < ringThreads) {
       ncclCoopWarpSpan warps(0, 1, 0);
+      uint64_t selfChunks = 0;
       for (int step = 0; step < rail.nRanks - 1; step++) {
         int dataPeer = (rail.rank - step + rail.nRanks) % rail.nRanks;
         int dgrank = ncclTeamRankToWorld(handler.comm, rail, dataPeer);
@@ -56,6 +57,7 @@ __device__ __forceinline__ void ncclSymkRun_AllGather_RailRing_LsaSTMC(struct nc
             gin.put(rail, nextPeer, output + dgrank * nAllElts + offset, input + offset, chunkElts,
                     ncclGin_SignalInc{railSignals + rail.rank}, ncclGin_None{}, warps);
             advanceOffset(chunkElts, offset, remainingElts);
+            selfChunks++;
           }
         } else {
           while (remainingElts) {
@@ -70,6 +72,8 @@ __device__ __forceinline__ void ncclSymkRun_AllGather_RailRing_LsaSTMC(struct nc
           }
         }
       }
+      // Adding self chunks to prevent forwarding stale data in multi-work launch
+      localSignalValue += selfChunks;
       // This ring sends only to nextPeer; retain completion for all of those puts.
       ncclGinRequest_t request;
       gin.flushAsync(rail, nextPeer, &request, warps);

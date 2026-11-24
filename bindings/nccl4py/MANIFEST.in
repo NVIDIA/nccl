@@ -16,4 +16,4 @@ exclude uv.lock
 global-exclude .gitignore .gitattributes *.py[cod]
 
 # Exclude generated Cython build outputs
-recursive-exclude nccl/bindings *.so *.cpp *.c
+recursive-exclude nccl/bindings *.so *.pyd *.cpp *.c

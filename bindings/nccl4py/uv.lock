@@ -376,12 +376,12 @@ dependencies = [
 cu12 = [
     { name = "cuda-bindings", version = "12.9.7", source = { registry = "https://pypi.org/simple" } },
     { name = "nvidia-cutlass-dsl" },
-    { name = "nvidia-nccl-cu12" },
+    { name = "nvidia-nccl-cu12", marker = "sys_platform == 'linux'" },
 ]
 cu13 = [
     { name = "cuda-bindings", version = "13.2.0", source = { registry = "https://pypi.org/simple" } },
     { name = "nvidia-cutlass-dsl", extra = ["cu13"], marker = "extra == 'extra-7-nccl4py-cu13'" },
-    { name = "nvidia-nccl-cu13" },
+    { name = "nvidia-nccl-cu13", marker = "sys_platform == 'linux'" },
 ]
 
 [package.dev-dependencies]
@@ -403,8 +403,8 @@ requires-dist = [
     { name = "numpy" },
     { name = "nvidia-cutlass-dsl", marker = "extra == 'cu12'", specifier = "~=4.8" },
     { name = "nvidia-cutlass-dsl", extras = ["cu13"], marker = "extra == 'cu13'", specifier = "~=4.8" },
-    { name = "nvidia-nccl-cu12", marker = "extra == 'cu12'" },
-    { name = "nvidia-nccl-cu13", marker = "extra == 'cu13'" },
+    { name = "nvidia-nccl-cu12", marker = "sys_platform == 'linux' and extra == 'cu12'" },
+    { name = "nvidia-nccl-cu13", marker = "sys_platform == 'linux' and extra == 'cu13'" },
     { name = "packaging" },
 ]
 provides-extras = ["cu12", "cu13"]

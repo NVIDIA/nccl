@@ -15,6 +15,7 @@ classifiers = [
     "Intended Audience :: End Users/Desktop",
     "Natural Language :: English",
     "Operating System :: POSIX :: Linux",
+    "Operating System :: Microsoft :: Windows",
     "Topic :: Education",
     "Topic :: Scientific/Engineering",
     "Topic :: Software Development :: Libraries",
@@ -40,12 +41,12 @@ dependencies = [
 
 [project.optional-dependencies]
 cu12 = [
-    "nvidia-nccl-cu12",
+    "nvidia-nccl-cu12; platform_system == 'Linux'",
     "cuda-bindings~=12.0",
     "nvidia-cutlass-dsl~=4.8",
 ]
 cu13 = [
-    "nvidia-nccl-cu13",
+    "nvidia-nccl-cu13; platform_system == 'Linux'",
     "cuda-bindings~=13.0",
     "nvidia-cutlass-dsl[cu13]~=4.8",
 ]
@@ -125,7 +126,10 @@ build-verbosity = 1
 archs = ["native"]  # Each local or CI runner builds its native architecture
 manylinux-x86_64-image = "manylinux_2_28"
 manylinux-aarch64-image = "manylinux_2_28"
-repair-wheel-command = "auditwheel repair --exclude libnccl.so.2 --exclude libcuda.so.1 -w {dest_dir} {wheel}"
+
+[tool.cibuildwheel.windows]
+archs = ["native"]
+repair-wheel-command = "delvewheel repair --namespace-pkg nccl -w {dest_dir} {wheel}"
 
 [tool.uv]
 conflicts = [

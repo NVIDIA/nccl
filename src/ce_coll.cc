@@ -1165,7 +1165,7 @@ static ncclResult_t ncclRailSync(struct ncclComm* comm, struct ncclRmaProxyCtx* 
       NCCLCHECKGOTO(ncclRmaProxyPutBuildOp(comm, rmaProxyCtx, ctx, persistent,
                                            /*srcWin=*/nullptr, /*srcOff=*/0,
                                            /*peerWin=*/nullptr, /*peerOff=*/0,
-                                           /*size=*/0, railPeer, /*signalIdx=*/0, NCCL_SIGNAL, &groupOps[idx]),
+                                           /*size=*/0, railPeer, /*signalIdx=*/0, NCCL_SIGNAL_HOST, &groupOps[idx]),
                     ret, fail);
       idx++;
     }
@@ -1429,7 +1429,7 @@ static ncclResult_t ncclHierCeAllGatherDirect(struct ncclComm* comm, struct nccl
 
         NCCLCHECKGOTO(ncclRmaProxyPutBuildOp(comm, (struct ncclRmaProxyCtx*)rmaProxyState->rmaProxyCtxs[baseCtx + k],
                                              baseCtx + k, persistent, sendWin, srcWinOffset + off, recvWin,
-                                             peerWinOffset + off, subBytes, railPeer, /*signalIdx=*/0, NCCL_SIGNAL,
+                                             peerWinOffset + off, subBytes, railPeer, /*signalIdx=*/0, NCCL_SIGNAL_HOST,
                                              &groupOps[k][ctxFill[k]++]),
                       ret, fail);
       }
@@ -1713,7 +1713,7 @@ static ncclResult_t ncclHierCeAllGatherRingIssueRound(struct ncclComm* comm, str
                                            st->baseCtx + k, plan->persistent, round->srcWinHostCw,
                                            round->srcBaseOffsetCw + off, recvWin, round->dstBaseOffsetCw + off,
                                            subBytes, st->sendRailPeerCw,
-                                           /*signalIdx=*/0, NCCL_SIGNAL, &st->groupOps[k][st->ctxFill[k]++]),
+                                           /*signalIdx=*/0, NCCL_SIGNAL_HOST, &st->groupOps[k][st->ctxFill[k]++]),
                     ret, fail);
     }
   }
@@ -1726,7 +1726,7 @@ static ncclResult_t ncclHierCeAllGatherRingIssueRound(struct ncclComm* comm, str
                                            st->baseCtx + k, plan->persistent, round->srcWinHostCcw,
                                            round->srcBaseOffsetCcw + off, recvWin, round->dstBaseOffsetCcw + off,
                                            subBytes, st->sendRailPeerCcw,
-                                           /*signalIdx=*/0, NCCL_SIGNAL, &st->groupOps[k][st->ctxFill[k]++]),
+                                           /*signalIdx=*/0, NCCL_SIGNAL_HOST, &st->groupOps[k][st->ctxFill[k]++]),
                     ret, fail);
     }
   }
@@ -2367,7 +2367,7 @@ ncclResult_t ncclHierCeAlltoAll(struct ncclComm* comm, struct ncclKernelPlan* pl
 
           NCCLCHECKGOTO(ncclRmaProxyPutBuildOp(comm, (struct ncclRmaProxyCtx*)rmaProxyState->rmaProxyCtxs[baseCtx + k],
                                                baseCtx + k, persistent, sendWin, srcWinOffset + off, recvWin,
-                                               peerWinOffset + off, subBytes, peer, /*signalIdx=*/0, NCCL_SIGNAL,
+                                               peerWinOffset + off, subBytes, peer, /*signalIdx=*/0, NCCL_SIGNAL_HOST,
                                                &groupOps[k][ctxFill[k]++]),
                         ret, fail);
         }

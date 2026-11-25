@@ -25,7 +25,8 @@ struct ncclDevrWindow;
 // Signal mode for put-signal operations.
 typedef enum {
   NCCL_SIGNAL_NONE = 0,        // No signaling
-  NCCL_SIGNAL = 1              // Default signal operation
+  NCCL_SIGNAL_HOST = 1,        // Consumed by the host ncclWaitSignal
+  NCCL_SIGNAL_DEVICE = 2       // Consumed by the device wait API
 } ncclSignalMode_t;
 
 struct ncclRmaSignal_t {
@@ -159,14 +160,22 @@ struct ncclRmaProxyCtx {
   void* doneSeqsGdrHandle;
 
   // Signal memory layout and management
-  // Each RMA context allocates a signal buffer with the following layout:
+  // Each RMA context allocates a signal buffer holding two tables of the same
+  // shape, the first consumed by ncclWaitSignal on the host and the second by a
+  // kernel waiting through the device API:
   // - One set of nRanks per-rank signal counters per signal index
-  // - Slot within this context is signalIdx * nRanks + rank
-  // Total signal buffer size: (numRmaSig * nRanks) * 8 bytes
+  // - Slot within a table is signalIdx * nRanks + rank
+  // - The kernel-consumed table starts kernelSignalsOffset bytes into the buffer
+  // Total signal buffer size: 2 * (numRmaSig * nRanks) * 8 bytes
   CUmemGenericAllocationHandle signalsCumemhandle;
   void* signalsMhandle;
   uint64_t* signalsDev;
   uint64_t* signalsHost; // Host buffer to track the expected values of the signals
+  // Kernel-consumed table, published through ncclRmaDevCtxState::netSignals.
+  // Producers reach a peer's copy through signalsMhandle at kernelSignalsOffset,
+  // so it needs no registration of its own.
+  uint64_t* kernelSignalsDev;
+  size_t kernelSignalsOffset;
 
   //---------Graph descriptor queues and synchronization---------
 

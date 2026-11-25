@@ -2976,9 +2976,10 @@ static ncclResult_t rmaTaskAppend(struct ncclComm* comm, struct ncclInfo* info) 
     return ncclInvalidArgument;
   }
 
-  // Check if flags is valid
-  if (info->flags != 0) {
-    WARN("Flags %u is invalid (must be 0)", info->flags);
+  // Check if flags is valid, and derive the signal mode from it.
+  ncclSignalMode_t signalMode;
+  if (!ncclRmaSignalModeFromFlags(info->flags, &signalMode)) {
+    WARN("Flags 0x%x is invalid (must be NCCL_SIGNAL_DEFAULT or NCCL_SIGNAL_DEV_ACCESS)", info->flags);
     return ncclInvalidArgument;
   }
 
@@ -3104,7 +3105,7 @@ static ncclResult_t rmaTaskAppend(struct ncclComm* comm, struct ncclInfo* info) 
       t->peer = 0;
       t->peerWinOffset = 0;
       t->peerWinHost = NULL;
-      t->signalMode = NCCL_SIGNAL;
+      t->signalMode = NCCL_SIGNAL_HOST;
       t->signalIdx = 0;
 
       // Convert the descriptors targeting ctx c into peers, nsignals and signalIdxs arrays.
@@ -3165,7 +3166,7 @@ static ncclResult_t rmaTaskAppend(struct ncclComm* comm, struct ncclInfo* info) 
       // Signal handling: only the last chunk gets the signal
       bool isLastChunk = (chunkIdx == numChunks - 1);
       if (isLastChunk) {
-        t->signalMode = NCCL_SIGNAL;
+        t->signalMode = signalMode;
       } else {
         // Earlier chunks: no signal
         t->signalMode = NCCL_SIGNAL_NONE;
@@ -3290,8 +3291,9 @@ static ncclResult_t rawTaskAppend(struct ncclComm* comm, struct ncclInfo* info) 
       return ncclInvalidArgument;
     }
 
-    if (info->flags != 0) {
-      WARN("Flags %u is invalid (must be 0)", info->flags);
+    ncclSignalMode_t signalMode;
+    if (!ncclRmaSignalModeFromFlags(info->flags, &signalMode)) {
+      WARN("Flags 0x%x is invalid (must be NCCL_SIGNAL_DEFAULT or NCCL_SIGNAL_DEV_ACCESS)", info->flags);
       return ncclInvalidArgument;
     }
 

@@ -9,6 +9,7 @@
 #define _NCCL_DEVICE_HOST_H_
 
 #include "impl/comm__types.h"
+#include "impl/rma__types.h"
 
 typedef struct ncclDevResourceRequirements {
   struct ncclDevResourceRequirements* next;
@@ -163,6 +164,11 @@ NCCL_EXTERN_C ncclResult_t ncclCommQueryProperties(ncclComm_t comm, ncclCommProp
 NCCL_EXTERN_C ncclResult_t ncclDevCommCreate(ncclComm_t comm, ncclDevCommRequirements_t const* reqs,
                                              ncclDevComm_t* outDevComm);
 NCCL_EXTERN_C ncclResult_t ncclDevCommDestroy(ncclComm_t comm, ncclDevComm_t const* devComm);
+
+////////////////////////////////////////////////////////////////////////////////
+// Host RMA device handle API:
+
+NCCL_EXTERN_C ncclResult_t ncclCommGetRmaDevHandle(ncclComm_t comm, ncclRmaDevHandle_t* outHandle);
 
 ////////////////////////////////////////////////////////////////////////////////
 // Window API:

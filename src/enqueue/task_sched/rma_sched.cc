@@ -318,13 +318,13 @@ static ncclResult_t rmaSchedPutFieldsFromTuningInfo(struct ncclComm* comm, struc
   struct ncclRawTask* raw = tInfo->raw;
 
   fields->func = raw->rma.func;
-  fields->signalMode = NCCL_SIGNAL;
   fields->srcWinHost = NULL;
   fields->srcWinOffset = 0;
   fields->peerWinHost = NULL;
 
   if (raw->rma.func == ncclFuncPutSignal) {
     struct ncclRawTaskPutSignal* put = &raw->rma.rmaOp.putSignal;
+    if (!ncclRmaSignalModeFromFlags(put->flags, &fields->signalMode)) return ncclInternalError;
     fields->srcBuff = put->localbuff;
     fields->count = put->count;
     fields->datatype = put->datatype;
@@ -341,6 +341,7 @@ static ncclResult_t rmaSchedPutFieldsFromTuningInfo(struct ncclComm* comm, struc
     fields->peerWinHost = (struct ncclDevrWindow*)peerWinDevHost->winHost;
   } else if (raw->rma.func == ncclFuncSignal) {
     struct ncclRawTaskSignal* sig = &raw->rma.rmaOp.signal;
+    if (!ncclRmaSignalModeFromFlags(sig->flags, &fields->signalMode)) return ncclInternalError;
     fields->srcBuff = NULL;
     fields->count = 0;
     fields->datatype = ncclInt8;
@@ -371,7 +372,7 @@ static ncclResult_t rmaSchedCeWaitFieldsFromTuningInfo(struct ncclTaskTuningInfo
   fields->peer = wait->signalDesc.peer;
   fields->opCnt = wait->signalDesc.opCnt;
   fields->sigIdx = wait->signalDesc.sigIdx;
-  fields->signalMode = NCCL_SIGNAL;
+  fields->signalMode = NCCL_SIGNAL_HOST;
   return ncclSuccess;
 }
 
@@ -635,10 +636,12 @@ static ncclResult_t rmaSchedCePutLaunchPersist(struct ncclComm* comm, struct ncc
         size_t byteOff = (size_t)c * rmaSchedPutChunkSize;
         size_t chunkBytes = rmaSchedPutChunkBytes(bytes, c);
         ncclSignalMode_t signalMode = (c == nChunks - 1) ? fields.signalMode : NCCL_SIGNAL_NONE;
+        bool kernelSignal = signalMode == NCCL_SIGNAL_DEVICE;
 
         if (signalMode != NCCL_SIGNAL_NONE) {
           size_t ackSlot = ncclRmaSignalSlot(lsaSize, fields.sigIdx, peerLsaRank);
-          CUdeviceptr ackAddr = (CUdeviceptr)&ceCtx->graphAckDev[ackSlot];
+          uint64_t* graphAckDev = kernelSignal ? ceCtx->kernelGraphAckDev : ceCtx->graphAckDev;
+          CUdeviceptr ackAddr = (CUdeviceptr)&graphAckDev[ackSlot];
           CUstreamBatchMemOpParams ackOps[2] = {};
           ackOps[0].waitValue.operation = CU_STREAM_MEM_OP_WAIT_VALUE_64;
           ackOps[0].waitValue.address = ackAddr;
@@ -672,9 +675,10 @@ static ncclResult_t rmaSchedCePutLaunchPersist(struct ncclComm* comm, struct ncc
 
         if (signalMode != NCCL_SIGNAL_NONE) {
           size_t signalOffset = ncclRmaSignalOffset(lsaSize, fields.sigIdx, lsaSelf);
+          size_t graphSignalOffset = kernelSignal ? ceCtx->kernelGraphSignalsOffset : ceCtx->graphSignalOffset;
           void* peerGraphSignal;
-          NCCLCHECKGOTO(ncclDevrGetLsaRankPtr(comm, ceCtx->signalsWin, ceCtx->graphSignalOffset + signalOffset,
-                                              peerLsaRank, &peerGraphSignal),
+          NCCLCHECKGOTO(ncclDevrGetLsaRankPtr(comm, ceCtx->signalsWin, graphSignalOffset + signalOffset, peerLsaRank,
+                                              &peerGraphSignal),
                         ret, fail);
           signalParams.srcs[signalParams.numOps] = ceCtx->signalConstOneDev;
           signalParams.dsts[signalParams.numOps] = peerGraphSignal;
@@ -844,25 +848,28 @@ static ncclResult_t rmaSchedCePutLaunchNonPersist(struct ncclComm* comm, struct 
       }
 
       if (op->signalMode != NCCL_SIGNAL_NONE) {
+        bool kernelSignal = op->signalMode == NCCL_SIGNAL_DEVICE;
         size_t signalOffset = ncclRmaSignalOffset(lsaSize, op->sigIdx, lsaSelf);
         size_t signalSlot = ncclRmaSignalSlot(lsaSize, op->sigIdx, peerLsaRank);
+        size_t signalBaseOffset = kernelSignal ? ceCtx->kernelSignalsOffset : ceCtx->signalOffset;
+        uint64_t* signalOpSeqsHost = kernelSignal ? ceCtx->kernelSignalOpSeqsHost : ceCtx->signalOpSeqsHost;
         void* peerSignal;
         if (nSeqStageOps >= comm->nRanks) {
           WARN("RMA CE: staged signal ops (%d) exceed staging capacity (%d)", nSeqStageOps, comm->nRanks);
           ret = ncclInternalError;
           goto fail;
         }
-        NCCLCHECKGOTO(ncclDevrGetLsaRankPtr(comm, ceCtx->signalsWin, ceCtx->signalOffset + signalOffset, peerLsaRank,
+        NCCLCHECKGOTO(ncclDevrGetLsaRankPtr(comm, ceCtx->signalsWin, signalBaseOffset + signalOffset, peerLsaRank,
                                             &peerSignal),
                       ret, fail);
-        ceCtx->signalOpSeqs[signalSlot]++;
+        signalOpSeqsHost[signalSlot]++;
 
         seqStageOps[nSeqStageOps].writeValue.operation = CU_STREAM_MEM_OP_WRITE_VALUE_64;
-        seqStageOps[nSeqStageOps].writeValue.address = (CUdeviceptr)&ceCtx->signalOpSeqsDev[nSeqStageOps];
-        seqStageOps[nSeqStageOps].writeValue.value64 = ceCtx->signalOpSeqs[signalSlot];
+        seqStageOps[nSeqStageOps].writeValue.address = (CUdeviceptr)&ceCtx->signalSeqStagingDev[nSeqStageOps];
+        seqStageOps[nSeqStageOps].writeValue.value64 = signalOpSeqsHost[signalSlot];
         seqStageOps[nSeqStageOps].writeValue.flags = CU_STREAM_WRITE_VALUE_DEFAULT;
 
-        signalParams.srcs[signalParams.numOps] = &ceCtx->signalOpSeqsDev[nSeqStageOps];
+        signalParams.srcs[signalParams.numOps] = &ceCtx->signalSeqStagingDev[nSeqStageOps];
         signalParams.dsts[signalParams.numOps] = peerSignal;
         signalParams.sizes[signalParams.numOps] = sizeof(uint64_t);
         signalParams.numOps++;
@@ -959,7 +966,7 @@ static ncclResult_t rmaSchedCeWaitLaunch(
       NCCLCHECKGOTO(rmaSchedCeWaitFieldsFromTuningInfo(taskInfo, &fields), ret, fail);
       rmaSchedFreeTuningInfoRaw(comm, taskInfo);
 
-      if (fields.signalMode == NCCL_SIGNAL) {
+      if (fields.signalMode == NCCL_SIGNAL_HOST) {
         int peerLsaRank;
         NCCLCHECKGOTO(ncclDevrWorldToLsaRank(comm, fields.peer, &peerLsaRank), ret, fail);
         size_t signalSlot = ncclRmaSignalSlot(lsaSize, fields.sigIdx, peerLsaRank);
@@ -987,7 +994,7 @@ static ncclResult_t rmaSchedCeWaitLaunch(
       NCCLCHECKGOTO(rmaSchedCeWaitFieldsFromTuningInfo(taskInfo, &fields), ret, fail);
       rmaSchedFreeTuningInfoRaw(comm, taskInfo);
 
-      if (fields.signalMode == NCCL_SIGNAL) {
+      if (fields.signalMode == NCCL_SIGNAL_HOST) {
         int peerLsaRank;
         NCCLCHECKGOTO(ncclDevrWorldToLsaRank(comm, fields.peer, &peerLsaRank), ret, fail);
         size_t signalSlot = ncclRmaSignalSlot(lsaSize, fields.sigIdx, peerLsaRank);

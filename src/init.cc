@@ -312,6 +312,8 @@ static ncclResult_t commFree(ncclComm_t comm) {
   NCCLCHECK(ncclCeFinalize(comm));
   NCCLCHECK(ncclRmaCeFinalize(comm));
 
+  NCCLCHECK(ncclRmaDevStateDestroy(comm));
+
   if (comm->symmetricSupport) {
     NCCLCHECK(ncclSymkFinalize(comm));
     NCCLCHECK(ncclDevrFinalize(comm));
@@ -2066,6 +2068,10 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
   comm->ceColl.baseUCSymReadyPtr = NULL;
   comm->ceColl.baseUCSymComplPtr = NULL;
   comm->ceColl.initialized = false;
+
+  // The RMA handle must be retrievable before RMA is initialized,
+  // so its target is allocated here and populated later by ncclRmaDevStatePublish.
+  NCCLCHECKGOTO(ncclRmaDevStateCreate(comm), ret, fail);
 
   // Call devCommSetup before the last barrier, making sure we don't have a thread running in front and starting to
   // launch NCCL kernels before all cuda mem allocation is complete. That could cause a deadlock.

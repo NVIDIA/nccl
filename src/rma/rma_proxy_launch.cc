@@ -44,10 +44,17 @@ ncclResult_t ncclRmaProxyPutBuildOp(struct ncclComm* comm, struct ncclRmaProxyCt
 
   if (signalMode == NCCL_SIGNAL_NONE) {
     op->signal.op = 0;
-  } else if (signalMode == NCCL_SIGNAL) {
+  } else if (signalMode == NCCL_SIGNAL_HOST) {
     op->signal.op = NCCL_NET_SIGNAL_OP_ADD;
     op->signal.offset = ncclRmaSignalOffset(comm->nRanks, signalIdx, comm->rank);
     op->signal.signalMhandle = persistent ? rmaProxyCtx->cpuAccessSignalsMhandle : rmaProxyCtx->signalsMhandle;
+    op->signal.val = 1;
+  } else {
+    // The consumer is a kernel polling its own memory, so unlike the host
+    // protocol above this does not depend on whether the producer was captured.
+    op->signal.op = NCCL_NET_SIGNAL_OP_ADD;
+    op->signal.offset = rmaProxyCtx->kernelSignalsOffset + ncclRmaSignalOffset(comm->nRanks, signalIdx, comm->rank);
+    op->signal.signalMhandle = rmaProxyCtx->signalsMhandle;
     op->signal.val = 1;
   }
   return ncclSuccess;
@@ -730,7 +737,7 @@ ncclResult_t ncclRmaProxyWaitLaunch(struct ncclComm* comm, struct ncclKernelPlan
     goto invalid_task;
   }
 
-  if (task->signalMode == NCCL_SIGNAL) {
+  if (task->signalMode == NCCL_SIGNAL_HOST) {
     NCCLCHECKGOTO(ncclCalloc(&desc, 1), ret, fail);
     NCCLCHECKGOTO(ncclRmaProxyWaitDescFromTask(comm, rmaProxyCtx, plan, task, desc), ret, fail);
 

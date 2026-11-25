@@ -25,6 +25,7 @@
 #include "nccl_device/impl/gin_flow__funcs.h"
 #endif
 #include "nccl_device/impl/ptr__funcs.h"
+#include "nccl_device/impl/rma__funcs.h"
 #include "nccl_device/impl/reduce_copy__funcs.h"
 
 #endif // _NCCL_DEVICE_H_

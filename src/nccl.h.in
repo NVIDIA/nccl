@@ -771,6 +771,12 @@ ncclResult_t  ncclRecv(void* recvbuff, size_t count, ncclDataType_t datatype, in
     ncclComm_t comm, cudaStream_t stream);
 
 
+/* ncclPutSignal / ncclSignal flags */
+/* No flag set. */
+#define NCCL_SIGNAL_DEFAULT 0x00
+/* The matching wait is performed by the device API, not by ncclWaitSignal. */
+#define NCCL_SIGNAL_DEV_ACCESS 0x01
+
 /*
  * Put
  *
@@ -787,7 +793,7 @@ ncclResult_t  ncclRecv(void* recvbuff, size_t count, ncclDataType_t datatype, in
  *   peerWinOffset- Offset in bytes from the start of peer's registered window
  *   sigIdx       - Signal index identifier for the operation
  *   ctx          - Context identifier for the operation
- *   flags        - Reserved for future use
+ *   flags        - NCCL_SIGNAL_DEFAULT, or a bitwise OR of NCCL_SIGNAL_* flags
  *   comm         - NCCL communicator
  *   stream       - CUDA stream to enqueue the operation on
  *
@@ -811,7 +817,7 @@ ncclResult_t pncclPutSignal(const void* localbuff, size_t count, ncclDataType_t 
  *   peer         - Target rank to send signal to
  *   sigIdx       - Signal index identifier for the operation
  *   ctx          - Context identifier for the operation
- *   flags        - Reserved for future use
+ *   flags        - NCCL_SIGNAL_DEFAULT, or a bitwise OR of NCCL_SIGNAL_* flags
  *   comm         - NCCL communicator
  *   stream       - CUDA stream to enqueue the operation on
  *

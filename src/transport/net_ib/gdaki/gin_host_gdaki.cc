@@ -14,6 +14,7 @@
 #include <cuda.h>
 #include <cuda_runtime_api.h>
 
+#include <algorithm>
 #include <mutex>
 
 #include "ibvwrap.h"
@@ -53,6 +54,8 @@
   } while (0)
 
 #define VERBS_TEST_DBR_SIZE (8)
+#define GDAKI_CPU_PROXY_MAX_ROUNDS_PER_SWEEP 64
+#define GDAKI_RQ_MAX_ROUNDS_PER_SWEEP 64
 #define MAX_PCI_ADDRESS_LEN 32U
 #define DEFAULT_HOP_LIMIT (255)
 
@@ -77,6 +80,7 @@ extern int64_t ncclParamDmaBufEnable();
 
 static const int NCCL_IB_SL_DEFAULT = 0;
 static const int NCCL_IB_TC_DEFAULT = 0;
+static const uint32_t GDAKI_MIN_SIGNAL_ADD_SMALL_WQES = 4;
 
 static bool gdakiQpNeedsProxyProgress(const struct doca_gpu_verbs_qp* qp) {
   return qp->cpu_proxy || qp->cq_type == DOCA_GPUNETIO_VERBS_CQ_64B_COLLAPSED_HOST;
@@ -378,6 +382,8 @@ struct gdaki_context {
 
   GdakiGlobalGPUBufferTable<uint64_t>* counters_table;
   GdakiGlobalGPUBufferTable<uint64_t>* signals_table;
+  struct doca_gpu_verbs_signal_map** signalMaps; // [nContexts], nullptr when SignalAddSmall is disabled
+  int ginSignalCount;
   struct ncclGinGdakiGPUContext* gin_gdaki_gpu_ctx_host_staging; // formatted according to current version
   GdakiHostGPUMemHandle<char>* gin_gdaki_gpu_ctx_hd_mhandle; // formatted according to backendVersion
   int backendVersion;
@@ -742,6 +748,44 @@ out:
   return status;
 }
 
+static void gdakiSignalMapsDestroy(struct gdaki_context* ctx) {
+  if (ctx->signalMaps == nullptr) return;
+  for (int c = 0; c < ctx->nContexts; c++) {
+    struct doca_gpu_verbs_signal_map* map = ctx->signalMaps[c];
+    if (map == nullptr) continue;
+    doca_error_t err = doca_gpu_verbs_signal_unregister_range(map, 0, ctx->ginSignalCount - 1);
+    if (err == DOCA_SUCCESS) err = doca_gpu_verbs_signal_map_destroy(map);
+    if (err != DOCA_SUCCESS) WARN("GIN/GDAKI: signal map %d teardown failed: DOCA error %d", c, err);
+  }
+  free(ctx->signalMaps);
+  ctx->signalMaps = nullptr;
+}
+
+// Must be called on every rank: a sender uses Write with Immediate based on the result, and its receiver needs the RQ
+// and the signal map. GPUNetIO maps the signals through its own GDRCopy handle, separate from NCCL's.
+static ncclResult_t gdakiSmallSignalsAgree(struct ncclGinIbCollComm* cComm, bool requested, bool* enabled) {
+  ncclResult_t status = ncclSuccess;
+  // Every rank must reach the all-reduce, so a failed probe counts as unsupported rather than returning early.
+  bool gdrcopy = false;
+  if (requested && doca_gpu_verbs_signal_is_cpu_progress_imm_supported(&gdrcopy, nullptr) != DOCA_SUCCESS)
+    gdrcopy = false;
+  uint32_t local = (requested && gdrcopy) ? 1u : 0u;
+  uint32_t agreed = ~0u;
+  uint32_t* all = (uint32_t*)calloc(cComm->nranks, sizeof(uint32_t));
+  EQCHECK(all, nullptr);
+  NCCLCHECKGOTO(cComm->allGather(cComm, &local, all, sizeof(uint32_t)), status, out);
+  for (int r = 0; r < cComm->nranks; r++) agreed &= all[r];
+  *enabled = (agreed & 1u) != 0;
+  if (requested && !*enabled) {
+    INFO(NCCL_NET | NCCL_INIT, "GIN/GDAKI: SignalAddSmall falls back to atomics (%s)",
+         local ? "GDRCopy unavailable or ginSmallSignalsRequired unset on another rank" :
+                 "GDRCopy unavailable on this rank");
+  }
+out:
+  free(all);
+  return status;
+}
+
 ncclResult_t ncclGinGdakiDdpCheckDeviceSupport(void* collComm) {
   struct ncclGinIbCollComm* cComm = (struct ncclGinIbCollComm*)collComm;
   ncclResult_t status = ncclSuccess;
@@ -812,6 +856,17 @@ ncclResult_t ncclGinGdakiCreateContext(void* collComm, ncclGinConfig_t* config, 
   // TODO: Take these config parameters from the environment variables or users.
   const int num_counters = nCounters;
   const int num_signals = nSignals;
+  bool small_signals_agreed = false;
+  NCCLCHECK(gdakiSmallSignalsAgree(cComm, config->ginSmallSignalsRequired, &small_signals_agreed));
+  config->ginSmallSignalsRequired = small_signals_agreed;
+  if (small_signals_agreed && (uint32_t)num_signals > DOCA_GPUNETIO_VERBS_SIGNAL_MAX_SIGNALS) {
+    WARN("GIN/GDAKI: ginSmallSignalsRequired supports at most %u signals, but %d were requested "
+         "(including signals reserved for GIN barriers and resource requirements)",
+         (unsigned)DOCA_GPUNETIO_VERBS_SIGNAL_MAX_SIGNALS, num_signals);
+    return ncclInvalidUsage;
+  }
+  const bool enable_signal_small = small_signals_agreed;
+  const uint32_t requested_qp_size = queueDepth > 0 ? queueDepth : ncclParamGinGdakiQpDepth();
   ncclNetProperties_t props;
   ncclNetDeviceHandle_t* devHandle = nullptr;
   struct gdaki_context* gdaki_ctx = nullptr;
@@ -865,6 +920,8 @@ ncclResult_t ncclGinGdakiCreateContext(void* collComm, ncclGinConfig_t* config, 
   EQCHECKGOTO(gdaki_ctx, nullptr, status, out);
   gdaki_ctx->needCompanion = needCompanion;
   gdaki_ctx->rank = rank;
+  gdaki_ctx->nContexts = ncontexts;
+  gdaki_ctx->ginSignalCount = num_signals;
 
   gdaki_ctx->gin_gdaki_gpu_ctx_host_staging =
     (struct ncclGinGdakiGPUContext*)calloc(ncontexts, sizeof(struct ncclGinGdakiGPUContext));
@@ -881,6 +938,11 @@ ncclResult_t ncclGinGdakiCreateContext(void* collComm, ncclGinConfig_t* config, 
   // Main QP
   gdaki_ctx->gqps = (struct doca_gpu_verbs_qp_hl**)calloc(nqps, sizeof(*gdaki_ctx->gqps));
   EQCHECKGOTO(gdaki_ctx->gqps, nullptr, status, out);
+
+  if (enable_signal_small && num_signals > 0) {
+    gdaki_ctx->signalMaps = (struct doca_gpu_verbs_signal_map**)calloc(ncontexts, sizeof(*gdaki_ctx->signalMaps));
+    EQCHECKGOTO(gdaki_ctx->signalMaps, nullptr, status, out);
+  }
 
   // Companion QP
   if (needCompanion) {
@@ -975,14 +1037,19 @@ ncclResult_t ncclGinGdakiCreateContext(void* collComm, ncclGinConfig_t* config, 
     gdakiQCounterCreate(gdaki_ctx, cComm->ib.context);
   }
 
-  gdaki_ctx->qp_rq_size = 0;
-  gdaki_ctx->qp_sq_size = queueDepth > 0 ? queueDepth : ncclParamGinGdakiQpDepth();
+  gdaki_ctx->qp_sq_size =
+    enable_signal_small ? std::max(requested_qp_size, GDAKI_MIN_SIGNAL_ADD_SMALL_WQES) : requested_qp_size;
+  // Receive WQEs are only consumed by Write with Immediate and match the effective transmit depth.
+  gdaki_ctx->qp_rq_size = (enable_signal_small && num_signals > 0) ? gdaki_ctx->qp_sq_size : 0;
+  INFO(NCCL_NET, "GIN/GDAKI: qp_sq_size=%u qp_rq_size=%u enable_signal_small=%d", gdaki_ctx->qp_sq_size,
+       gdaki_ctx->qp_rq_size, enable_signal_small);
 
   memset(&qp_init_attr, 0, sizeof(qp_init_attr));
   qp_init_attr.gpu_dev = gdaki_ctx->gdev;
   qp_init_attr.net_dev = gdaki_ctx->ndev;
   qp_init_attr.ibpd = cComm->ib.pd;
   qp_init_attr.sq_nwqe = gdaki_ctx->qp_sq_size;
+  qp_init_attr.rq_nwqe = gdaki_ctx->qp_rq_size;
   qp_init_attr.ordering_semantic =
     cComm->ddpEnabled ? DOCA_VERBS_QP_ORDERING_SEMANTIC_OOO_ALL : DOCA_VERBS_QP_ORDERING_SEMANTIC_IBTA;
   qp_init_attr.nic_handler = nicHandler;
@@ -1102,6 +1169,7 @@ ncclResult_t ncclGinGdakiCreateContext(void* collComm, ncclGinConfig_t* config, 
     }
   }
 
+  qp_init_attr.rq_nwqe = 0;
   if (ncompanion_qps > nqps_for_comm && nqps_for_comm_this_rank > 0) {
     DOCACHECKGOTO(doca_gpu_verbs_create_qp_list_hl(&qp_init_attr, nqps_for_comm_this_rank,
                                                    &gdaki_ctx->self_companion_gqp_list),
@@ -1262,12 +1330,33 @@ ncclResult_t ncclGinGdakiCreateContext(void* collComm, ncclGinConfig_t* config, 
       gin_gdaki_gpu_ctx->counters_table.lkey = htobe32(counters_table->mr->lkey);
       gin_gdaki_gpu_ctx->counters_table.offset = buffer_start;
     }
-    if (nSignals) {
+    if (num_signals) {
       NCCLCHECKGOTO(signals_table->allocate_elements(num_signals, &buffer_start), status, out);
       gin_gdaki_gpu_ctx->signals_table.buffer = signals_table->gpu_ptr + buffer_start;
       gin_gdaki_gpu_ctx->signals_table.rkeys = signals_table->get_rkeys_d();
       gin_gdaki_gpu_ctx->signals_table.lkey = htobe32(signals_table->mr->lkey);
       gin_gdaki_gpu_ctx->signals_table.offset = buffer_start;
+
+      if (enable_signal_small) {
+        struct doca_gpu_verbs_signal_map* map = nullptr;
+        doca_error_t docaStatus = doca_gpu_verbs_signal_map_create(&map);
+        if (docaStatus != DOCA_SUCCESS) {
+          WARN("GIN/GDAKI: signal map creation failed for context %d: DOCA error %d", ctx_idx, docaStatus);
+          status = ncclInternalError;
+          goto out;
+        }
+        docaStatus =
+          doca_gpu_verbs_signal_register_range(map, 0, num_signals - 1, signals_table->gpu_ptr + buffer_start);
+        if (docaStatus != DOCA_SUCCESS) {
+          doca_gpu_verbs_signal_map_destroy(map);
+          WARN("GIN/GDAKI: signal map registration failed for context %d: DOCA error %d", ctx_idx, docaStatus);
+          status = ncclSystemError;
+          goto out;
+        }
+        gdaki_ctx->signalMaps[ctx_idx] = map;
+        DOCACHECKGOTO(doca_gpu_verbs_signal_map_get_gpu_reset_queue(map, &gin_gdaki_gpu_ctx->signal_reset_queue),
+                      status, out);
+      }
     }
     gin_gdaki_gpu_ctx->sink_buffer_lkey = htobe32(sink_buffer_mr->lkey);
     gin_gdaki_gpu_ctx->last_issued_get = gdaki_ctx->last_issued_get + ctx_idx * nranks;
@@ -1279,7 +1368,8 @@ ncclResult_t ncclGinGdakiCreateContext(void* collComm, ncclGinConfig_t* config, 
                                               gin_gdaki_gpu_ctx->gdqp, gin_gdaki_gpu_ctx->companion_gdqp,
                                               gin_gdaki_gpu_ctx->counters_table, gin_gdaki_gpu_ctx->signals_table,
                                               gin_gdaki_gpu_ctx->sink_buffer_lkey, gin_gdaki_gpu_ctx->last_issued_get,
-                                              gin_gdaki_gpu_ctx->last_visible_get, use_mcst),
+                                              gin_gdaki_gpu_ctx->last_visible_get, use_mcst,
+                                              gin_gdaki_gpu_ctx->signal_reset_queue),
                   status, out);
   }
 
@@ -1289,7 +1379,7 @@ ncclResult_t ncclGinGdakiCreateContext(void* collComm, ncclGinConfig_t* config, 
   devHandle->netDeviceVersion = NCCL_GIN_GDAKI_VERSION;
   devHandle->handle = (void*)gin_gdaki_gpu_ctx_hd_mhandle->gpu_buf;
   devHandle->size = 0;
-  devHandle->needsProxyProgress = need_cpu_proxy;
+  devHandle->needsProxyProgress = need_cpu_proxy || gdaki_ctx->signalMaps != nullptr;
 
   gdaki_ctx->counters_table = counters_table;
   gdaki_ctx->signals_table = signals_table;
@@ -1300,7 +1390,6 @@ ncclResult_t ncclGinGdakiCreateContext(void* collComm, ncclGinConfig_t* config, 
   gdaki_ctx->sink_buffer.mhandle = sink_buffer_mhandle;
   gdaki_ctx->collComm = cComm;
   gdaki_ctx->devHandle = devHandle;
-  gdaki_ctx->nContexts = ncontexts;
 
   *outDevHandle = devHandle;
   *outGinCtx = gdaki_ctx;
@@ -1308,6 +1397,8 @@ ncclResult_t ncclGinGdakiCreateContext(void* collComm, ncclGinConfig_t* config, 
 out:
   if (status != ncclSuccess) {
     if (gdaki_ctx) {
+      // Before signals_table is freed: the maps hold its slots.
+      gdakiSignalMapsDestroy(gdaki_ctx);
       // Clean up any allocated GPU memory
       if (gdaki_ctx->gin_gdaki_gpu_ctx_host_staging) {
         for (int ctx_idx = 0; ctx_idx < ncontexts; ctx_idx++) {
@@ -1409,6 +1500,9 @@ ncclResult_t ncclGinGdakiDestroyContext(void* ginCtx) {
   struct ncclGinIbCollComm* cComm = gdaki_ctx->collComm;
   const int nranks = cComm->nranks;
   const int ncontexts = gdaki_ctx->nContexts;
+
+  // Before signals_table is freed: the maps hold its slots.
+  gdakiSignalMapsDestroy(gdaki_ctx);
 
   if (gdaki_ctx->gin_gdaki_gpu_ctx_host_staging) {
     struct doca_gpu_verbs_qp** gverbs_qps =
@@ -1586,27 +1680,60 @@ ncclResult_t ncclGinGdakiProgress(void* ctx) {
   const int nranks = gdakiCtx->collComm->nranks;
   const int nqpsPerRank = ncontexts;
   const int nqpsForComm = nqpsPerRank * nranks;  // Number of QPs for communication
-  bool has_progressed = true;
+  const int nqps = nqpsPerRank * (nranks + 1);   // Plus the self-loop responders
   bool progressed;
 
-  while (has_progressed) {
-    has_progressed = false;
+  int cpuProxyRounds = 0;
+  bool cpuProxyProgressed;
+  do {
+    cpuProxyProgressed = false;
     for (int qpIdx = 0; qpIdx < nqpsForComm; qpIdx++) {
       if (gdakiCtx->gqps[qpIdx] == nullptr) continue;
       struct doca_gpu_verbs_qp* qp = gdakiCtx->gqps[qpIdx]->qp_gverbs;
       if (gdakiQpNeedsProxyProgress(qp)) {
         DOCACHECK(doca_gpu_verbs_cpu_proxy_progress(qp, &progressed));
-        has_progressed |= progressed;
+        cpuProxyProgressed |= progressed;
       }
 
       if (gdakiCtx->companion_gqps) {
         qp = gdakiCtx->companion_gqps[qpIdx]->qp_gverbs;
         if (gdakiQpNeedsProxyProgress(qp)) {
           DOCACHECK(doca_gpu_verbs_cpu_proxy_progress(qp, &progressed));
-          has_progressed |= progressed;
+          cpuProxyProgressed |= progressed;
         }
       }
     }
+    ++cpuProxyRounds;
+  } while (cpuProxyProgressed && cpuProxyRounds < GDAKI_CPU_PROXY_MAX_ROUNDS_PER_SWEEP);
+
+  if (gdakiCtx->signalMaps == nullptr) return ncclSuccess;
+
+  // The self-loop responders at gqps[nqpsForComm + c] receive a rank's signals to itself.
+  int rqRounds = 0;
+  bool rqProgressed;
+  bool rqSweepProgressed = false;
+  do {
+    rqProgressed = false;
+    for (int qpIdx = 0; qpIdx < nqps; qpIdx++) {
+      if (gdakiCtx->gqps[qpIdx] == nullptr) continue;
+      struct doca_gpu_verbs_qp* qp = gdakiCtx->gqps[qpIdx]->qp_gverbs;
+      const int ctxIdx = qpIdx < nqpsForComm ? qpIdx / nranks : qpIdx - nqpsForComm;
+      doca_error_t err = doca_gpu_verbs_rq_progress(qp, gdakiCtx->signalMaps[ctxIdx], &progressed);
+      if (err != DOCA_SUCCESS) {
+        WARN("GIN/GDAKI: RQ progress failed on qp_idx=%d: DOCA error %d", qpIdx, err);
+        return ncclInternalError;
+      }
+      rqProgressed |= progressed;
+    }
+    rqSweepProgressed |= rqProgressed;
+    ++rqRounds;
+  } while (rqProgressed && rqRounds < GDAKI_RQ_MAX_ROUNDS_PER_SWEEP);
+
+  if (rqSweepProgressed) {
+    for (int qpIdx = 0; qpIdx < nqps; qpIdx++)
+      if (gdakiCtx->gqps[qpIdx]) doca_gpu_verbs_rq_commit_dbr(gdakiCtx->gqps[qpIdx]->qp_gverbs);
+    // NCCL never mixes data-direct and legacy mappings within a context, so a WC fence is sufficient.
+    doca_gpu_verbs_rq_commit_fence(false);
   }
 
   return ncclSuccess;

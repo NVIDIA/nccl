@@ -65,6 +65,15 @@ struct ncclGin_WeakSignalAdd {
   ncclGinSignal_t signal;
   uint64_t value;
 };
+// Add signals whose value fits in 16 bits. Otherwise identical to the corresponding SignalAdd.
+struct ncclGin_StrongSignalAddSmall {
+  ncclGinSignal_t signal;
+  uint16_t value;
+};
+struct ncclGin_WeakSignalAddSmall {
+  ncclGinSignal_t signal;
+  uint16_t value;
+};
 // Deprecated: use ncclGin_StrongSignalAdd or ncclGin_WeakSignalAdd.
 struct ncclGin_SignalAdd {
   ncclGinSignal_t signal;

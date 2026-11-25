@@ -83,6 +83,7 @@ typedef struct ncclDevCommRequirements {
   int* ginCustomArray;
   int ginCustomArrayCount;
   ncclGinSpecialization_t ginSpecializations;
+  bool ginSmallSignalsRequired;
 } ncclDevCommRequirements_t;
 
 // clang-format off: maintain hand-formatted code
@@ -117,6 +118,7 @@ typedef struct ncclDevCommRequirements {
     NULL,                                        /* ginCustomArray */         \
     0,                                           /* ginCustomArrayCount */    \
     NCCL_GIN_SPECIALIZATION_NONE,                /* ginSpecializations */     \
+    false,                                       /* ginSmallSignalsRequired */ \
 }
 // clang-format on
 

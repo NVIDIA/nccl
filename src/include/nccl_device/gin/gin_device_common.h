@@ -77,6 +77,7 @@ struct ncclGinCtx {
   void* handle;
   int contextId;
   uint8_t resourceSharingMode;
+  bool enableSignalSmall = false;
 };
 
 template <unsigned backendMask>
@@ -105,6 +106,8 @@ struct ncclGinSignalDescriptor {
     } indexedSignal;
   };
   bool isStrong;
+  // Set by SignalAddSmall, which backends otherwise treat as ncclGinSignalAdd.
+  bool isSmall = false;
 };
 #endif // __CUDACC__
 

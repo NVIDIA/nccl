@@ -10,6 +10,7 @@
 
 #include <linux/types.h>
 #include <stdint.h>
+#include "doca_gpunetio/common/doca_gpunetio_verbs_def.h"
 
 // Compat with doca-gpunetio device code v2.0.0.
 #define NCCL_GIN_GDAKI_VERSION 200
@@ -34,6 +35,9 @@ struct ncclGinGdakiGPUContext {
 
   uint64_t* last_issued_get;  // per-peer (0 = no gets)
   uint64_t* last_visible_get; // per-peer
+
+  // GPUNetIO reset queue for IDs representable by Write with Immediate; empty when SignalAddSmall is disabled.
+  struct doca_gpu_dev_verbs_signal_reset_queue signal_reset_queue;
 };
 
 struct ncclGinGdakiMemHandle {

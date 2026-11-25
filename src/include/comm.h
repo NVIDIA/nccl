@@ -513,7 +513,8 @@ struct ncclKernelPlanner {
   int p2pCollOpCount;
   bool p2pCollNeedsIsolation;
   struct ncclIntruQueue<struct ncclTaskP2p, &ncclTaskP2p::next> p2pCollTaskQueue;
-  int nCollConfigLaunchCompletionEvents; // Original event-bearing collective requests in this group.
+  cudaEvent_t collConfigLaunchCompletionEvent; // First non-null event passed in this group.
+  bool collConfigLaunchCompletionEventMismatch;
 
   struct {
     int minBcastPeer;  /* initialized to INT_MAX */

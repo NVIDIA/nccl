@@ -415,8 +415,8 @@ ncclResult_t ncclTasksRegAndEnqueue(struct ncclComm* comm) {
 }
 
 ncclResult_t ncclValidateCollConfigLaunchCompletionEvents(struct ncclComm* comm) {
-  if (comm->planner.nCollConfigLaunchCompletionEvents > 1) {
-    WARN("Only one launch-completion event may be provided in one NCCL group");
+  if (comm->planner.collConfigLaunchCompletionEventMismatch) {
+    WARN("All launch-completion events provided for a communicator in an NCCL group must use the same handle");
     return ncclInvalidUsage;
   }
   return ncclSuccess;
@@ -2776,11 +2776,13 @@ static ncclResult_t p2pTaskAppend(struct ncclComm* comm, struct ncclInfo* info, 
 
 // True when a user config sets only the observational userProfilerTag (nothing scheduling-
 // significant): no resource cap or algorithm selection (ncclCollConfigNeedAggIsolate), no CGA
-// cluster size, and no per-call CTAPolicy override. CTAPolicy is resolved in place before this
-// runs, so it is compared against the comm default (commCTAPolicy).
+// cluster size, no launch-completion event, and no per-call CTAPolicy override.
+// CTAPolicy is resolved in place before this runs, so it is compared against
+// the comm default (commCTAPolicy).
 static bool collConfigIsProfilerTagOnly(const ncclCollConfig_t* config, int commCTAPolicy) {
   if (config->size == 0) return false; // no user config at all (not profiler-tag-only)
   if (ncclCollConfigNeedAggIsolate(config)) return false;
+  if (ncclCollConfigGetLaunchCompletionEvent(config) != nullptr) return false; // AllGatherV has no event field.
   if (config->cgaClusterSize != NCCL_CONFIG_UNDEF_INT) return false;
   if (config->CTAPolicy != commCTAPolicy) return false;
   return true;
@@ -3462,11 +3464,6 @@ static ncclResult_t rawTaskAppend(struct ncclComm* comm, struct ncclInfo* info) 
   return ncclSuccess;
 }
 
-static bool ncclInfoHasLaunchCompletionEvent(const struct ncclInfo* info) {
-  // Only collective Config APIs accept a CollConfig; P2P and RMA APIs leave it empty.
-  return info->count != 0 && ncclCollConfigGetLaunchCompletionEvent(&info->collConfig) != nullptr;
-}
-
 // Legacy enqueue chooses CE before task sorting; later SM scheduling can still batch the remaining tasks.
 static ncclResult_t legacyAllGatherCeMethod(struct ncclComm* comm, struct ncclInfo* info, struct ncclDevRedOpFull opDev,
                                             struct ncclDevrWindow* sendWin, struct ncclDevrWindow* recvWin,
@@ -3509,22 +3506,30 @@ static ncclResult_t legacyAllGatherCeMethod(struct ncclComm* comm, struct ncclIn
   return ncclTuningCompute(&input, result);
 }
 
-static void ncclRecordCollConfigLaunchCompletionEvent(struct ncclComm* comm) {
+static void ncclRecordCollConfigLaunchCompletionEvent(struct ncclComm* comm, cudaEvent_t event) {
+  if (event == nullptr) return;
+
   // Multi-rank operations join through their task append function. Single-rank collectives
-  // execute immediately, so join them here to retain the count until group validation.
+  // execute immediately, so join them here to retain the event until group validation.
   if (comm->nRanks == 1) {
     ncclGroupTaskType_t groupTaskType =
       ncclCommEnqueueRearch(comm) ? ncclGroupTaskTypeRawTask : ncclGroupTaskTypeCollective;
     ncclGroupCommJoin(comm, groupTaskType);
   }
-  comm->planner.nCollConfigLaunchCompletionEvents += 1;
+  struct ncclKernelPlanner* planner = &comm->planner;
+  if (planner->collConfigLaunchCompletionEvent == nullptr) {
+    planner->collConfigLaunchCompletionEvent = event;
+  } else if (planner->collConfigLaunchCompletionEvent != event) {
+    planner->collConfigLaunchCompletionEventMismatch = true;
+  }
 }
 
 // Converts `info` to a task and adds it to `comm->planner`. Single-rank collectives
 // execute immediately and do not need a task.
 static ncclResult_t taskAppend(struct ncclComm* comm, struct ncclInfo* info) {
   ncclFunc_t collAPI = info->coll;
-  bool hasLaunchCompletionEvent = ncclInfoHasLaunchCompletionEvent(info);
+  cudaEvent_t launchCompletionEvent =
+    info->count == 0 ? nullptr : ncclCollConfigGetLaunchCompletionEvent(&info->collConfig);
 
   if (ncclCommEnqueueRearch(comm) && info->stream != cudaStreamPerThread) {
     NCCLCHECK(rawTaskAppend(comm, info));
@@ -3560,8 +3565,8 @@ static ncclResult_t taskAppend(struct ncclComm* comm, struct ncclInfo* info) {
 
     if (comm->nRanks == 1) {
       NCCLCHECK(ncclLaunchOneRank(info->recvbuff, info->sendbuff, info->count, opDev, info->datatype, info->stream,
-                                  ncclCollConfigGetLaunchCompletionEvent(&info->collConfig)));
-      if (hasLaunchCompletionEvent) ncclRecordCollConfigLaunchCompletionEvent(comm);
+                                  launchCompletionEvent));
+      ncclRecordCollConfigLaunchCompletionEvent(comm, launchCompletionEvent);
       return ncclSuccess;
     } else {
       struct ncclDevrWindow* sendWin;
@@ -3678,7 +3683,7 @@ static ncclResult_t taskAppend(struct ncclComm* comm, struct ncclInfo* info) {
     }
   }
 
-  if (hasLaunchCompletionEvent) ncclRecordCollConfigLaunchCompletionEvent(comm);
+  ncclRecordCollConfigLaunchCompletionEvent(comm, launchCompletionEvent);
 
   return ncclSuccess;
 }

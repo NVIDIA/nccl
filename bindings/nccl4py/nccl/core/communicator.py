@@ -1869,7 +1869,8 @@ class Communicator:
 
         Enqueues a signal operation on the specified CUDA stream that
         notifies the target peer rank. The peer can wait for this signal
-        using :py:meth:`wait_signal`.
+        using :py:meth:`wait_signal` with the default consumer, or inside a
+        CUDA kernel with the device consumer selected by ``flags``.
 
         Args:
             peer: Target rank to send the signal to.
@@ -1877,7 +1878,9 @@ class Communicator:
                 ``[0, num_rma_sig)``; see :py:attr:`NCCLConfig.num_rma_sig`.
             context: Context identifier. Must lie in ``[0, num_rma_ctx)``;
                 see :py:attr:`NCCLConfig.num_rma_ctx`.
-            flags: Reserved for future use. Currently must be 0.
+            flags: Signal consumer: ``0`` (default) for :py:meth:`wait_signal`,
+                or ``NCCL_SIGNAL_DEV_ACCESS`` (``1``) for device-side
+                ``ncclRma::waitSignal`` (NCCL 2.33+).
             stream: CUDA stream to enqueue the signal operation on. Defaults
                 to ``None`` (the default stream).
 
@@ -1909,9 +1912,11 @@ class Communicator:
 
         Enqueues a put-with-signal operation on the specified CUDA stream
         that transfers the local buffer contents to the target peer's
-        registered window and notifies that peer. The peer can wait for
-        this signal (and thus for the put to complete) using
-        :py:meth:`wait_signal`. Both the peer's memory and ``local_buffer``
+        registered window and notifies that peer. With the default consumer,
+        the peer waits for this signal (and thus for the put to complete)
+        using :py:meth:`wait_signal`; the device consumer instead waits
+        inside a CUDA kernel using ``ncclRma::waitSignal``.
+        Both the peer's memory and ``local_buffer``
         must be registered with :py:meth:`register_window`; pass the peer's
         window handle as ``peer_window`` (e.g. obtained via an allgather of
         window handles).
@@ -1927,7 +1932,9 @@ class Communicator:
                 ``[0, num_rma_sig)``; see :py:attr:`NCCLConfig.num_rma_sig`.
             context: Context identifier. Must lie in ``[0, num_rma_ctx)``;
                 see :py:attr:`NCCLConfig.num_rma_ctx`.
-            flags: Reserved for future use. Currently must be 0.
+            flags: Signal consumer: ``0`` (default) for :py:meth:`wait_signal`,
+                or ``NCCL_SIGNAL_DEV_ACCESS`` (``1``) for device-side
+                ``ncclRma::waitSignal`` (NCCL 2.33+).
             stream: CUDA stream to enqueue the put_signal operation on.
                 Defaults to ``None`` (the default stream).
 

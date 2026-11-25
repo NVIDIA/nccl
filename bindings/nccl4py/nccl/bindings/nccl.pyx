@@ -3376,8 +3376,8 @@ cdef class ConfigExt:
 cdef _get_dev_comm_dtype_offsets():
     cdef ncclDevComm_t pod
     return _numpy.dtype({
-        'names': ['magic', 'version', 'rank', 'n_ranks', 'n_ranks_rcp32', 'lsa_rank', 'lsa_size', 'lsa_size_rcp32', 'window_table', 'resource_window', 'resource_window_inlined', 'hybrid_dense_gin_barrier', 'lsa_multimem', 'lsa_barrier', 'rail_gin_barrier', 'gin_connection_count', 'backend_index', 'gin_net_device_types', 'gin_handles', 'gin_signal_count', 'gin_counter_count', 'gin_signal_shadows', 'gin_context_count', 'gin_connection_stride', 'gin_context_stride', 'gin_strong_legacy_signals', 'abort_flag', 'hybrid_lsa_barrier', 'hybrid_rail_gin_barrier', 'world_gin_barrier', 'gin_connection_stride_rcp32', 'cft_rank', 'cft_size', 'cft_multimem_rank', 'cft_multimem_size', 'cft_multimem_size_rcp32', 'uc_le_id', 'mc_le_id', 'cft_barrier', 'cft_multimem_barrier'],
-        'formats': [_numpy.uint32, _numpy.uint32, _numpy.int32, _numpy.int32, _numpy.uint32, _numpy.int32, _numpy.int32, _numpy.uint32, _numpy.intp, _numpy.intp, resource_window_vidmem_dtype, gin_barrier_handle_dtype, multimem_handle_dtype, lsa_barrier_handle_dtype, gin_barrier_handle_dtype, _numpy.uint8, _numpy.uint8, (_numpy.uint8, 4), (_numpy.int64, 4), _numpy.int32, _numpy.int32, _numpy.intp, _numpy.uint32, _numpy.int32, _numpy.int32, _numpy.bool_, _numpy.intp, lsa_barrier_handle_dtype, gin_barrier_handle_dtype, gin_barrier_handle_dtype, _numpy.uint32, _numpy.int32, _numpy.int32, _numpy.int32, _numpy.int32, _numpy.uint32, _numpy.uint32, _numpy.uint32, cft_barrier_handle_dtype, cft_barrier_handle_dtype],
+        'names': ['magic', 'version', 'rank', 'n_ranks', 'n_ranks_rcp32', 'lsa_rank', 'lsa_size', 'lsa_size_rcp32', 'window_table', 'resource_window', 'resource_window_inlined', 'hybrid_dense_gin_barrier', 'lsa_multimem', 'lsa_barrier', 'rail_gin_barrier', 'gin_connection_count', 'backend_index', 'gin_net_device_types', 'gin_handles', 'gin_signal_count', 'gin_counter_count', 'gin_signal_shadows', 'gin_context_count', 'gin_connection_stride', 'gin_context_stride', 'gin_strong_legacy_signals', 'gin_small_signals_required', 'abort_flag', 'hybrid_lsa_barrier', 'hybrid_rail_gin_barrier', 'world_gin_barrier', 'gin_connection_stride_rcp32', 'cft_rank', 'cft_size', 'cft_multimem_rank', 'cft_multimem_size', 'cft_multimem_size_rcp32', 'uc_le_id', 'mc_le_id', 'cft_barrier', 'cft_multimem_barrier'],
+        'formats': [_numpy.uint32, _numpy.uint32, _numpy.int32, _numpy.int32, _numpy.uint32, _numpy.int32, _numpy.int32, _numpy.uint32, _numpy.intp, _numpy.intp, resource_window_vidmem_dtype, gin_barrier_handle_dtype, multimem_handle_dtype, lsa_barrier_handle_dtype, gin_barrier_handle_dtype, _numpy.uint8, _numpy.uint8, (_numpy.uint8, 4), (_numpy.int64, 4), _numpy.int32, _numpy.int32, _numpy.intp, _numpy.uint32, _numpy.int32, _numpy.int32, _numpy.bool_, _numpy.bool_, _numpy.intp, lsa_barrier_handle_dtype, gin_barrier_handle_dtype, gin_barrier_handle_dtype, _numpy.uint32, _numpy.int32, _numpy.int32, _numpy.int32, _numpy.int32, _numpy.uint32, _numpy.uint32, _numpy.uint32, cft_barrier_handle_dtype, cft_barrier_handle_dtype],
         'offsets': [
             (<intptr_t>&(pod.magic)) - (<intptr_t>&pod),
             (<intptr_t>&(pod.version)) - (<intptr_t>&pod),
@@ -3405,6 +3405,7 @@ cdef _get_dev_comm_dtype_offsets():
             (<intptr_t>&(pod.ginConnectionStride)) - (<intptr_t>&pod),
             (<intptr_t>&(pod.ginContextStride)) - (<intptr_t>&pod),
             (<intptr_t>&(pod.ginStrongLegacySignals)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.ginSmallSignalsRequired)) - (<intptr_t>&pod),
             (<intptr_t>&(pod.abortFlag)) - (<intptr_t>&pod),
             (<intptr_t>&(pod.hybridLsaBarrier)) - (<intptr_t>&pod),
             (<intptr_t>&(pod.hybridRailGinBarrier)) - (<intptr_t>&pod),
@@ -3891,6 +3892,17 @@ cdef class DevComm:
         if self._readonly:
             raise ValueError("This DevComm instance is read-only")
         self._ptr[0].ginStrongLegacySignals = <_cyb_bool><bint>val
+
+    @property
+    def gin_small_signals_required(self):
+        """: """
+        return <bint>(self._ptr[0].ginSmallSignalsRequired)
+
+    @gin_small_signals_required.setter
+    def gin_small_signals_required(self, val):
+        if self._readonly:
+            raise ValueError("This DevComm instance is read-only")
+        self._ptr[0].ginSmallSignalsRequired = <_cyb_bool><bint>val
 
     @property
     def abort_flag(self):
@@ -4511,8 +4523,8 @@ cdef class CollConfig:
 cdef _get_dev_comm_requirements_dtype_offsets():
     cdef ncclDevCommRequirements_t pod
     return _numpy.dtype({
-        'names': ['size_', 'magic', 'version', 'resource_requirements_list', 'team_requirements_list', 'lsa_multimem', 'barrier_count', 'lsa_barrier_count', 'rail_gin_barrier_count', 'lsa_ll_a2a_block_count', 'lsa_ll_a2a_slot_count', 'gin_force_enable', 'gin_context_count', 'gin_signal_count', 'gin_counter_count', 'gin_connection_type', 'gin_exclusive_contexts', 'gin_queue_depth', 'gin_traffic_class', 'world_gin_barrier_count', 'gin_strong_signals_required', 'gin_va_signals_required', 'gin_custom_stride', 'gin_type', 'use_runtime_version', 'cft_caps', 'cft_barrier_count', 'gin_custom_array', 'gin_custom_array_count', 'gin_specializations'],
-        'formats': [_numpy.uint64, _numpy.uint32, _numpy.uint32, _numpy.intp, _numpy.intp, _numpy.bool_, _numpy.int32, _numpy.int32, _numpy.int32, _numpy.int32, _numpy.int32, _numpy.bool_, _numpy.int32, _numpy.int32, _numpy.int32, _numpy.int32, _numpy.bool_, _numpy.int32, _numpy.int32, _numpy.int32, _numpy.bool_, _numpy.bool_, _numpy.int32, _numpy.int32, _numpy.bool_, _numpy.int32, _numpy.int32, _numpy.intp, _numpy.int32, _numpy.int32],
+        'names': ['size_', 'magic', 'version', 'resource_requirements_list', 'team_requirements_list', 'lsa_multimem', 'barrier_count', 'lsa_barrier_count', 'rail_gin_barrier_count', 'lsa_ll_a2a_block_count', 'lsa_ll_a2a_slot_count', 'gin_force_enable', 'gin_context_count', 'gin_signal_count', 'gin_counter_count', 'gin_connection_type', 'gin_exclusive_contexts', 'gin_queue_depth', 'gin_traffic_class', 'world_gin_barrier_count', 'gin_strong_signals_required', 'gin_va_signals_required', 'gin_custom_stride', 'gin_type', 'use_runtime_version', 'cft_caps', 'cft_barrier_count', 'gin_custom_array', 'gin_custom_array_count', 'gin_specializations', 'gin_small_signals_required'],
+        'formats': [_numpy.uint64, _numpy.uint32, _numpy.uint32, _numpy.intp, _numpy.intp, _numpy.bool_, _numpy.int32, _numpy.int32, _numpy.int32, _numpy.int32, _numpy.int32, _numpy.bool_, _numpy.int32, _numpy.int32, _numpy.int32, _numpy.int32, _numpy.bool_, _numpy.int32, _numpy.int32, _numpy.int32, _numpy.bool_, _numpy.bool_, _numpy.int32, _numpy.int32, _numpy.bool_, _numpy.int32, _numpy.int32, _numpy.intp, _numpy.int32, _numpy.int32, _numpy.bool_],
         'offsets': [
             (<intptr_t>&(pod.size)) - (<intptr_t>&pod),
             (<intptr_t>&(pod.magic)) - (<intptr_t>&pod),
@@ -4544,6 +4556,7 @@ cdef _get_dev_comm_requirements_dtype_offsets():
             (<intptr_t>&(pod.ginCustomArray)) - (<intptr_t>&pod),
             (<intptr_t>&(pod.ginCustomArrayCount)) - (<intptr_t>&pod),
             (<intptr_t>&(pod.ginSpecializations)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.ginSmallSignalsRequired)) - (<intptr_t>&pod),
         ],
         'itemsize': sizeof(ncclDevCommRequirements_t),
     })
@@ -4971,6 +4984,17 @@ cdef class DevCommRequirements:
         if self._readonly:
             raise ValueError("This DevCommRequirements instance is read-only")
         self._ptr[0].ginSpecializations = <ncclGinSpecialization_t><int>val
+
+    @property
+    def gin_small_signals_required(self):
+        """: """
+        return <bint>(self._ptr[0].ginSmallSignalsRequired)
+
+    @gin_small_signals_required.setter
+    def gin_small_signals_required(self, val):
+        if self._readonly:
+            raise ValueError("This DevCommRequirements instance is read-only")
+        self._ptr[0].ginSmallSignalsRequired = <_cyb_bool><bint>val
 
     @staticmethod
     def from_buffer(buffer):
@@ -5813,6 +5837,15 @@ cpdef dev_comm_destroy(object comm, dev_comm):
     with nogil:
         __status__ = ncclDevCommDestroy(_comm_handle, <const ncclDevComm_t*>_dev_comm_ptr_)
     check_status(__status__)
+
+
+cpdef intptr_t comm_get_rma_dev_handle(object comm) except? 0:
+    cdef ncclComm_t _comm_handle = (<Comm?>comm)._get_handle()
+    cdef RmaDevHandle out_handle
+    with nogil:
+        __status__ = ncclCommGetRmaDevHandle(_comm_handle, &out_handle)
+    check_status(__status__)
+    return <intptr_t>out_handle
 
 
 cpdef intptr_t get_lsa_multimem_device_pointer(object window, size_t offset) except? 0:

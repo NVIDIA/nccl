@@ -154,6 +154,7 @@ cdef void* __ncclParamDumpAll = NULL
 cdef void* __ncclCommQueryProperties = NULL
 cdef void* __ncclDevCommCreate = NULL
 cdef void* __ncclDevCommDestroy = NULL
+cdef void* __ncclCommGetRmaDevHandle = NULL
 cdef void* __ncclGetLsaMultimemDevicePointer = NULL
 cdef void* __ncclGetMultimemDevicePointer = NULL
 cdef void* __ncclGetLsaDevicePointer = NULL
@@ -406,6 +407,9 @@ cdef int _init_nccl() except -1 nogil:
 
         global __ncclDevCommDestroy
         __ncclDevCommDestroy = _cyb_GetProcAddress(<HMODULE>handle, 'ncclDevCommDestroy')
+
+        global __ncclCommGetRmaDevHandle
+        __ncclCommGetRmaDevHandle = _cyb_GetProcAddress(<HMODULE>handle, 'ncclCommGetRmaDevHandle')
 
         global __ncclGetLsaMultimemDevicePointer
         __ncclGetLsaMultimemDevicePointer = _cyb_GetProcAddress(<HMODULE>handle, 'ncclGetLsaMultimemDevicePointer')
@@ -702,6 +706,9 @@ cpdef dict _inspect_function_pointers():
 
     global __ncclDevCommDestroy
     data["__ncclDevCommDestroy"] = <intptr_t>__ncclDevCommDestroy
+
+    global __ncclCommGetRmaDevHandle
+    data["__ncclCommGetRmaDevHandle"] = <intptr_t>__ncclCommGetRmaDevHandle
 
     global __ncclGetLsaMultimemDevicePointer
     data["__ncclGetLsaMultimemDevicePointer"] = <intptr_t>__ncclGetLsaMultimemDevicePointer
@@ -1534,6 +1541,16 @@ cdef ncclResult_t _ncclDevCommDestroy(ncclComm_t comm, const ncclDevComm_t* devC
             raise FunctionNotFoundError("function ncclDevCommDestroy is not found")
     return (<ncclResult_t (*)(ncclComm_t, const ncclDevComm_t*) noexcept nogil>__ncclDevCommDestroy)(
         comm, devComm)
+
+
+cdef ncclResult_t _ncclCommGetRmaDevHandle(ncclComm_t comm, ncclRmaDevHandle_t* outHandle) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil:
+    global __ncclCommGetRmaDevHandle
+    _check_or_init_nccl()
+    if __ncclCommGetRmaDevHandle == NULL:
+        with gil:
+            raise FunctionNotFoundError("function ncclCommGetRmaDevHandle is not found")
+    return (<ncclResult_t (*)(ncclComm_t, ncclRmaDevHandle_t*) noexcept nogil>__ncclCommGetRmaDevHandle)(
+        comm, outHandle)
 
 
 cdef ncclResult_t _ncclGetLsaMultimemDevicePointer(ncclWindow_t window, size_t offset, void** outPtr) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil:

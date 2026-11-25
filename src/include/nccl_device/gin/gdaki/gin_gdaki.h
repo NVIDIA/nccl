@@ -48,11 +48,23 @@ NCCL_DEVICE_INLINE uint32_t docaOptFlagsFromGinOptFlags(uint32_t ginOptFlags) {
          (!!(ginOptFlags & ncclGinOptFlagsAggregateRequests) * DOCA_GPUNETIO_VERBS_GPU_CODE_OPT_SKIP_DB_RINGING);
 }
 
+// SignalAddSmall uses Write with Immediate when enabled and its indexed signal ID fits in the immediate.
+// Other signal actions use NIC atomics. An application may switch mechanisms for an ID only across resetSignal.
+constexpr uint32_t kNoImmSignal = UINT32_MAX;
+static_assert(DOCA_GPUNETIO_VERBS_SIGNAL_IMM_VAL_MASK >= UINT16_MAX,
+              "SignalAddSmall values must fit in the signal immediate");
+
+NCCL_DEVICE_INLINE uint32_t immSignalIdOf(ncclGinSignalDescriptor signal, bool enableSignalSmall) {
+  if (!enableSignalSmall || signal.type != NCCL_GIN_SIGNAL_TYPE_INDEXED || !signal.isSmall) return kNoImmSignal;
+  const uint32_t signalId = (uint32_t)signal.indexedSignal.signalId;
+  return signalId <= DOCA_GPUNETIO_VERBS_SIGNAL_IMM_ID_MASK ? signalId : kNoImmSignal;
+}
+
 template <enum doca_gpu_dev_verbs_resource_sharing_mode resource_sharing_mode, typename Coop>
 NCCL_DEVICE_INLINE static void putImplMode(
   ncclGinCtx ctx, Coop coop, int peer, bool hasWins, ncclGinWindow_t dstWin, size_t dstOff, ncclGinWindow_t srcWin,
-  size_t srcOff, size_t bytes, bool hasSignal, size_t signalOffset, __be32 signalKey, ncclGinSignalOp_t signalOp,
-  uint64_t signalOpArg, bool hasCounter, ncclGinCounter_t counterId, bool hasDescriptor,
+  size_t srcOff, size_t bytes, bool hasAtomicSignal, size_t signalOffset, __be32 signalKey, uint32_t immSignalId,
+  ncclGinSignalOp_t signalOp, uint64_t signalOpArg, bool hasCounter, ncclGinCounter_t counterId, bool hasDescriptor,
   ncclGinDescriptorSmem* descriptor, cuda::thread_scope required, cuda::thread_scope given, uint32_t optFlags) {
   using nccl::utility::loadConst;
   coop.sync();
@@ -68,7 +80,7 @@ NCCL_DEVICE_INLINE static void putImplMode(
     if (hasCounter) optFlags &= ~uint32_t(ncclGinOptFlagsAggregateRequests);
     uint32_t codeOpt = nccl::gin::gdaki::docaOptFlagsFromGinOptFlags(optFlags);
 
-    doca_gpu_dev_verbs_addr raddr, laddr;
+    doca_gpu_dev_verbs_addr raddr{}, laddr{};
     if (hasWins) {
       raddr.addr = dstOff;
       raddr.key = loadConst(loadConst(&dstMh->rkeys) + peer);
@@ -76,7 +88,7 @@ NCCL_DEVICE_INLINE static void putImplMode(
     }
 
     doca_gpu_dev_verbs_addr sig_raddr, sig_laddr;
-    if (hasSignal) {
+    if (hasAtomicSignal) {
       if (signalOp == ncclGinSignalInc) signalOpArg = 1;
       sig_raddr.addr = signalOffset;
       sig_raddr.key = signalKey;
@@ -99,18 +111,29 @@ NCCL_DEVICE_INLINE static void putImplMode(
       doca_gpu_dev_verbs_fence_release<DOCA_GPUNETIO_VERBS_SYNC_SCOPE_SYS>();
     }
 
-    const bool warpPut = (optFlags & ncclGinOptFlagWarp) && hasWins && !hasSignal && !hasCounter &&
+    const bool warpPut = (optFlags & ncclGinOptFlagWarp) && hasWins && !hasAtomicSignal &&
+                         immSignalId == kNoImmSignal && !hasCounter &&
                          __all_sync(~0u, bytes <= DOCA_GPUNETIO_VERBS_MAX_TRANSFER_SIZE);
 
-    if (warpPut) {
+    if (immSignalId != kNoImmSignal) {
+      const uint16_t immVal = (uint16_t)signalOpArg;
+      const size_t immBytes = hasWins ? bytes : 0;
+      if (hasCounter) {
+        doca_gpu_dev_verbs_put_immediate_counter<DOCA_GPUNETIO_VERBS_SIGNAL_OP_ADD, resource_sharing_mode>(
+          qp, raddr, laddr, immBytes, immSignalId, immVal, companion_qp, counter_raddr, counter_laddr, 1, codeOpt);
+      } else {
+        doca_gpu_dev_verbs_put_immediate<DOCA_GPUNETIO_VERBS_SIGNAL_OP_ADD, resource_sharing_mode>(
+          qp, raddr, laddr, immBytes, immSignalId, immVal, codeOpt);
+      }
+    } else if (warpPut) {
       doca_gpu_dev_verbs_ticket_t ticket;
       doca_gpu_dev_verbs_put_warp<resource_sharing_mode>(qp, raddr, laddr, bytes, &ticket, codeOpt);
     } else if (hasWins) {
-      if (hasSignal && hasCounter) {
+      if (hasAtomicSignal && hasCounter) {
         doca_gpu_dev_verbs_put_signal_counter<DOCA_GPUNETIO_VERBS_SIGNAL_OP_ADD, resource_sharing_mode>(
           qp, raddr, laddr, bytes, sig_raddr, sig_laddr, signalOpArg, companion_qp, counter_raddr, counter_laddr, 1,
           codeOpt);
-      } else if (hasSignal) {
+      } else if (hasAtomicSignal) {
         doca_gpu_dev_verbs_put_signal<DOCA_GPUNETIO_VERBS_SIGNAL_OP_ADD, resource_sharing_mode>(
           qp, raddr, laddr, bytes, sig_raddr, sig_laddr, signalOpArg, codeOpt);
       } else if (hasCounter) {
@@ -140,35 +163,35 @@ NCCL_DEVICE_INLINE static void putImplMode(
 template <typename Coop>
 NCCL_DEVICE_INLINE static void putImpl(
   ncclGinCtx ctx, Coop coop, int peer, bool hasWins, ncclGinWindow_t dstWin, size_t dstOff, ncclGinWindow_t srcWin,
-  size_t srcOff, size_t bytes, bool hasSignal, size_t signalOffset, __be32 signalKey, ncclGinSignalOp_t signalOp,
-  uint64_t signalOpArg, bool hasCounter, ncclGinCounter_t counterId, bool hasDescriptor,
+  size_t srcOff, size_t bytes, bool hasAtomicSignal, size_t signalOffset, __be32 signalKey, uint32_t immSignalId,
+  ncclGinSignalOp_t signalOp, uint64_t signalOpArg, bool hasCounter, ncclGinCounter_t counterId, bool hasDescriptor,
   ncclGinDescriptorSmem* descriptor, cuda::thread_scope required, cuda::thread_scope given, uint32_t optFlags) {
   switch ((ncclGinResourceSharingMode)ctx.resourceSharingMode) {
   case NCCL_GIN_RESOURCE_SHARING_THREAD:
     putImplMode<DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_EXCLUSIVE>(
-      ctx, coop, peer, hasWins, dstWin, dstOff, srcWin, srcOff, bytes, hasSignal, signalOffset, signalKey, signalOp,
-      signalOpArg, hasCounter, counterId, hasDescriptor, descriptor, required, given, optFlags);
+      ctx, coop, peer, hasWins, dstWin, dstOff, srcWin, srcOff, bytes, hasAtomicSignal, signalOffset, signalKey,
+      immSignalId, signalOp, signalOpArg, hasCounter, counterId, hasDescriptor, descriptor, required, given, optFlags);
     break;
   case NCCL_GIN_RESOURCE_SHARING_CTA:
-    putImplMode<DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_CTA>(ctx, coop, peer, hasWins, dstWin, dstOff, srcWin, srcOff,
-                                                               bytes, hasSignal, signalOffset, signalKey, signalOp,
-                                                               signalOpArg, hasCounter, counterId, hasDescriptor,
-                                                               descriptor, required, given, optFlags);
+    putImplMode<DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_CTA>(
+      ctx, coop, peer, hasWins, dstWin, dstOff, srcWin, srcOff, bytes, hasAtomicSignal, signalOffset, signalKey,
+      immSignalId, signalOp, signalOpArg, hasCounter, counterId, hasDescriptor, descriptor, required, given, optFlags);
     break;
   default:
-    putImplMode<DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_GPU>(ctx, coop, peer, hasWins, dstWin, dstOff, srcWin, srcOff,
-                                                               bytes, hasSignal, signalOffset, signalKey, signalOp,
-                                                               signalOpArg, hasCounter, counterId, hasDescriptor,
-                                                               descriptor, required, given, optFlags);
+    putImplMode<DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_GPU>(
+      ctx, coop, peer, hasWins, dstWin, dstOff, srcWin, srcOff, bytes, hasAtomicSignal, signalOffset, signalKey,
+      immSignalId, signalOp, signalOpArg, hasCounter, counterId, hasDescriptor, descriptor, required, given, optFlags);
     break;
   }
 }
 
 template <enum doca_gpu_dev_verbs_resource_sharing_mode resource_sharing_mode, typename Coop, typename T>
-NCCL_DEVICE_INLINE static void putValueImplMode(
-  ncclGinCtx ctx, Coop coop, int peer, ncclGinWindow_t dstWin, size_t dstOff, T srcData, bool hasSignal,
-  size_t signalOffset, __be32 signalKey, ncclGinSignalOp_t signalOp, uint64_t signalOpArg, bool hasDescriptor,
-  ncclGinDescriptorSmem* descriptor, cuda::thread_scope required, cuda::thread_scope given, uint32_t optFlags) {
+NCCL_DEVICE_INLINE static void putValueImplMode(ncclGinCtx ctx, Coop coop, int peer, ncclGinWindow_t dstWin,
+                                                size_t dstOff, T srcData, bool hasAtomicSignal, size_t signalOffset,
+                                                __be32 signalKey, uint32_t immSignalId, ncclGinSignalOp_t signalOp,
+                                                uint64_t signalOpArg, bool hasDescriptor,
+                                                ncclGinDescriptorSmem* descriptor, cuda::thread_scope required,
+                                                cuda::thread_scope given, uint32_t optFlags) {
   using nccl::utility::loadConst;
 
   coop.sync();
@@ -183,7 +206,7 @@ NCCL_DEVICE_INLINE static void putValueImplMode(
     raddr.key = loadConst(loadConst(&dstMh->rkeys) + peer);
 
     doca_gpu_dev_verbs_addr sig_raddr, sig_laddr;
-    if (hasSignal) {
+    if (hasAtomicSignal) {
       if (signalOp == ncclGinSignalInc) signalOpArg = 1;
       sig_raddr.addr = signalOffset;
       sig_raddr.key = signalKey;
@@ -197,7 +220,10 @@ NCCL_DEVICE_INLINE static void putValueImplMode(
       doca_gpu_dev_verbs_fence_release<DOCA_GPUNETIO_VERBS_SYNC_SCOPE_SYS>();
     }
 
-    if (hasSignal) {
+    if (immSignalId != kNoImmSignal) {
+      doca_gpu_dev_verbs_p_immediate<T, DOCA_GPUNETIO_VERBS_SIGNAL_OP_ADD, resource_sharing_mode>(
+        qp, raddr, srcData, immSignalId, (uint16_t)signalOpArg, codeOpt);
+    } else if (hasAtomicSignal) {
       doca_gpu_dev_verbs_p_signal<T, DOCA_GPUNETIO_VERBS_SIGNAL_OP_ADD, resource_sharing_mode>(
         qp, raddr, srcData, sig_raddr, sig_laddr, signalOpArg, codeOpt);
     } else {
@@ -213,28 +239,27 @@ NCCL_DEVICE_INLINE static void putValueImplMode(
 
 template <typename Coop, typename T>
 NCCL_DEVICE_INLINE static void putValueImpl(ncclGinCtx ctx, Coop coop, int peer, ncclGinWindow_t dstWin, size_t dstOff,
-                                            T srcData, bool hasSignal, size_t signalOffset, __be32 signalKey,
-                                            ncclGinSignalOp_t signalOp, uint64_t signalOpArg, bool hasDescriptor,
-                                            ncclGinDescriptorSmem* descriptor, cuda::thread_scope required,
-                                            cuda::thread_scope given, uint32_t optFlags) {
+                                            T srcData, bool hasAtomicSignal, size_t signalOffset, __be32 signalKey,
+                                            uint32_t immSignalId, ncclGinSignalOp_t signalOp, uint64_t signalOpArg,
+                                            bool hasDescriptor, ncclGinDescriptorSmem* descriptor,
+                                            cuda::thread_scope required, cuda::thread_scope given, uint32_t optFlags) {
   switch ((ncclGinResourceSharingMode)ctx.resourceSharingMode) {
   case NCCL_GIN_RESOURCE_SHARING_THREAD:
-    putValueImplMode<DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_EXCLUSIVE>(ctx, coop, peer, dstWin, dstOff, srcData,
-                                                                          hasSignal, signalOffset, signalKey, signalOp,
-                                                                          signalOpArg, hasDescriptor, descriptor,
-                                                                          required, given, optFlags);
+    putValueImplMode<DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_EXCLUSIVE>(
+      ctx, coop, peer, dstWin, dstOff, srcData, hasAtomicSignal, signalOffset, signalKey, immSignalId, signalOp,
+      signalOpArg, hasDescriptor, descriptor, required, given, optFlags);
     break;
   case NCCL_GIN_RESOURCE_SHARING_CTA:
-    putValueImplMode<DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_CTA>(ctx, coop, peer, dstWin, dstOff, srcData, hasSignal,
-                                                                    signalOffset, signalKey, signalOp, signalOpArg,
-                                                                    hasDescriptor, descriptor, required, given,
-                                                                    optFlags);
+    putValueImplMode<DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_CTA>(ctx, coop, peer, dstWin, dstOff, srcData,
+                                                                    hasAtomicSignal, signalOffset, signalKey,
+                                                                    immSignalId, signalOp, signalOpArg, hasDescriptor,
+                                                                    descriptor, required, given, optFlags);
     break;
   default:
-    putValueImplMode<DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_GPU>(ctx, coop, peer, dstWin, dstOff, srcData, hasSignal,
-                                                                    signalOffset, signalKey, signalOp, signalOpArg,
-                                                                    hasDescriptor, descriptor, required, given,
-                                                                    optFlags);
+    putValueImplMode<DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_GPU>(ctx, coop, peer, dstWin, dstOff, srcData,
+                                                                    hasAtomicSignal, signalOffset, signalKey,
+                                                                    immSignalId, signalOp, signalOpArg, hasDescriptor,
+                                                                    descriptor, required, given, optFlags);
     break;
   }
 }
@@ -576,8 +601,10 @@ struct ncclGinApi_Put<NCCL_NET_DEVICE_GIN_GDAKI> {
     using nccl::utility::loadConst;
     size_t signalOffset = 0;
     __be32 signalKey = 0;
-    bool hasSignal = signal.type != NCCL_GIN_SIGNAL_TYPE_NONE;
-    if (signal.type == NCCL_GIN_SIGNAL_TYPE_INDEXED) {
+    const uint32_t immSignalId = nccl::gin::gdaki::immSignalIdOf(signal, ctx.enableSignalSmall);
+    const bool hasAtomicSignal =
+      signal.type != NCCL_GIN_SIGNAL_TYPE_NONE && immSignalId == nccl::gin::gdaki::kNoImmSignal;
+    if (hasAtomicSignal && signal.type == NCCL_GIN_SIGNAL_TYPE_INDEXED) {
       ncclGinGdakiGPUContext* gdaki = &((struct ncclGinGdakiGPUContext*)ctx.handle)[ctx.contextId];
       signalOffset = sizeof(uint64_t) * (signal.indexedSignal.signalId + loadConst(&gdaki->signals_table.offset));
       signalKey = loadConst(loadConst(&gdaki->signals_table.rkeys) + peer);
@@ -586,9 +613,9 @@ struct ncclGinApi_Put<NCCL_NET_DEVICE_GIN_GDAKI> {
       signalKey = loadConst(loadConst(&signalMh->rkeys) + peer);
       signalOffset = signal.vaSignal.signalOffset;
     }
-    nccl::gin::gdaki::putImpl(ctx, coop, peer, hasWins, dstWin, dstOff, srcWin, srcOff, bytes, hasSignal, signalOffset,
-                              signalKey, signalOp, signalOpArg, hasCounter, counterId, hasDescriptor, descriptor,
-                              required, given, optFlags);
+    nccl::gin::gdaki::putImpl(ctx, coop, peer, hasWins, dstWin, dstOff, srcWin, srcOff, bytes, hasAtomicSignal,
+                              signalOffset, signalKey, immSignalId, signalOp, signalOpArg, hasCounter, counterId,
+                              hasDescriptor, descriptor, required, given, optFlags);
   }
 };
 
@@ -603,18 +630,21 @@ struct ncclGinApi_PutValue<NCCL_NET_DEVICE_GIN_GDAKI> {
     using nccl::utility::loadConst;
     size_t signalOffset = 0;
     __be32 signalKey = 0;
-    bool hasSignal = signal.type != NCCL_GIN_SIGNAL_TYPE_NONE;
+    const uint32_t immSignalId = nccl::gin::gdaki::immSignalIdOf(signal, ctx.enableSignalSmall);
+    const bool hasAtomicSignal =
+      signal.type != NCCL_GIN_SIGNAL_TYPE_NONE && immSignalId == nccl::gin::gdaki::kNoImmSignal;
     if (signal.type == NCCL_GIN_SIGNAL_TYPE_VA) {
       ncclGinGdakiMemHandle* signalMh = (ncclGinGdakiMemHandle*)signal.vaSignal.signalWindow;
       signalKey = loadConst(loadConst(&signalMh->rkeys) + peer);
       signalOffset = signal.vaSignal.signalOffset;
-    } else if (signal.type == NCCL_GIN_SIGNAL_TYPE_INDEXED) {
+    } else if (hasAtomicSignal && signal.type == NCCL_GIN_SIGNAL_TYPE_INDEXED) {
       ncclGinGdakiGPUContext* gdaki = &((struct ncclGinGdakiGPUContext*)ctx.handle)[ctx.contextId];
       signalOffset = sizeof(uint64_t) * (signal.indexedSignal.signalId + loadConst(&gdaki->signals_table.offset));
       signalKey = loadConst(loadConst(&gdaki->signals_table.rkeys) + peer);
     }
-    nccl::gin::gdaki::putValueImpl(ctx, coop, peer, dstWin, dstOff, srcVal, hasSignal, signalOffset, signalKey,
-                                   signalOp, signalOpArg, hasDescriptor, descriptor, required, given, optFlags);
+    nccl::gin::gdaki::putValueImpl(ctx, coop, peer, dstWin, dstOff, srcVal, hasAtomicSignal, signalOffset, signalKey,
+                                   immSignalId, signalOp, signalOpArg, hasDescriptor, descriptor, required, given,
+                                   optFlags);
   }
 };
 
@@ -643,7 +673,13 @@ struct ncclGinApi_ResetSignal<NCCL_NET_DEVICE_GIN_GDAKI> {
       *signalPtr = 0;
     } else {
       ncclGinGdakiGPUContext* gdaki = &((struct ncclGinGdakiGPUContext*)ctx.handle)[ctx.contextId];
-      loadConst(&gdaki->signals_table.buffer)[signal.indexedSignal.signalId] = 0;
+      const uint32_t signalId = signal.indexedSignal.signalId;
+      uint64_t* slot = loadConst(&gdaki->signals_table.buffer) + signalId;
+      if (ctx.enableSignalSmall && signalId <= DOCA_GPUNETIO_VERBS_SIGNAL_IMM_ID_MASK) {
+        doca_gpu_dev_verbs_signal_reset(slot, signalId, loadConst(&gdaki->signal_reset_queue));
+      } else {
+        *slot = 0;
+      }
     }
   }
 };

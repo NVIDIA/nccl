@@ -26,6 +26,8 @@ typedef struct {
   // Number of peers in the peerArray. May be 0 if GIN is requested but this rank requires no GIN connectivity.
   int peerArrayCount;
   int specializations; // Bitwise OR of ncclGinSpecialization_t values
+  // Enables SignalAddSmall.
+  bool ginSmallSignalsRequired;
 } ncclGinConfig_v16_t;
 
 typedef struct {

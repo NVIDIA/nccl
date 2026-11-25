@@ -57,6 +57,7 @@ struct ncclDevComm {
   int ginConnectionStride;
   int ginContextStride; // Stride according to world team, not according to connected ranks
   bool ginStrongLegacySignals;
+  bool ginSmallSignalsRequired;
 
   // FT related
   uint32_t* abortFlag;

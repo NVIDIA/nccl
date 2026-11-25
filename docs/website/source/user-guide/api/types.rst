@@ -736,3 +736,12 @@ ncclWindow_t
 .. c:type:: ncclWindow_t
 
   NCCL window object for window registration and deregistration.
+
+ncclRmaDevHandle_t
+------------------
+
+.. c:type:: ncclRmaDevHandle_t
+
+ (Since NCCL 2.33) An opaque handle used by :cpp:class:`ncclRma` for kernel-side waits
+ on host RMA signals. The communicator owns the underlying state; all kernels using
+ the handle must finish before the communicator is destroyed.

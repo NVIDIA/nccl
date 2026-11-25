@@ -395,3 +395,11 @@ ncclCommMemStats
 
 Query communicator memory statistics. The *stat* parameter selects which statistic to retrieve, and the
 result is written to *\*value*. See :c:enum:`ncclCommMemStat_t` for the list of available statistics.
+
+ncclCommGetRmaDevHandle
+-----------------------
+
+.. c:function:: ncclResult_t ncclCommGetRmaDevHandle(ncclComm_t comm, ncclRmaDevHandle_t* outHandle)
+
+(Since NCCL 2.33) Returns the communicator's :c:type:`ncclRmaDevHandle_t` through *outHandle*.
+Returns :c:enumerator:`ncclInvalidUsage <ncclResult_t.ncclInvalidUsage>` if host RMA is unsupported.

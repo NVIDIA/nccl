@@ -113,3 +113,22 @@ Backends may ignore flags they do not support. Flags may be combined with a bitw
    Lets the 32 lanes of a warp post their ``put`` or ``get`` requests together.
    All 32 lanes must make the call together, pass this flag and target the same peer; each lane may transfer a
    different number of bytes.
+
+.. _rma_signal_flags:
+
+RMA Signal Flags
+----------------
+
+(Since NCCL 2.33) These flags select the consumer of a signal produced by :c:func:`ncclPutSignal` or
+:c:func:`ncclSignal`. Both operations are issued from host code, regardless of the selected consumer.
+
+.. c:macro:: NCCL_SIGNAL_DEFAULT
+
+   Selects the signal consumed by the host API :c:func:`ncclWaitSignal`.
+   Value: ``0x00``.
+
+.. c:macro:: NCCL_SIGNAL_DEV_ACCESS
+
+   Selects the signal consumed by :cpp:func:`ncclRma::waitSignal` inside a CUDA kernel.
+   See :ref:`device_api_rma` for setup and usage.
+   Value: ``0x01``.

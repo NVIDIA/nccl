@@ -129,6 +129,11 @@ starting point. Distributing traffic pays off only for large transfers: each add
 and progress overhead, which dominates for small messages. Keep small transfers on a single context and
 distribute only large ones; the crossover size is platform-dependent.
 
+Since NCCL 2.33, the target rank can also wait for signals inside a CUDA kernel instead of using
+:c:func:`ncclWaitSignal`. Pass :c:macro:`NCCL_SIGNAL_DEV_ACCESS` in the ``flags`` argument of
+:c:func:`ncclPutSignal` or :c:func:`ncclSignal`, and consume the signals in the kernel with
+:cpp:func:`ncclRma::waitSignal`. See :ref:`device_api_rma` for the API reference.
+
 .. note::
 
  :c:func:`ncclSignal` and :c:func:`ncclWaitSignal` used without any prior
@@ -178,6 +183,45 @@ This example shows the full setup including memory allocation and window registr
  NCCLCHECK(ncclMemFree(sendbuff));
  NCCLCHECK(ncclMemFree(recvbuff));
 
+
+PutSignal and device-side WaitSignal
+------------------------------------
+
+(Since NCCL 2.33)
+The same two-rank ping-pong can wait inside a CUDA kernel using :cpp:func:`ncclRma::waitSignal`.
+The matching :c:func:`ncclPutSignal` must use :c:macro:`NCCL_SIGNAL_DEV_ACCESS`.
+Define the waiting kernel:
+
+.. code:: C
+
+ __global__ void waitKernel(ncclRmaDevHandle_t handle, int ctx, int peer, int sigIdx, uint64_t opCnt) {
+   ncclRma rma(handle, ctx);
+   if (rma.waitSignal(ncclCoopCta(), peer, sigIdx, opCnt) != ncclSuccess) __trap();
+ }
+
+With the buffers registered as above:
+
+.. code:: C
+
+ ncclRmaDevHandle_t rmaHandle;
+ NCCLCHECK(ncclCommGetRmaDevHandle(comm, &rmaHandle));
+
+ int peer = (rank == 0) ? 1 : 0;
+ if (rank == 0) {
+   // Rank 0: wait in kernel then put
+   waitKernel<<<1, 128, 0, stream>>>(rmaHandle, /*ctx=*/0, peer, /*sigIdx=*/0, /*opCnt=*/1);
+   CUDACHECK(cudaGetLastError());
+   NCCLCHECK(ncclPutSignal(sendbuff, count, datatype, peer, recvWindow, 0,
+                     0, 0, NCCL_SIGNAL_DEV_ACCESS, comm, stream));
+ } else {
+   // Rank 1: put then wait in kernel
+   NCCLCHECK(ncclPutSignal(sendbuff, count, datatype, peer, recvWindow, 0,
+                     0, 0, NCCL_SIGNAL_DEV_ACCESS, comm, stream));
+   waitKernel<<<1, 128, 0, stream>>>(rmaHandle, /*ctx=*/0, peer, /*sigIdx=*/0, /*opCnt=*/1);
+   CUDACHECK(cudaGetLastError());
+ }
+
+ CUDACHECK(cudaStreamSynchronize(stream));
 
 Barrier
 -------

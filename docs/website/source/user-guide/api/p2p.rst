@@ -68,7 +68,10 @@ ncclPutSignal
  The ``ctx`` selects the communication context. Prior to NCCL 2.31, it must be set to 0.
  Since NCCL 2.31, it may be set in the range ``[0, numRmaCtx)`` (see :c:member:`numRmaCtx <ncclConfig_t.numRmaCtx>`).
 
- The ``flags`` parameter is reserved for future use. It must be set to 0 for now.
+ The ``flags`` parameter selects the signal consumer. Prior to NCCL 2.33, it must be set to 0.
+ Since NCCL 2.33, use :c:macro:`NCCL_SIGNAL_DEFAULT` (``0``) for a matching :c:func:`ncclWaitSignal`, or
+ :c:macro:`NCCL_SIGNAL_DEV_ACCESS` for a matching :cpp:func:`ncclRma::waitSignal` in a CUDA kernel.
+ See :ref:`rma_signal_flags`.
 
  The return of :c:func:`ncclPutSignal` to the CPU thread indicates that the operation has been successfully enqueued to the CUDA stream.
  At the completion of :c:func:`ncclPutSignal` on the CUDA stream, the ``localbuff`` is safe to reuse or modify.
@@ -90,7 +93,10 @@ ncclSignal
  The ``ctx`` selects the communication context. Prior to NCCL 2.31, it must be set to 0.
  Since NCCL 2.31, it may be set in the range ``[0, numRmaCtx)`` (see :c:member:`numRmaCtx <ncclConfig_t.numRmaCtx>`).
 
- The ``flags`` parameter is reserved for future use. It must be set to 0 for now.
+ The ``flags`` parameter selects the signal consumer. Prior to NCCL 2.33, it must be set to 0.
+ Since NCCL 2.33, use :c:macro:`NCCL_SIGNAL_DEFAULT` (``0``) for a matching :c:func:`ncclWaitSignal`, or
+ :c:macro:`NCCL_SIGNAL_DEV_ACCESS` for a matching :cpp:func:`ncclRma::waitSignal` in a CUDA kernel.
+ See :ref:`rma_signal_flags`.
 
  When a signal is updated on the remote peer, all prior :c:func:`ncclPutSignal` and :c:func:`ncclSignal` operations
  to the same peer and context have also completed their signal updates.
@@ -125,7 +131,9 @@ ncclWaitSignal
 
 .. c:function:: ncclResult_t ncclWaitSignal(int nDesc, ncclWaitSignalDesc_t* signalDescs, ncclComm_t comm, cudaStream_t stream)
 
- Wait for signals as described in the signal descriptor array.
+ Wait for signals produced with :c:macro:`NCCL_SIGNAL_DEFAULT`, as described in the signal descriptor array.
+ Signals produced with :c:macro:`NCCL_SIGNAL_DEV_ACCESS` are consumed by :cpp:func:`ncclRma::waitSignal`
+ and do not satisfy this host API's waits.
 
  The ``nDesc`` parameter specifies the number of signal descriptors in the ``signalDescs`` array.
  Each descriptor indicates how many signals (``opCnt``) to expect from a specific ``peer``
@@ -135,3 +143,27 @@ ncclWaitSignal
  At the completion of :c:func:`ncclWaitSignal` on the CUDA stream, all specified signal operations have been received and the corresponding data is visible in local memory.
 
 Related links: :ref:`point-to-point`.
+
+.. _device_api_rma:
+
+Kernel-Side Waits for Host RMA
+------------------------------
+
+(Since NCCL 2.33) Kernels can wait for signals from :c:func:`ncclPutSignal` and
+:c:func:`ncclSignal` calls using :c:macro:`NCCL_SIGNAL_DEV_ACCESS`.
+
+Obtain a :c:type:`ncclRmaDevHandle_t` with :c:func:`ncclCommGetRmaDevHandle`.
+
+.. cpp:class:: ncclRma
+
+   A device-side view of a host RMA context. Construct ``ncclRma(handle, ctx)`` with *ctx* in
+   ``[0, numRmaCtx)``.
+
+   .. cpp:function:: ncclResult_t waitSignal(Coop coop, int peer, int sigIdx, uint64_t opCnt = 1) const
+
+      Waits for *opCnt* unconsumed signals from host communicator rank *peer* on *sigIdx* in this
+      context. *sigIdx* must be in ``[0, numRmaSig)``. Waits on the same context, peer, and signal
+      index must be serialized.
+
+      All threads in *coop* must call with the same arguments (see :ref:`devapi_coops`). Once the
+      requested signals arrive, the corresponding put data is visible to these threads.

@@ -2774,22 +2774,11 @@ static ncclResult_t p2pTaskAppend(struct ncclComm* comm, struct ncclInfo* info, 
   return ncclSuccess;
 }
 
-// True when a user config sets only the observational userProfilerTag (nothing scheduling-
-// significant): no resource cap or algorithm selection (ncclCollConfigNeedAggIsolate), no CGA
-// cluster size, no launch-completion event, and no per-call CTAPolicy override.
-// CTAPolicy is resolved in place before this runs, so it is compared against
-// the comm default (commCTAPolicy).
-static bool collConfigIsProfilerTagOnly(const ncclCollConfig_t* config, int commCTAPolicy) {
-  if (config->size == 0) return false; // no user config at all (not profiler-tag-only)
-  if (ncclCollConfigNeedAggIsolate(config)) return false;
-  if (ncclCollConfigGetLaunchCompletionEvent(config) != nullptr) return false; // AllGatherV has no event field.
-  if (config->cgaClusterSize != NCCL_CONFIG_UNDEF_INT) return false;
-  if (config->CTAPolicy != commCTAPolicy) return false;
-  return true;
-}
-
 static ncclResult_t collTaskAppend(struct ncclComm* comm, struct ncclInfo* info, struct ncclDevRedOpFull opDev) {
   struct ncclKernelPlanner* planner = &comm->planner;
+  // CTAPolicy has already been resolved against the communicator default.
+  bool aggIsolate =
+    ncclCollConfigNeedAggIsolate(&info->collConfig) || info->collConfig.CTAPolicy != comm->config.CTAPolicy;
 
   // Must be in thread local group before tasks can be alloc'd in `comm->memScoped`.
   ncclGroupCommJoin(info->comm, ncclGroupTaskTypeCollective);
@@ -2807,13 +2796,12 @@ static ncclResult_t collTaskAppend(struct ncclComm* comm, struct ncclInfo* info,
          info->comm->config.graphUsageMode);
   }
 
-  // Plain broadcasts (no user config) use the batched-broadcast (AllGatherV) optimization. A config
-  // that sets only the observational profiler tag is schedule-neutral, so admit it too and carry the
-  // profiler tag through; a config with any resource/algorithm/CTA override still falls to the
-  // regular path.
-  if (info->coll == ncclFuncBroadcast && ncclParamAllgathervEnable() && !comm->ccEnable &&
-      (info->collConfig.size == 0 /* no user config passed */ ||
-       collConfigIsProfilerTagOnly(&info->collConfig, comm->config.CTAPolicy))) {
+  // Batch broadcasts without scheduling overrides, preserving observational profiler tags.
+  // CGA size is a whole-launch attribute and does not set aggIsolate, but the AllGatherV
+  // scheduler cannot preserve a per-call CGA size, so exclude it explicitly.
+  if (info->coll == ncclFuncBroadcast && ncclParamAllgathervEnable() && !comm->ccEnable && !aggIsolate &&
+      info->collConfig.cgaClusterSize == NCCL_CONFIG_UNDEF_INT &&
+      ncclCollConfigGetLaunchCompletionEvent(&info->collConfig) == nullptr) {
     // Must be in thread local group before tasks can be alloc'd in `comm->memScoped`.
     struct ncclTaskBcast* t =
       ncclMemoryPoolAlloc<struct ncclTaskBcast>(&comm->memPool_ncclTaskBcast, &comm->memPermanent);
@@ -2858,11 +2846,7 @@ static ncclResult_t collTaskAppend(struct ncclComm* comm, struct ncclInfo* info,
     t->opDev = opDev; // C++ struct assignment
     t->chunkSteps = info->chunkSteps;
     t->sliceSteps = info->sliceSteps;
-    // A per-call CTAPolicy that resolves to something other than the comm default must also be
-    // isolated from aggregation. It is resolved in place (see taskAppend), so compare against the
-    // comm policy rather than the UNDEF sentinel the other per-call options use.
-    t->aggIsolate =
-      ncclCollConfigNeedAggIsolate(&info->collConfig) || info->collConfig.CTAPolicy != comm->config.CTAPolicy;
+    t->aggIsolate = aggIsolate;
     // Resolve the config options (env > per-call > comm) here at task-append:
     // info->collConfig holds the raw per-call values.
     NCCL_CONFIG_SET(t, minCTAs, ncclParamMinCTAs(), info->collConfig.minCTAs, comm->config.minCTAs, 1, MAXCHANNELS);
@@ -3218,11 +3202,12 @@ static ncclResult_t rmaTaskAppend(struct ncclComm* comm, struct ncclInfo* info) 
 static bool rawBcastCanMerge(struct ncclComm* comm, const struct ncclInfo* info) {
   if (!ncclParamAllgathervEnable() || comm->ccEnable) return false;
   if (info->collConfig.size == 0) return true;
-  // collConfigIsProfilerTagOnly expects the per-call CTAPolicy to be resolved already.
+  // Resolve the per-call CTAPolicy before checking for scheduling overrides.
   ncclCollConfig_t config = info->collConfig;
   bool envOverridden = ncclGetEnvCtaPolicy() != NCCL_CONFIG_UNDEF_INT;
   config.CTAPolicy = ncclCollConfigResolveCTAPolicy(config.CTAPolicy, comm->config.CTAPolicy, envOverridden);
-  return collConfigIsProfilerTagOnly(&config, comm->config.CTAPolicy);
+  return !ncclCollConfigNeedAggIsolate(&config) && ncclCollConfigGetLaunchCompletionEvent(&config) == nullptr &&
+         config.cgaClusterSize == NCCL_CONFIG_UNDEF_INT && config.CTAPolicy == comm->config.CTAPolicy;
 }
 
 static ncclResult_t rawTaskAppend(struct ncclComm* comm, struct ncclInfo* info) {

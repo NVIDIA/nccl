@@ -329,6 +329,16 @@ out:
     return supported;
 }
 
+doca_error_t doca_gpu_verbs_signal_is_cpu_progress_imm_supported(bool *out_supported,
+                                                                 bool *out_data_direct_supported) {
+    if (out_supported == nullptr) return DOCA_ERROR_INVALID_VALUE;
+
+    *out_supported = doca_gpu_gdrcopy_is_supported();
+    if (out_data_direct_supported != nullptr)
+        *out_data_direct_supported = *out_supported && priv_signal_map_probe_data_direct();
+    return DOCA_SUCCESS;
+}
+
 doca_error_t doca_gpu_verbs_signal_map_create(struct doca_gpu_verbs_signal_map **out_map) {
     if (out_map == nullptr) return DOCA_ERROR_INVALID_VALUE;
 
@@ -621,5 +631,6 @@ doca_error_t priv_signal_map_apply(struct doca_gpu_verbs_signal_map *map, uint32
     }
     entry->shadow = new_value;
     *cpu_alias = new_value;
+    use_data_direct ? doca_internal_memory_fence() : doca_internal_wc_store_fence();
     return DOCA_SUCCESS;
 }

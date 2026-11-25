@@ -42,6 +42,31 @@ typedef uint64_t doca_gpu_verbs_signal_value_t;
 struct doca_gpu_verbs_signal_map;
 
 /**
+ * Report whether the CPU can deliver signals carried by RDMA Write with Immediate, and optionally
+ * whether it can do so for data-direct QPs.
+ *
+ * This is the check doca_gpu_verbs_signal_map_create() makes: it returns DOCA_ERROR_NOT_SUPPORTED
+ * when out_supported is false. When out_data_direct_supported is false,
+ * doca_gpu_verbs_rq_progress() returns DOCA_ERROR_NOT_SUPPORTED for data-direct QPs.
+ *
+ * The data-direct check probes the CUDA device current on the calling host thread, the same way
+ * doca_gpu_verbs_signal_map_create() does.
+ *
+ * @param [out] out_supported
+ * True if the CPU can deliver Write with Immediate signals.
+ * @param [out] out_data_direct_supported
+ * Optional. True if the CPU can also deliver them for data-direct QPs on the current device.
+ * Pass NULL to skip the probe.
+ *
+ * @return
+ * DOCA_SUCCESS - in case of success.
+ * doca_error code - in case of failure:
+ * - DOCA_ERROR_INVALID_VALUE - if out_supported is NULL.
+ */
+doca_error_t doca_gpu_verbs_signal_is_cpu_progress_imm_supported(bool *out_supported,
+                                                                 bool *out_data_direct_supported);
+
+/**
  * Create an empty signal map.
  *
  * Slots arrive at registration. The map allocates only its device reset queue: one 64 KiB GPU page,

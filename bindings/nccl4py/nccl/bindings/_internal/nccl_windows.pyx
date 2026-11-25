@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 #
-# This code was automatically generated with version 2.32.7. Do not modify it directly.
+# This code was automatically generated with version 2.33.0. Do not modify it directly.
 
 
 
@@ -767,6 +767,8 @@ cpdef _inspect_function_pointer(str name):
     return _cyb_func_ptrs[name]
 
 
+
+
 cdef uintptr_t load_library() except* with gil:
     # cuda.pathfinder cannot locate nccl.dll yet.
     nccl_home = os.environ.get("NCCL_HOME")
@@ -776,7 +778,7 @@ cdef uintptr_t load_library() except* with gil:
             if os.path.isfile(path):
                 return <uintptr_t>ctypes.CDLL(path)._handle
     raise RuntimeError(
-        "Set NCCL_HOME so that $NCCL_HOME/bin contains nccl.dll or nccl64_2.dll")
+        "Set NCCL_HOME so that %NCCL_HOME%\\bin contains nccl.dll or nccl64_2.dll")
 
 
 ###############################################################################

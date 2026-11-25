@@ -102,11 +102,8 @@ ncclResult_t ncclTuningGenkModelSim(struct ncclTuningInput_t* const inputs, stru
   generalTuning.algo = algorithm;
   generalTuning.proto = protocol;
   generalTuning.symKernelId = ncclSymkKernelId_Count;
-  if (algorithm == NCCL_ALGO_TREE) {
-    NCCLCHECK(ncclTuningTreeModelSim(inputs, &generalTuning, nullptr));
-  } else {
-    NCCLCHECK(ncclTuningRingModelSim(inputs, &generalTuning, nullptr));
-  }
+  int id = generalTuning.algo * NCCL_NUM_PROTOCOLS + generalTuning.proto;
+  NCCLCHECK(ncclTuningCostModelSimModel(id, inputs, &generalTuning));
   if (!generalTuning.valid) {
     tuning->valid = 0;
     tuning->timeUs = generalTuning.timeUs;

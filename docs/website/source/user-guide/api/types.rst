@@ -667,7 +667,9 @@ ncclCollConfig_t
 
   A NULL event requests no update. Event presence must match across ranks: every rank in the
   corresponding collective must provide a rank-local non-NULL event, or every rank must provide
-  NULL. A group supports at most one non-NULL event per communicator.
+  NULL. All non-NULL events supplied for a communicator in one group must use the
+  same handle. Each kernel containing one or more collectives that supplied the
+  handle records it once.
 
   Keep the event alive through all queued waits and graph executions that use it. For a grouped
   collective, enqueue a dependent ``cudaStreamWaitEvent`` only after ``ncclGroupEnd`` returns

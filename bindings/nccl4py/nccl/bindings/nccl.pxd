@@ -25,6 +25,7 @@ from .cynccl cimport *
 
 ctypedef ncclParamHandle_t ParamHandle
 ctypedef ncclDevCommWindowTable_t DevCommWindowTable
+ctypedef ncclRmaDevHandle_t RmaDevHandle
 
 ctypedef cudaStream_t Stream
 
@@ -117,6 +118,7 @@ cpdef void param_dump_all() except*
 cpdef object comm_query_properties(object comm)
 cpdef object dev_comm_create(object comm, reqs)
 cpdef dev_comm_destroy(object comm, dev_comm)
+cpdef intptr_t comm_get_rma_dev_handle(object comm) except? 0
 cpdef intptr_t get_lsa_multimem_device_pointer(object window, size_t offset) except? 0
 cpdef intptr_t get_multimem_device_pointer(object window, size_t offset, multimem) except? 0
 cpdef intptr_t get_lsa_device_pointer(object window, size_t offset, int lsa_rank) except? 0

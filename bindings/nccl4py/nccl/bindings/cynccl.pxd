@@ -165,6 +165,8 @@ ctypedef void* ncclParamHandle_t 'ncclParamHandle_t'
 
 ctypedef void* ncclDevCommWindowTable_t 'ncclDevCommWindowTable_t'
 
+ctypedef void* ncclRmaDevHandle_t 'ncclRmaDevHandle_t'
+
 ctypedef struct ncclUniqueId 'ncclUniqueId':
     char internal[128]
 
@@ -346,6 +348,7 @@ ctypedef struct ncclDevComm_t 'ncclDevComm_t':
     int ginConnectionStride
     int ginContextStride
     _cyb_bool ginStrongLegacySignals
+    _cyb_bool ginSmallSignalsRequired
     uint32_t* abortFlag
     ncclLsaBarrierHandle_t hybridLsaBarrier
     ncclGinBarrierHandle_t hybridRailGinBarrier
@@ -392,6 +395,7 @@ ctypedef struct ncclDevCommRequirements_t 'ncclDevCommRequirements_t':
     int* ginCustomArray
     int ginCustomArrayCount
     ncclGinSpecialization_t ginSpecializations
+    _cyb_bool ginSmallSignalsRequired
 
 
 ###############################################################################
@@ -473,6 +477,7 @@ cdef void ncclParamDumpAll() except* nogil
 cdef ncclResult_t ncclCommQueryProperties(ncclComm_t comm, ncclCommProperties_t* props) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil
 cdef ncclResult_t ncclDevCommCreate(ncclComm_t comm, const ncclDevCommRequirements_t* reqs, ncclDevComm_t* outDevComm) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil
 cdef ncclResult_t ncclDevCommDestroy(ncclComm_t comm, const ncclDevComm_t* devComm) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil
+cdef ncclResult_t ncclCommGetRmaDevHandle(ncclComm_t comm, ncclRmaDevHandle_t* outHandle) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil
 cdef ncclResult_t ncclGetLsaMultimemDevicePointer(ncclWindow_t window, size_t offset, void** outPtr) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil
 cdef ncclResult_t ncclGetMultimemDevicePointer(ncclWindow_t window, size_t offset, ncclMultimemHandle_t multimem, void** outPtr) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil
 cdef ncclResult_t ncclGetLsaDevicePointer(ncclWindow_t window, size_t offset, int lsaRank, void** outPtr) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil

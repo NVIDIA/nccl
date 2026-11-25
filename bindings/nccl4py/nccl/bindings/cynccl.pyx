@@ -330,6 +330,10 @@ cdef ncclResult_t ncclDevCommDestroy(ncclComm_t comm, const ncclDevComm_t* devCo
     return _nccl._ncclDevCommDestroy(comm, devComm)
 
 
+cdef ncclResult_t ncclCommGetRmaDevHandle(ncclComm_t comm, ncclRmaDevHandle_t* outHandle) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil:
+    return _nccl._ncclCommGetRmaDevHandle(comm, outHandle)
+
+
 cdef ncclResult_t ncclGetLsaMultimemDevicePointer(ncclWindow_t window, size_t offset, void** outPtr) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil:
     return _nccl._ncclGetLsaMultimemDevicePointer(window, offset, outPtr)
 

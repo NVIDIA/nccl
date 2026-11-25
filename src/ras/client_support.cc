@@ -156,11 +156,13 @@ struct rasClient* rasClientsTail;
 
 // Minimum byte count to increment the output buffer size by if it's too small.
 #define RAS_OUT_INCREMENT 4096
+// Output buffers larger than this are freed when reset rather than kept for the next output.
+#define RAS_OUT_KEEP_MAX (64 << 20)
 
 // Internal buffer for storing the formatted results.
 static char* rasOutBuffer = nullptr;
-static int nRasOutBuffer = 0; // Does _not_ include the terminating '\0' (which _is_ present in the buffer).
-static int rasOutBufferSize = 0;
+static size_t nRasOutBuffer = 0; // Does _not_ include the terminating '\0' (which _is_ present in the buffer).
+static size_t rasOutBufferSize = 0;
 
 // We use them all over the place; no point in wasting the stack...
 static char lineBuf[1024]; // Temporary buffer used for printing at most 10 (RAS_CLIENT_DETAIL_THRESHOLD) rank numbers
@@ -194,7 +196,7 @@ static const char* rasFmtMsDuration(uint32_t ms, char* buf, size_t bufSize);
 
 static void rasOutAppend(const char* format, ...) __attribute__((format(printf, 1, 2)));
 static void rasOutExtract(char* buffer);
-static int rasOutLength();
+static size_t rasOutLength();
 static void rasOutReset();
 
 static int rasAuxPeersValueCompare(const void* e1, const void* e2);
@@ -991,7 +993,7 @@ static ncclResult_t rasClientRunDiagInit(struct rasClient* client) {
 static ncclResult_t rasClientRunInit(struct rasClient* client) {
   ncclResult_t ret = ncclSuccess;
   char* msg = nullptr;
-  int msgLen;
+  size_t msgLen;
   struct rasAuxPeerInfo* auxRasPeers = nullptr;
   int totalGpus, totalNodes, firstNGpusNode, firstNGpusGlobal, firstNPeersGlobal;
   bool consistentNGpusNode, consistentNGpusGlobal, consistentNPeersGlobal;
@@ -1279,7 +1281,7 @@ fail:
 static ncclResult_t rasClientRunConns(struct rasClient* client) {
   ncclResult_t ret = ncclSuccess;
   char* msg = nullptr;
-  int msgLen;
+  size_t msgLen;
   struct rasCollective* coll = client->coll;
   struct rasCollConns* connsData = (struct rasCollConns*)coll->data;
   int expected;
@@ -1535,7 +1537,7 @@ static void rasOutCountDistribution(struct rasAuxCommRank* auxCommRanks, int nRa
 static ncclResult_t rasClientRunComms(struct rasClient* client) {
   ncclResult_t ret = ncclSuccess;
   char* msg = nullptr;
-  int msgLen;
+  size_t msgLen;
   struct rasCollective* coll = client->coll;
 
   if (coll == nullptr || coll->nFwdSent != coll->nFwdRecv) {
@@ -2417,8 +2419,10 @@ static void rasOutAppend(const char* format, ...) {
   }
 
   // The +1 below accounts for the terminating '\0'.
-  if (needed + 1 > rasOutBufferSize - nRasOutBuffer) {
-    int newBufferSize = ROUNDUP(nRasOutBuffer + needed + 1, RAS_OUT_INCREMENT);
+  if ((size_t)needed + 1 > rasOutBufferSize - nRasOutBuffer) {
+    size_t newBufferSize = ROUNDUP(nRasOutBuffer + needed + 1, RAS_OUT_INCREMENT);
+    // Grow geometrically because ncclRealloc copies the entire previous buffer.
+    if (newBufferSize < 2 * rasOutBufferSize) newBufferSize = 2 * rasOutBufferSize;
     NCCLCHECKGOTO(ncclRealloc(&rasOutBuffer, rasOutBufferSize, newBufferSize), ret, exit);
     rasOutBufferSize = newBufferSize;
 
@@ -2450,7 +2454,7 @@ static void rasOutExtract(char* buffer) {
 }
 
 // Returns the current length of the used portion of the output buffer, *not* including the terminating '\0'.
-static int rasOutLength() {
+static size_t rasOutLength() {
   return nRasOutBuffer;
 }
 
@@ -2458,6 +2462,11 @@ static int rasOutLength() {
 static void rasOutReset() {
   ncclResult_t ret; // Ignored.
   nRasOutBuffer = 0;
+  if (rasOutBufferSize > RAS_OUT_KEEP_MAX) {
+    free(rasOutBuffer);
+    rasOutBuffer = nullptr;
+    rasOutBufferSize = 0;
+  }
   if (rasOutBuffer == nullptr) {
     NCCLCHECKGOTO(ncclCalloc(&rasOutBuffer, RAS_OUT_INCREMENT), ret, exit);
     rasOutBufferSize = RAS_OUT_INCREMENT;
@@ -2858,7 +2867,7 @@ void rasClientsNotifyEvent(rasEventGroup group, const struct rasEventNotificatio
   time_t currentTime;
   struct tm timeInfo;
   char timeStr[64];
-  int msgLen;
+  size_t msgLen;
   time(&currentTime);
   localtime_r(&currentTime, &timeInfo);
   strftime(timeStr, sizeof(timeStr), "%F %T", &timeInfo);

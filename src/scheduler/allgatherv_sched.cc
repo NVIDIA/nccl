@@ -209,6 +209,7 @@ ncclResult_t ncclScheduleBcastTasksToPlan(struct ncclComm* comm, struct ncclKern
       struct ncclTaskBcast* t = ncclIntruQueueTryDequeue(&planner->peers[peer].bcastQueue);
       if (t != nullptr) {
         --nTasks;
+        if (t->launchCompletionEvent != nullptr) plan->launchCompletionEvent = t->launchCompletionEvent;
         ncclIntruQueueEnqueue(&plan->bcastTaskQueue, t);
         plan->nTasksBcast += 1;
       }

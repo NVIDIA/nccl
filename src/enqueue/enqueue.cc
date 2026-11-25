@@ -445,6 +445,7 @@ ncclResult_t ncclPrepareTasks(struct ncclComm* comm, bool* algoNeedConnect, bool
       t->count = bcastTask->count;
       t->root = bcastTask->root;
       t->datatype = bcastTask->datatype;
+      t->launchCompletionEvent = bcastTask->launchCompletionEvent;
       // Preserve profiler metadata when a single-root batch becomes a regular collective.
       t->profilerTag = bcastTask->profilerTag;
       t->eActivationMask = bcastTask->eActivationMask;
@@ -2796,12 +2797,11 @@ static ncclResult_t collTaskAppend(struct ncclComm* comm, struct ncclInfo* info,
          info->comm->config.graphUsageMode);
   }
 
-  // Batch broadcasts without scheduling overrides, preserving observational profiler tags.
+  // Batch broadcasts without scheduling overrides, preserving profiler tags and launch-completion events.
   // CGA size is a whole-launch attribute and does not set aggIsolate, but the AllGatherV
   // scheduler cannot preserve a per-call CGA size, so exclude it explicitly.
   if (info->coll == ncclFuncBroadcast && ncclParamAllgathervEnable() && !comm->ccEnable && !aggIsolate &&
-      info->collConfig.cgaClusterSize == NCCL_CONFIG_UNDEF_INT &&
-      ncclCollConfigGetLaunchCompletionEvent(&info->collConfig) == nullptr) {
+      info->collConfig.cgaClusterSize == NCCL_CONFIG_UNDEF_INT) {
     // Must be in thread local group before tasks can be alloc'd in `comm->memScoped`.
     struct ncclTaskBcast* t =
       ncclMemoryPoolAlloc<struct ncclTaskBcast>(&comm->memPool_ncclTaskBcast, &comm->memPermanent);
@@ -2811,7 +2811,8 @@ static ncclResult_t collTaskAppend(struct ncclComm* comm, struct ncclInfo* info,
     t->count = info->count * ncclTypeSize(info->datatype);
     t->datatype = ncclInt8;
     t->root = info->root;
-    // 0 for a plain broadcast; the user value for a profiler-tag-only ncclBroadcastConfig.
+    t->launchCompletionEvent = ncclCollConfigGetLaunchCompletionEvent(&info->collConfig);
+    // 0 for a plain broadcast; the user value for ncclBroadcastConfig.
     t->profilerTag = info->collConfig.userProfilerTag;
     t->eActivationMask = ncclProfilerApiState.eActivationMask;
     t->groupApiEventHandle = ncclProfilerApiState.groupApiEventHandle;

@@ -292,6 +292,7 @@ struct ncclTaskBcast {
   ncclDataType_t datatype;
   int root;
   int ringDepth;
+  cudaEvent_t launchCompletionEvent;
 
   // what computes after...
   int32_t algorithm:8, protocol:8;

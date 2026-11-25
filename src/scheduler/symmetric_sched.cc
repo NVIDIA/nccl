@@ -332,7 +332,6 @@ static ncclResult_t ncclSymmetricTaskSchedulerImpl(
 
   plan->isSymColl = true;
   plan->threadPerBlock = headTask->nWarps * WARP_SIZE;
-  plan->launchCompletionEvent = headTask->launchCompletionEvent;
   plan->hasProxyOps = false;
   ncclSymkKernelId kernelId = (ncclSymkKernelId)headTask->devFuncId;
   bool isAlltoAllLLKernel = kernelId == ncclSymkKernelId_AlltoAll_LL;
@@ -364,6 +363,7 @@ static ncclResult_t ncclSymmetricTaskSchedulerImpl(
   }
   task = headTask;
   while (task != nullptr && task->devFuncId == devFuncId) {
+    if (task->launchCompletionEvent != nullptr) plan->launchCompletionEvent = task->launchCompletionEvent;
     workCount++;
     totalCount += isAlltoAllLLKernel ? task->count : alignUp(task->count, cellCount);
     logCount += task->count;

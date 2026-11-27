@@ -282,6 +282,7 @@ static ncclResult_t tuningComputeForMask(struct ncclTuningInput_t* const input,
         bestTuning.ceMethodId = ncclCeMethodId_Coll_P2P_UC;
         bestTuning.id = NCCL_TUNING_CE_METHOD_ID_OFFSET + bestTuning.ceMethodId;
         bestTuning.valid = 1;
+        *result = bestTuning;
         goto exit;
       } else if (!(input->func == ncclFuncAlltoAll && ncclSymkAlltoAllForced(input->comm))) {
         *result = NCCL_TUNING_RESULT_INIT;

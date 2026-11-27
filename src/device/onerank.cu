@@ -45,6 +45,16 @@ __global__ __launch_bounds__(512, 1) void oneRankReduce(void* dst, void* src, si
   reduceCopy<COLL_UNROLL, RedOp, T, 0, 1, 1, 0, 1, 1, /*PreOpSrcs=*/1>(tid, tn, redOpArg, true, 1, &src, 1, &dst,
                                                                        i1 - i0);
 }
+
+#if defined(__CUDA_FP8_TYPES_EXIST__) && __CUDA_ARCH__ < 900
+// FuncPreMulSum<fp8> only exists when compiling for sm_90 and later. Every other pass, including the host pass (where
+// __CUDA_ARCH__ is not defined), gets empty fp8 kernels so that the host code can still launch the real ones. fp8
+// reductions are rejected before this point on older GPUs.
+template <>
+__global__ void oneRankReduce<FuncPreMulSum<__nv_fp8_e4m3>>(void*, void*, size_t, uint64_t, bool) {}
+template <>
+__global__ void oneRankReduce<FuncPreMulSum<__nv_fp8_e5m2>>(void*, void*, size_t, uint64_t, bool) {}
+#endif
 } // namespace
 
 ncclResult_t ncclLaunchOneRank(void* dst, void const* src, size_t nElts, struct ncclDevRedOpFull redOp,
@@ -77,7 +87,7 @@ ncclResult_t ncclLaunchOneRank(void* dst, void const* src, size_t nElts, struct 
   case ncclUint64:
     kernel = (void const*)&oneRankReduce<FuncPreMulSum<uint64_t>>;
     break;
-#if defined(__CUDA_FP8_TYPES_EXIST__) && __CUDA_ARCH__ >= 900
+#if defined(__CUDA_FP8_TYPES_EXIST__)
   case ncclFloat8e4m3:
     kernel = (void const*)&oneRankReduce<FuncPreMulSum<__nv_fp8_e4m3>>;
     break;

@@ -35,8 +35,8 @@ set(device_files ${files})
 set(device_symk_files ${symmetric_files})
 set(device_genk_files ${general_files})
 if(NCCL_OS_WINDOWS)
-  list(FILTER device_files EXCLUDE REGEX "gin")
-  list(FILTER device_symk_files EXCLUDE REGEX "gin")
+  list(FILTER device_files EXCLUDE REGEX "/[^/]*gin[^/]*$")
+  list(FILTER device_symk_files EXCLUDE REGEX "/[^/]*gin[^/]*$")
 endif()
 
 # Create custom commands to generate source files with proper dependencies

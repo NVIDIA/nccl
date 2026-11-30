@@ -15,6 +15,7 @@
 
 #include <cfloat>
 #include <cmath>
+#include <algorithm>
 
 NCCL_PARAM(SymCTAs, "SYM_CTAS", 0)
 
@@ -65,14 +66,14 @@ ncclResult_t ncclTuningSymkModelSim(struct ncclTuningInput_t* const inputs, stru
     return ncclSuccess;
   }
 
-  // The specialized LL kernels do not support grouping; Flow protocols do.
+  // The specialized LL and CFT kernels do not support grouping; Flow protocols do.
   // While the specialized LL kernels don't require symmetric windows, we currently disable them by default if neither
   // input nor output is symmetric, to avoid performance regressions in common cases (only until the new symmetric cost
   // model is complete).  They can be enabled via NCCL_SYM_NOWIN_ENABLE=1, with the exception of the case of multiple
   // GPUs per thread if the internal symk devComm is not yet initialized (restriction to be removed when the new enqueue
   // becomes the default).
   bool isOneThreadMultiGpus = (inputs->comm->intraRanks > 1 && !ncclParamSingleProcMemRegEnable());
-  if ((inputs->nWorks > 1 && (tuning_kmask & ungrouped_kmask) != 0) ||
+  if ((inputs->nWorks > 1 && (tuning_kmask & (ungrouped_kmask | ncclSymkCftKernelMask())) != 0) ||
       (inputs->winRegType == ncclSymSendNonregRecvNonreg &&
        ((tuning_kmask & nowin_kmask) != 0 || ((tuning_kmask & window_optional_symk_kmask) != 0 &&
                                               isOneThreadMultiGpus && !inputs->comm->symkState.initialized)))) {
@@ -97,6 +98,48 @@ ncclResult_t ncclTuningSymkModelSim(struct ncclTuningInput_t* const inputs, stru
   }
 
   if ((tuning_kmask & ncclGenkKernelMask()) != 0) return ncclTuningGenkModelSim(inputs, tuning);
+
+  if (tuning_kmask & ncclSymkCftKernelMask()) {
+    uint64_t cftTuningMask = uint64_t(ncclSymkCftKernelMask()) << NCCL_TUNING_SYM_KERNEL_ID_OFFSET;
+    // CFT has no calibrated timing model yet. Accept explicit CFT-only selections
+    // or environment overrides, and keep its selection cost above modeled kernels.
+    if ((!tuning->forced && (inputs->tuningMask & ~cftTuningMask) != 0) ||
+        (tuning->forced && ncclGetEnv("NCCL_SYM_KERNEL") == nullptr) || !inputs->symAligned16B ||
+        !inputs->symInputAligned16B || inputs->symHasSysmemSegment ||
+        (inputs->count * ncclTypeSize(inputs->datatype)) % 16 != 0) {
+      tuning->valid = 0;
+      tuning->timeUs = -1.0f;
+      return ncclSuccess;
+    }
+    if (ncclTeamCftMultimem(inputs->comm).nRanks > 1 &&
+        ncclTeamCft(inputs->comm, NCCL_CFT_TEAM_HIER_MULTIMEM).nRanks > 1) {
+      struct ncclDevrWindow* recvWin = inputs->symRecvWin;
+      size_t bytesPerRank = inputs->count * ncclTypeSize(inputs->datatype);
+      // Independent local MC loads do not order in-place self-writes after the UC issuer's input reads.
+      if (inputs->inPlace || recvWin == nullptr || !(recvWin->winFlags & NCCL_WIN_CFT_COUNTED) ||
+          inputs->symRecvOffset > recvWin->size ||
+          bytesPerRank > (recvWin->size - inputs->symRecvOffset) / inputs->comm->nRanks) {
+        tuning->valid = 0;
+        tuning->timeUs = -1.0f;
+        return ncclSuccess;
+      }
+      size_t outputEnd = inputs->symRecvOffset + size_t(inputs->comm->nRanks) * bytesPerRank;
+      size_t padding = (size_t(0) - outputEnd) % ncclSymkAllGatherCftCounterAlign;
+      size_t remainingBytes = recvWin->size - outputEnd;
+      size_t chunkCount = divUp(bytesPerRank, size_t(ncclSymkAllGatherCftChunkBytes));
+      if (remainingBytes < padding || chunkCount > (remainingBytes - padding) / ncclSymkAllGatherCftCounterAlign) {
+        tuning->valid = 0;
+        tuning->timeUs = -1.0f;
+        return ncclSuccess;
+      }
+    }
+    int nUserCTAs = ncclSymkModelCtasEnvOverride();
+    int maxBlocks = std::min(inputs->maxCTAs, ncclSymkMaxBlocks);
+    tuning->nChannels = nUserCTAs > 0 ? nUserCTAs : std::max(inputs->minCTAs, std::min(16, maxBlocks));
+    tuning->nWarps = ncclSymkMaxThreads / WARP_SIZE;
+    tuning->timeUs = tuning->selectionTimeUs = disableTime / 2;
+    return ncclSuccess;
+  }
 
   tuning->timeUs = FLT_MAX;
   tuning->selectionTimeUs = FLT_MAX;

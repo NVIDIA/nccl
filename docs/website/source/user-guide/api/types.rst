@@ -585,7 +585,8 @@ ncclCollConfig_t
   * AllGather: ``RING_LL``, ``RING_LL128``, ``RING_SIMPLE``,
     ``COLLNET_DIRECT_SIMPLE``, ``NVLS_SIMPLE``, ``PAT_SIMPLE``, ``SYMK_LL``,
     ``SYMK_LLMC``, ``SYMK_TmaST``, ``SYMK_ST``, ``SYMK_TmaSTMC``,
-    ``SYMK_STMC``, ``SYMK_RailRing_LsaSTMC``, ``CE_UC``, and ``CE_MC``.
+    ``SYMK_STMC``, ``SYMK_RailRing_LsaSTMC``, ``SYMK_RailA2A_Cft``,
+    ``CE_UC``, and ``CE_MC``.
   * ReduceScatter: ``RING_LL``, ``RING_LL128``, ``RING_SIMPLE``,
     ``COLLNET_DIRECT_SIMPLE``, ``NVLS_SIMPLE``, ``PAT_SIMPLE``, ``SYMK_LL``,
     ``SYMK_TmaLD``, ``SYMK_LD``, ``SYMK_LDMC``, ``SYMK_RailA2A_LsaLD``, and
@@ -602,6 +603,19 @@ ncclCollConfig_t
   ``Rail``/``Lsa`` names are multi-node kernels that combine a local
   NVLink-domain (``Lsa``) step with a network exchange between same-rail ranks
   across nodes.
+
+  ``SYMK_RailA2A_Cft`` uses unicast between multicast teams, then multicast
+  within each team. It requires CFT-capable devices, CUDA 13.3 or later, a
+  symmetrically registered receive buffer, and 16-byte-aligned buffer addresses
+  and per-rank byte counts. The flat CFT team must span the communicator.
+  It requires explicit selection; automatic selection is not enabled.
+
+  When both levels have multiple ranks, ``SYMK_RailA2A_Cft`` additionally
+  requires counted CFT support and a receive window registered with
+  ``NCCL_WIN_COLL_SYMMETRIC | NCCL_WIN_CFT_COUNTED``. Reserve one 256-byte counter
+  slot per 32 KiB source chunk, including the final partial chunk, after the full
+  receive payload rounded up to the next 256-byte boundary. The kernel uses this
+  reserved space for completion counters.
 
   Algorithm names are implementation details and may evolve. AllToAll,
   Gather, and Scatter lower to point-to-point sends and receives and expose

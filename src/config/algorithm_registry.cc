@@ -25,6 +25,7 @@
 //   Symk       -> bit (NCCL_TUNING_SYM_KERNEL_ID_OFFSET + symKernelId), [21,39)
 //   Genk       -> bit (NCCL_TUNING_SYM_KERNEL_ID_OFFSET + symKernelId), [39,57)
 //   CE         -> bit (NCCL_TUNING_CE_METHOD_ID_OFFSET + ceMethodId), AllGather UC/MC
+//   Additional Symk kernels use bits 57 and 58.
 // Commented rows are algo/proto combinations that do not exist today; they mark where a
 // future kernel would slot into the tuning-id space.
 // IMPORTANT: this table must be consistent with the modelMap in src/tuning/cost_model.cc
@@ -95,6 +96,7 @@ static constexpr struct ncclAlgRegEntry algRegistry[] = {
   // Copy-engine AllGather methods; eligibility is still checked before tuning.
   {"CE_UC", ALGBIT(NCCL_TUNING_CE_METHOD_ID_OFFSET + ncclCeMethodId_AllGather_UC), F_AG, -1, -1, -1},
   {"CE_MC", ALGBIT(NCCL_TUNING_CE_METHOD_ID_OFFSET + ncclCeMethodId_AllGather_MC), F_AG, -1, -1, -1},
+  {"SYMK_RailA2A_Cft",        ALGBIT(58), F_AG, -1, -1, ncclSymkKernelId_AllGather_RailA2A_Cft},
 };
 // clang-format on
 static constexpr int algRegistryCount = (int)(sizeof(algRegistry) / sizeof(algRegistry[0]));

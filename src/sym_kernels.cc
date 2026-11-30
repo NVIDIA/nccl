@@ -51,8 +51,10 @@ constexpr ncclSymkKernelMask kernelMask_Reduce = 1ull << ncclSymkKernelId_Reduce
 
 constexpr ncclSymkKernelMask kernelMask_A2A = 1ull << ncclSymkKernelId_AlltoAll_LL;
 
+constexpr ncclSymkKernelMask kernelMask_Cft = 1ull << ncclSymkKernelId_AllGather_RailA2A_Cft;
+
 constexpr ncclSymkKernelMask kernelMask_AG =
-  1ull << ncclSymkKernelId_AllGather_LL | 1ull << ncclSymkKernelId_AllGather_LLMC |
+  kernelMask_Cft | 1ull << ncclSymkKernelId_AllGather_LL | 1ull << ncclSymkKernelId_AllGather_LLMC |
   1ull << ncclSymkKernelId_AllGather_ST | 1ull << ncclSymkKernelId_AllGather_STMC |
   1ull << ncclSymkKernelId_AllGather_TmaST | 1ull << ncclSymkKernelId_AllGather_TmaSTMC |
   1ull << ncclSymkKernelId_AllGather_RailRing_LsaSTMC | 1ull << ncclSymkKernelId_AllGather_Ring_Simple |
@@ -111,7 +113,7 @@ constexpr ncclSymkKernelMask kernelMask_Tma =
   1ull << ncclSymkKernelId_AllGather_TmaST | 1ull << ncclSymkKernelId_AllGather_TmaSTMC |
   1ull << ncclSymkKernelId_AllReduce_RSxTmaLD_AGxTmaST | 1ull << ncclSymkKernelId_ReduceScatter_TmaLD;
 
-constexpr ncclSymkKernelMask kernelMask_DynamicSmem = kernelMask_Tma;
+constexpr ncclSymkKernelMask kernelMask_DynamicSmem = kernelMask_Tma | kernelMask_Cft;
 
 constexpr ncclSymkKernelMask kernelMask_Symk = (kernelMask_AG | kernelMask_AR | kernelMask_RS) & ~kernelMask_Genk;
 
@@ -131,6 +133,10 @@ ncclSymkKernelMask ncclSymkGinKernelMask() {
 
 ncclSymkKernelMask ncclGenkKernelMask() {
   return kernelMask_Genk;
+}
+
+ncclSymkKernelMask ncclSymkCftKernelMask() {
+  return kernelMask_Cft;
 }
 
 ncclSymkKernelMask ncclSymkAGKernelMask() {
@@ -319,6 +325,25 @@ static size_t ncclSymkAlltoAllLLProvisionBytes(struct ncclComm* comm) {
   return std::min(ncclSymkAlltoAllLLMaxPayloadBytes, scratchLimit);
 }
 
+static ncclSymkKernelMask ncclSymkCftMask(struct ncclComm* comm) {
+#if CUDART_VERSION >= 13030
+  if (comm->minCompCap < 100 || comm->gpuCftSupport == 0 || !ncclParamSymTmaEnable()) return 0;
+  ncclTeam ucTeam = ncclTeamCft(comm);
+  ncclTeam mcTeam = ncclTeamCftMultimem(comm);
+  if (ucTeam.nRanks <= 1 || ucTeam.nRanks != comm->nRanks || mcTeam.nRanks == 0 || ucTeam.nRanks % mcTeam.nRanks != 0 ||
+      (mcTeam.nRanks > 1 && (!comm->gpuCftMulticastSupport || !comm->nvlsSupport)) ||
+      (mcTeam.nRanks > 1 && ucTeam.nRanks > mcTeam.nRanks && !comm->gpuCftCountedSupport))
+    return 0;
+  int kernelIndex = ncclSymkGetKernelIndex(ncclSymkKernelId_AllGather_RailA2A_Cft, ncclDevSum, ncclInt8);
+  if (ncclSymkKernelList[kernelIndex] == nullptr ||
+      ncclSymkKernelMaxDynamicSmem[kernelIndex] < ncclSymkAllGatherCftHierSmemBytes)
+    return 0;
+  return kernelMask_Cft;
+#else
+  return 0;
+#endif
+}
+
 size_t ncclSymkGinChunkBytes(ncclFunc_t func, bool* forced) {
   if (forced != nullptr) *forced = false;
   int64_t param;
@@ -397,6 +422,12 @@ ncclResult_t ncclSymkInitOnce(struct ncclComm* comm) {
     symk->hasLsaMultimem = ncclNvlsSymmetricMultimemEnabled(comm) && lsaRanks > 2 && !comm->p2pCrossClique;
     reqs.lsaMultimem = symk->hasLsaMultimem;
     reqs.lsaBarrierCount = ncclSymkMaxBlocks;
+    ncclSymkKernelMask cftMask = ncclSymkCftMask(comm);
+    if (cftMask != 0) {
+      reqs.cftCaps |= NCCL_CFT;
+      if (ncclTeamCftMultimem(comm).nRanks > 1) reqs.cftCaps |= NCCL_CFT_MULTIMEM;
+      reqs.cftBarrierCount = ncclSymkMaxBlocks;
+    }
     reqs.ginStrongSignalsRequired = false;
     reqs.ginVaSignalsRequired = false;
 
@@ -620,14 +651,16 @@ ncclSymkKernelMask ncclSymkMask(struct ncclComm* comm, ncclFunc_t coll, int /*nc
 
   if (!ncclSymkTmaAvailable(comm)) kmask &= ~kernelMask_Tma;
   if (!symAligned16B) kmask &= ~kernelMask_Tma;
-  // Specialized kernels still require direct NVLink; Genk can also use LSA over CUDA P2P or GIN.
-  if (!comm->isAllDirectNvlink) kmask &= kernelMask_Genk;
+  if (kmask & kernelMask_Cft) kmask &= ~kernelMask_Cft | ncclSymkCftMask(comm);
+
+  // CFT uses its own teams; other specialized kernels require direct NVLink.
+  if (!comm->isAllDirectNvlink) kmask &= kernelMask_Genk | kernelMask_Cft;
   if (ncclParamSymGenkEnable() == 0 || comm->minCompCap < 90) kmask &= ~kernelMask_Genk;
 
   bool const hasGin = ncclSymGinKernelsEnabled(comm);
   bool const hasMultipleLsaTeams = comm->devrState.lsaTeamSize < comm->nRanks;
   if (hasMultipleLsaTeams) {
-    kmask &= kernelMask_GinCapable | kernelMask_A2A;
+    kmask &= kernelMask_GinCapable | kernelMask_A2A | kernelMask_Cft;
     if (!hasGin) kmask &= ~(kernelMask_GinOnly | kernelMask_A2A);
     if (comm->globalGinSupport != NCCL_GIN_CONNECTION_FULL) kmask &= ~kernelMask_A2A;
   } else {

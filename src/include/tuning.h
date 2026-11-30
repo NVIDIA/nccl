@@ -111,6 +111,10 @@ struct ncclTuningInput_t {
   int collNetSupport;
   int nvlsSupport;
   bool symAligned16B; // Check for TMA eligibility in sym scheduler
+  bool symInputAligned16B; // CFT requires the input window offset to be 16-byte aligned.
+  bool symHasSysmemSegment; // CFT requires windows backed entirely by device memory.
+  struct ncclDevrWindow* symRecvWin; // Hierarchical CFT validates counted registration and counter space.
+  size_t symRecvOffset;
   int captured;
   int inPlace;
   int minCTAs;  // resolved lower CTA bound (env > per-call > comm)

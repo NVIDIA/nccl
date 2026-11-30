@@ -63,6 +63,7 @@ alltoall_gin_algos = ["LL"]
 def is_gin_kernel(k):
   return k.algo in gin_algos or (k.coll == "AlltoAll" and k.algo in alltoall_gin_algos)
 tma_algos = ["TmaST", "TmaSTMC", "TmaLD", "RSxTmaLD_AGxTmaST"]
+cft_algos = ["RailA2A_Cft"]
 
 nvls_algos_by_coll = {
   "AllReduce": ["AGxLLMC_R","RSxLDMC_AGxSTMC"],
@@ -102,7 +103,7 @@ ty_to_cxxtype = {
 }
 
 def enumerate_kernels():
-  for algo in ["LL","LLMC","ST","STMC","TmaST","TmaSTMC","RailRing_LsaSTMC"]:
+  for algo in ["LL","LLMC","ST","STMC","TmaST","TmaSTMC","RailRing_LsaSTMC"] + cft_algos:
     yield Rec(coll="AllGather", algo=algo)
   for algo in ["LL"]:
     yield Rec(coll="AlltoAll", algo=algo)
@@ -117,6 +118,8 @@ def enumerate_kernels():
 
 def required_cuda(k):
   cudart, arch, specific_sms  = 0, 600, None
+  if k.algo in cft_algos:
+    cudart, arch = 13030, 1000
   is_tma = k.algo in tma_algos
   if is_tma:
     cudart = max(cudart, 12000)
@@ -146,13 +149,14 @@ def alltoall_gin_fbase(k):
 def kernel_fbase(k):
   fbase = alltoall_gin_fbase(k)
   if fbase is not None: return fbase
-  return coll_to_lower[k.coll] + ("_gin" if is_gin_kernel(k) else "")
+  return coll_to_lower[k.coll] + ("_cft" if k.algo in cft_algos else "_gin" if is_gin_kernel(k) else "")
 
 def kernel_fname(k):
   fbase = alltoall_gin_fbase(k)
   if fbase is not None: return fbase + '.cu'
   parts = [coll_to_lower[k.coll]]
   if is_gin_kernel(k): parts += ['gin']
+  if k.algo in cft_algos: parts += ['cft']
   if k.coll in reductions:
     if k.algo in ldmc_algos and k.ty.startswith('f8'):
       parts += [k.red, k.ty, k.algo]

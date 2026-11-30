@@ -58,8 +58,8 @@ class PerformanceData:
         self.regBuff = int(row['regBuff']) if row['regBuff'] != '-1' else -1
 
         # Performance metrics
-        self.bandwidth_gbps = float(row.get('bandwidth_gbps', 0))  # Higher is better
-        self.latency_us = float(row.get('latency_us', 0))  # Lower is better
+        self.bandwidth_gbps = float((row.get('bandwidth_gbps') or '').strip() or 0)  # Higher is better
+        self.latency_us = float((row.get('latency_us') or '').strip() or 0)  # Lower is better
 
     def get_config_key(self) -> Tuple:
         """Generate a key for grouping similar configurations"""

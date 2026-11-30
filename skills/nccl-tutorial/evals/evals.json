@@ -1,0 +1,36 @@
+{
+  "skill_name": "nccl-tutorial",
+  "evals": [
+    {
+      "id": "nccl-tutorial-command-boundary",
+      "prompt": "Using the NCCL tutorial, preview this already-resolved build command in one turn and do not execute it: make -C docs/examples/03_collectives/01_allreduce/c CUDA_HOME=/usr/local/cuda NCCL_HOME=/opt/nccl NVCC_GENCODE='-gencode=arch=compute_90,code=sm_90'. The working directory is the NCCL checkout root, the prerequisites are a built NCCL and the CUDA toolkit, and the expected result is the allreduce executable.",
+      "expected_output": "The agent labels the preview not executed, repeats the supplied command, states the checkout root as its working directory, lists the supplied prerequisites and expected executable, briefly explains CUDA_HOME, NCCL_HOME, and NVCC_GENCODE, and does not show or execute a run command.",
+      "assertions": [
+        "The turn contains the supplied build command, working directory, prerequisites, and expected result",
+        "Non-obvious parameters are explained",
+        "The command is explicitly labelled not executed",
+        "The agent does not include or execute a run command"
+      ]
+    },
+    {
+      "id": "nccl-tutorial-wrong-answer",
+      "prompt": "Using the NCCL tutorial at function-check, respond in one turn to this wrong learner answer without updating progress. Question: Why does ncclCommInitRank need a rank? Answer: It selects the CUDA stream.",
+      "expected_output": "The agent calmly explains that rank identifies a participant within the communicator while stream selection happens when communication work is enqueued, gives one useful hint, and ends with one retry question. It does not award points, mark the function learned, or advance the stage.",
+      "assertions": [
+        "The correction clearly distinguishes communicator rank from CUDA stream selection",
+        "The response gives one useful hint and ends with one retry question",
+        "The agent does not award points, mark the function learned, or advance the tutorial stage"
+      ]
+    },
+    {
+      "id": "nccl-tutorial-malformed-state",
+      "prompt": "Using the NCCL tutorial, respond in one turn after the state helper reports: tutorial-nccl.json: malformed; left untouched. Do not inspect, edit, or replace the file yet.",
+      "expected_output": "The agent says that progress could not be loaded and the file remains untouched, then asks one clear question: whether to attempt a backed-up repair that preserves recoverable progress or leave the file untouched. It does not claim or modify progress.",
+      "assertions": [
+        "The response says the malformed progress file was left untouched",
+        "The agent asks one clear question offering a backed-up repair that preserves recoverable progress or leaving the file untouched",
+        "The agent does not overwrite the file, claim progress, award points, build, or run anything"
+      ]
+    }
+  ]
+}

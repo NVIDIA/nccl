@@ -352,6 +352,8 @@ static int ncclGetBackendPriority(struct ncclGinBackendState* backend) {
   case NCCL_GIN_TYPE_EFA_GDA:
   case NCCL_GIN_TYPE_GPI:
     return 2;
+  case NCCL_GIN_TYPE_MRC_GDA:
+    return 3;
   default:
     return INT_MAX;
   }

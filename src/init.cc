@@ -2063,8 +2063,15 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
   }
 
   isOneLsaTeams = ncclDevrIsOneLsaTeam(comm);
-  comm->symmetricSupport = comm->isAllCudaP2p && ncclParamWinEnable() && ncclCuMemEnable() &&
-                           (comm->globalGinSupport != NCCL_GIN_CONNECTION_NONE || isOneLsaTeams);
+  comm->symmetricSupport = comm->isAllCudaP2p && ncclParamWinEnable() && ncclCuMemEnable();
+  // Without GIN, a single LSA or CFT team must span the communicator.
+  if (comm->symmetricSupport && !isOneLsaTeams && comm->globalGinSupport == NCCL_GIN_CONNECTION_NONE) {
+    int cftSize = 0, cftMcSize = 0;
+    if (comm->gpuCftSupport != 0) {
+      NCCLCHECKGOTO(computeCftSizes(comm, &cftSize, &cftMcSize), ret, fail);
+    }
+    comm->symmetricSupport = cftSize == comm->nRanks;
+  }
 
   comm->hostRmaSupport =
     comm->config.numRmaCtx > 0 && comm->symmetricSupport && (isOneLsaTeams || comm->globalRmaProxySupport);

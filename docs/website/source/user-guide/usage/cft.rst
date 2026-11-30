@@ -60,6 +60,10 @@ world ranks. Use :c:func:`ncclTeamCft` or :c:func:`ncclTeamCftMultimem` on the
 host side, and the corresponding device overloads in kernels, to obtain the
 team layout.
 
+CFT teams can span multiple LSA teams without GIN support or
+``NCCL_MNNVL_CROSS_CLIQUE=1``. The CFT team sizes do not need to match the LSA
+team size.
+
 Use logical endpoint query helpers to translate a registered window, byte
 offset, and peer into the values consumed by :cpp:class:`ncclCft` operations.
 For device-side kernels, :cpp:func:`ncclGetCftLeInfo` accepts a CFT-team peer

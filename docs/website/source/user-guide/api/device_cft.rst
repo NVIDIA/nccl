@@ -119,6 +119,7 @@ address peers.
    .. c:enumerator:: NCCL_CFT_TEAM_HIER_LSA
 
       Hierarchical CFT team includes ranks that are part of the CFT unicast group and share the same index across different LSA groups.
+      This mode requires the LSA team size to divide the flat CFT team size.
 
 Logical Endpoint Queries
 ========================

@@ -115,9 +115,9 @@ ncclResult_t computeCftSizes(struct ncclComm* comm, int* cftSize, int* cftMcSize
     int ucCliqueSize = computeCftCliqueSize(comm, /*multicast=*/false);
     int mcCliqueSize = comm->gpuCftMulticastSupport ? computeCftCliqueSize(comm, /*multicast=*/true) : 1;
     if (ucCliqueSize != 0 && mcCliqueSize != 0) {
-      if (ucCliqueSize % lsaSize != 0 || ucCliqueSize % mcCliqueSize != 0) {
-        WARN("CUDA logical-endpoint clique sizes are incompatible with the CFT hierarchy: UC %d, MC %d, LSA %d",
-             ucCliqueSize, mcCliqueSize, lsaSize);
+      if (ucCliqueSize % mcCliqueSize != 0) {
+        WARN("CUDA logical-endpoint clique sizes are incompatible with the CFT hierarchy: UC %d, MC %d", ucCliqueSize,
+             mcCliqueSize);
         return ncclInternalError;
       }
 

@@ -956,6 +956,21 @@ static ncclResult_t symMemoryObtain(struct ncclComm* comm, CUmemGenericAllocatio
     }
   }
 
+  // Symmetric kernels may activate CFT before their first counted window is
+  // registered. Activate counted counterparts before binding that memory.
+  if (counted && ncclDevrWinRegEnabled(mem->winFlags, ncclDevrRegisterCft) &&
+      devr->le[0].baseId != NCCL_LE_ID_INVALID) {
+    NCCLCHECKGOTO(symTeamObtain(comm, ncclTeamCft(comm), /*multimem=*/false, /*counted=*/true, /*uc=*/true,
+                                /*mc=*/false, /*outTeam=*/nullptr, /*needBarrier=*/nullptr),
+                  ret, fail_mem_space_teams);
+    for (struct ncclDevrTeam* t = devr->teamHead; t != nullptr; t = t->next) {
+      if (t->mcLeId[0] == NCCL_LE_ID_INVALID) continue;
+      NCCLCHECKGOTO(symTeamObtain(comm, t->team, /*multimem=*/false, /*counted=*/true, /*uc=*/false, /*mc=*/true,
+                                  /*outTeam=*/nullptr, /*needBarrier=*/nullptr),
+                    ret, fail_mem_space_teams);
+    }
+  }
+
   // Bind new memory with each existing team.
   for (struct ncclDevrTeam* t = devr->teamHead; t != nullptr; t = t->next) {
     NCCLCHECKGOTO(symBindTeamMemory(comm, t, mem), ret, fail_mem_space_teams);

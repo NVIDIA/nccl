@@ -291,6 +291,7 @@ enum ncclSymkKernelId {
 
   // Append new kernels so existing tuning IDs remain stable.
   ncclSymkKernelId_AlltoAll_LL,
+  ncclSymkKernelId_AllGather_RailA2A_Cft,
 
   ncclSymkKernelId_Count
 };
@@ -308,7 +309,8 @@ constexpr char const* ncclSymKernelStr[] = {
   "AllReduce_Ring_Simple", "AllReduce_Tree_Simple", "AllGather_Ring_Simple", "ReduceScatter_Ring_Simple",
   "Broadcast_Ring_Simple", "Reduce_Ring_Simple", "AllReduce_Ring_LL", "AllReduce_Tree_LL", "AllGather_Ring_LL",
   "ReduceScatter_Ring_LL", "Broadcast_Ring_LL", "Reduce_Ring_LL", "AllReduce_Ring_LL128", "AllReduce_Tree_LL128",
-  "AllGather_Ring_LL128", "ReduceScatter_Ring_LL128", "Broadcast_Ring_LL128", "Reduce_Ring_LL128", "AlltoAll_LL"
+  "AllGather_Ring_LL128", "ReduceScatter_Ring_LL128", "Broadcast_Ring_LL128", "Reduce_Ring_LL128", "AlltoAll_LL",
+  "AllGather_RailA2A_Cft"
 };
 
 // Per-channel view of the finalized topology ring for this rank. index is this rank's position in the ring when rank
@@ -531,6 +533,7 @@ ncclSymkKernelMask ncclSymkLLKernelMask();
 ncclSymkKernelMask ncclSymkDynamicSmemKernelMask();
 ncclSymkKernelMask ncclSymkTmaKernelMask();
 ncclSymkKernelMask ncclSymkGinKernelMask();
+ncclSymkKernelMask ncclSymkCftKernelMask();
 ncclSymkKernelMask ncclGenkKernelMask();
 ncclSymkKernelMask ncclSymkAGKernelMask();
 ncclSymkKernelMask ncclSymkARKernelMask();
@@ -539,6 +542,11 @@ ncclSymkKernelMask ncclSymkNonGenkKernelMask();
 size_t ncclSymkGinChunkBytes(ncclFunc_t func, bool* forced);
 
 constexpr int ncclSymkAllGather_RailRing_ChunkSize = 1 << 20;
+constexpr int ncclSymkAllGatherCftChunkBytes = 32 << 10;
+constexpr uint32_t ncclSymkAllGatherCftMBarrierMaxBytes = ((1u << 20) - 1) * 16;
+constexpr int ncclSymkAllGatherCftHierBufferCount = 4;
+constexpr int ncclSymkAllGatherCftHierSmemBytes = ncclSymkAllGatherCftHierBufferCount * ncclSymkAllGatherCftChunkBytes;
+constexpr size_t ncclSymkAllGatherCftCounterAlign = 256;
 
 constexpr int ncclSymkMinWarpsPerBlock = 4;
 constexpr int ncclSymkBytePerPack = 16;

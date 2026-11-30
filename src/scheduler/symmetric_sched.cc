@@ -70,12 +70,14 @@ static bool symTaskHasForcedTuning(struct ncclComm* comm, ncclFunc_t func) {
 }
 
 // Match device deep-tier gate: uint32_t(input.offset - output.offset) % 16 == 0.
-static ncclResult_t symBatchAlignment(struct ncclTaskColl* headTask, bool* relativeAligned16B) {
+static ncclResult_t symBatchAlignment(struct ncclTaskColl* headTask, bool* relativeAligned16B, bool* inputAligned16B) {
   *relativeAligned16B = true;
+  *inputAligned16B = true;
   for (struct ncclTaskColl* t = headTask; t != nullptr; t = t->isSymLast ? nullptr : t->next) {
     size_t inputOff = t->sendWin ? (uintptr_t)t->sendbuff - (uintptr_t)t->sendWin->userPtr : (uintptr_t)t->sendbuff;
     size_t outputOff = t->recvWin ? (uintptr_t)t->recvbuff - (uintptr_t)t->recvWin->userPtr : (uintptr_t)t->recvbuff;
     *relativeAligned16B &= uint32_t(inputOff - outputOff) % 16 == 0;
+    *inputAligned16B &= inputOff % 16 == 0;
     if (t->isSymLast) break;
   }
   return ncclSuccess;
@@ -187,13 +189,15 @@ ncclResult_t ncclMakeSymmetricTaskList(struct ncclComm* comm, struct ncclTaskCol
       }
       struct ncclTuningInput_t input = {};
       input.comm = comm;
-      input.tuningMask = NCCL_TUNING_MASK_SYM_KERNELS;
+      // CFT uses its own teams; retain the legacy cross-clique restriction for other kernels.
+      input.tuningMask = comm->p2pCrossClique ? uint64_t(ncclSymkCftKernelMask()) << NCCL_TUNING_SYM_KERNEL_ID_OFFSET :
+                                                NCCL_TUNING_MASK_SYM_KERNELS;
       // Env (NCCL_ALGO/PROTO/SYM_KERNEL) is a global override that wins over per-call
       // algSelection for any function it forced.
       uint64_t effAlgMask = symTaskHasForcedTuning(comm, headTask->func) ? 0 : headTask->algMask;
       if (effAlgMask != 0) {
         uint64_t symkMask = effAlgMask & NCCL_TUNING_MASK_SYM_KERNELS;
-        if (symkMask != 0) input.tuningMask = symkMask;
+        if (symkMask != 0) input.tuningMask &= symkMask;
       }
       // A selection naming general kernels too must still reach the legacy fallback below,
       // so the symmetric-only hard error stays here rather than inside the tuner.
@@ -211,7 +215,12 @@ ncclResult_t ncclMakeSymmetricTaskList(struct ncclComm* comm, struct ncclTaskCol
       input.inPlace = nWorks == 1 && headTask->func == ncclFuncAllGather &&
                       ncclAllGatherIsInPlace(headTask->sendbuff, headTask->recvbuff, comm->rank,
                                              headTask->count * ncclTypeSize(headTask->datatype));
-      NCCLCHECK(symBatchAlignment(headTask, &input.symAligned16B));
+      NCCLCHECK(symBatchAlignment(headTask, &input.symAligned16B, &input.symInputAligned16B));
+      input.symHasSysmemSegment =
+        ncclDevrWindowHasSysmemSegment(headTask->sendWin) || ncclDevrWindowHasSysmemSegment(headTask->recvWin);
+      input.symRecvWin = headTask->recvWin;
+      input.symRecvOffset =
+        headTask->recvWin ? (uintptr_t)headTask->recvbuff - (uintptr_t)headTask->recvWin->userPtr : 0;
       input.chunkSteps = headTask->chunkSteps;
       input.sliceSteps = headTask->sliceSteps;
       input.minCTAs = headTask->minCTAs;
@@ -343,7 +352,11 @@ static ncclResult_t ncclSymmetricTaskSchedulerImpl(
   plan->kernelFn = (profilerEnabled && kernelListProfile[kernelIndex] != nullptr) ? kernelListProfile[kernelIndex] :
                                                                                     kernelList[kernelIndex];
   int maxDynamicSmem = kernelMaxDynamicSmem[kernelIndex];
-  plan->kernelDynSmem = (1 & ncclSymkDynamicSmemKernelMask() >> (int)kernelId) ? maxDynamicSmem : 0;
+  if (kernelId == ncclSymkKernelId_AllGather_RailA2A_Cft) {
+    plan->kernelDynSmem = ncclSymkAllGatherCftHierSmemBytes;
+  } else {
+    plan->kernelDynSmem = (1 & ncclSymkDynamicSmemKernelMask() >> (int)kernelId) ? maxDynamicSmem : 0;
+  }
   task = headTask;
   while (task != nullptr && task->devFuncId == devFuncId) {
     workCount++;

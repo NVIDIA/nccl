@@ -70,6 +70,9 @@ static ncclResult_t fillCollTuningInput(struct ncclComm* comm, struct ncclRawTas
   NCCLCHECK(ncclDevrFindWindow(comm, raw->sendbuff, &sendWin));
   NCCLCHECK(ncclDevrFindWindow(comm, raw->recvbuff, &recvWin));
   in->winRegType = ncclSymSendNonregRecvNonreg;
+  in->symHasSysmemSegment = ncclDevrWindowHasSysmemSegment(sendWin) || ncclDevrWindowHasSysmemSegment(recvWin);
+  in->symRecvWin = recvWin;
+  in->symRecvOffset = recvWin ? (uintptr_t)raw->recvbuff - (uintptr_t)recvWin->userPtr : 0;
   if (sendWin != nullptr || recvWin != nullptr) {
     NCCLCHECK(ncclGetSymRegType(sendWin, recvWin, &in->winRegType));
   }
@@ -90,6 +93,7 @@ static ncclResult_t fillCollTuningInput(struct ncclComm* comm, struct ncclRawTas
     size_t inputOff = sendWin ? (uintptr_t)raw->sendbuff - (uintptr_t)sendWin->userPtr : (uintptr_t)raw->sendbuff;
     size_t outputOff = recvWin ? (uintptr_t)raw->recvbuff - (uintptr_t)recvWin->userPtr : (uintptr_t)raw->recvbuff;
     in->symAligned16B = (uint32_t(inputOff - outputOff) % 16 == 0);
+    in->symInputAligned16B = inputOff % 16 == 0;
   }
 
   // Registration covers the user buffers, whose element type is unchanged by

@@ -305,6 +305,7 @@ Enable order: Broadcast, Reduce, AllGather, ReduceScatter, AllReduce, AlltoAll
   {nullptr, ncclTuningSymkModelSim, nullptr, {1, 0, 0, 0, 0}, {}}, // Broadcast_Ring_LL128
   {nullptr, ncclTuningSymkModelSim, nullptr, {0, 1, 0, 0, 0}, {}}, // Reduce_Ring_LL128
   {nullptr, ncclTuningSymkModelSim, nullptr, {0, 0, 0, 0, 0, 1}, {}}, // AlltoAll_LL
+  {nullptr, ncclTuningSymkModelSim, nullptr, {0, 0, 1, 0, 0}, {}}, // AllGather_RailA2A_Cft
   {nullptr, ncclTuningCeModelSim, nullptr, {0, 0, 1, 0, 0}, {}}, // CE AllGather Unicast
   {nullptr, ncclTuningCeModelSim, nullptr, {0, 0, 1, 0, 0}, {}}, // CE AllGather Multicast
   {nullptr, nullptr, nullptr, {0}, {}},             // CE Coll P2P Unicast

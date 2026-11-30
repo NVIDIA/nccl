@@ -51,7 +51,7 @@ struct ncclSymSchedKernelPlan {
 };
 
 // kernelIndex selects the symmetric kernel. groupSeq is 0 when tasks share a launch.
-// LL tasks cannot be grouped and configured tasks must not be, so each one gets a unique groupSeq.
+// LL and CFT tasks cannot be grouped and configured tasks must not be, so each one gets a unique groupSeq.
 struct ncclSymSchedKernelTaskGroupKey {
   int kernelIndex;
   int groupSeq;
@@ -230,13 +230,13 @@ static ncclResult_t symSchedEnqueueKernelTask(struct ncclComm* comm, struct nccl
   struct ncclDevRedOpFull opDev = symSchedSymkOpDev(comm, taskInfo);
   struct ncclSymSchedKernelTaskGroupKey key = {};
   key.kernelIndex = ncclSymkGetKernelIndex((ncclSymkKernelId)symKernelId, opDev.op, raw->datatype);
-  // LL kernels do not support grouping, so each LL task gets its own group.
-  bool isLLKernel = ((1 << symKernelId) & ncclSymkLLKernelMask()) != 0;
+  // LL and CFT kernels do not support grouping, so each task gets its own group.
+  bool isUngroupedKernel = ((1ull << symKernelId) & (ncclSymkLLKernelMask() | ncclSymkCftKernelMask())) != 0;
   // A task with per-call CTA bounds, algorithm selection, launch-completion event or a non-default
   // CTA policy also gets its own group, so its configuration applies to its launch only.
   bool isolate =
     ncclCollConfigNeedAggIsolate(&taskInfo->raw->collConfig) || taskInfo->tuningIn.CTAPolicy != comm->config.CTAPolicy;
-  key.groupSeq = (isLLKernel || isolate) ? ++streamPlan->groupSeq : 0;
+  key.groupSeq = (isUngroupedKernel || isolate) ? ++streamPlan->groupSeq : 0;
 
   auto inserted = streamPlan->kernelTaskGroup.emplace(key, ncclSymSchedTaskQueue{});
   ncclIntruQueueEnqueue(&inserted.first->second, taskInfo);

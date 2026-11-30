@@ -49,6 +49,20 @@ class OptimizationMetricTests(unittest.TestCase):
                 _, data = self.load([("tree", "5")], metric, include_metric=False)
                 self.assertEqual(data, [])
 
+    def test_blank_unselected_metric_does_not_discard_winner(self):
+        for metric in ["latency_us", "bandwidth_gbps"]:
+            with self.subTest(metric=metric):
+                other = "latency_us" if metric == "bandwidth_gbps" else "bandwidth_gbps"
+                with self.path.open("w", newline="") as stream:
+                    writer = csv.writer(stream)
+                    writer.writerow(self.fields + [metric, other])
+                    for algorithm, value, optional in [("tree", "5", "1"), ("ring", "9" if metric == "bandwidth_gbps" else "2", "")]:
+                        writer.writerow(["allreduce", 1024, algorithm, "simple", 4, 1, 8, 1, 0, value, optional])
+                optimizer = ConfigOptimizer(metric)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    configs = optimizer.optimize_configurations(optimizer.load_data(str(self.path)))
+                self.assertEqual(configs[0].split(",")[3], "ring")
+
     def test_zero_measurement_is_valid(self):
         for metric in ["latency_us", "bandwidth_gbps"]:
             with self.subTest(metric=metric):

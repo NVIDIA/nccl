@@ -535,25 +535,13 @@ fail:
   goto exit;
 }
 
-/*
-  Get a model estimate for a given input.
-  This will get a model estimate for the given input.
-  If the input is invalid, it will return an invalid argument error.
-  If the model is not enabled, it will return a success with a time of 0.
-*/
-ncclResult_t ncclTuningCostModelSimModel(int id, struct ncclTuningInput_t* const input,
-                                         struct ncclTuningResult_t* const result) {
+static ncclResult_t simulateModel(int id, struct ncclTuningInput_t* const input,
+                                  struct ncclTuningResult_t* const result) {
   struct ncclTuningModelEntry_t* model = nullptr;
   ncclResult_t ret = ncclSuccess;
-  int tuningFunc = ncclTuningFuncIndex(input->func);
-  if (tuningFunc < 0) goto not_valid;
-  result->forced = input->comm->tuningContext.forced[tuningFunc];
   NCCLCHECKGOTO(getModelEntry(input->comm->minCompCap, id, &model), ret, not_valid);
   if (model == nullptr) {
     ret = ncclInternalError;
-    goto not_valid;
-  }
-  if (input->comm->tuningContext.enabled[id][tuningFunc] == 0) {
     goto not_valid;
   }
   if (model->model != nullptr) {
@@ -570,4 +558,26 @@ not_valid:
   result->timeUs = NCCL_TUNING_IGNORE;
   result->valid = 0;
   goto exit;
+}
+
+ncclResult_t ncclTuningCostModelSimModel(int id, struct ncclTuningInput_t* const input,
+                                         struct ncclTuningResult_t* const result) {
+  if (id < 0 || id >= NCCL_TUNING_COUNT) return ncclInvalidArgument;
+  int tuningFunc = ncclTuningFuncIndex(input->func);
+  if (tuningFunc < 0 || input->comm->tuningContext.enabled[id][tuningFunc] == 0) {
+    result->timeUs = NCCL_TUNING_IGNORE;
+    result->valid = 0;
+    return ncclSuccess;
+  }
+  result->forced = input->comm->tuningContext.forced[tuningFunc];
+  return simulateModel(id, input, result);
+}
+
+ncclResult_t ncclTuningCostModelSimGeneral(struct ncclTuningInput_t* const input,
+                                           struct ncclTuningResult_t* const result) {
+  if (result->algo < 0 || result->algo >= NCCL_NUM_ALGORITHMS || result->proto < 0 ||
+      result->proto >= NCCL_NUM_PROTOCOLS)
+    return ncclInvalidArgument;
+  result->id = result->algo * NCCL_NUM_PROTOCOLS + result->proto;
+  return simulateModel(result->id, input, result);
 }

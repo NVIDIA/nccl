@@ -1704,6 +1704,16 @@ static void ncclDevCommEfaGdaDump(void* handle) {
   printf("    EFA_GDA handle %p\n", handle);
 }
 
+#include "nccl_device/gin/mrc/gin_mrc_dev.h"
+static void ncclDevCommMrcDump(void* handle) {
+  struct ncclGinMrcGPUContext ctx;
+  if (cudaMemcpy(&ctx, handle, sizeof(ctx), cudaMemcpyDeviceToHost) == cudaSuccess) {
+    printf("    MRC qps %p peers %p self loop %s\n", ctx.qps, ctx.peers, ctx.self_loop_off ? "off" : "on");
+    printf("    MRC signals %p base %p rdw ids %u counters %p\n", ctx.signals, ctx.signal_base, ctx.rdw_signal_base,
+           ctx.counters);
+  }
+}
+
 #include "nccl_device/gin/proxy/gin_proxy_device_host_common.h"
 static void ncclDevCommProxyDump(void* handle) {
   ncclGinProxyGpuCtx_t ctx;
@@ -1718,6 +1728,9 @@ static void ncclDevCommGdakiDump(void* handle) {
 }
 static void ncclDevCommEfaGdaDump(void* handle) {
   printf("    EFA_GDA handle %p (detailed dump not available on Windows)\n", handle);
+}
+static void ncclDevCommMrcDump(void* handle) {
+  printf("    MRC handle %p (detailed dump not available on Windows)\n", handle);
 }
 static void ncclDevCommProxyDump(void* handle) {
   printf("    PROXY handle %p (detailed dump not available on Windows)\n", handle);
@@ -1739,6 +1752,7 @@ void ncclDevCommDump(struct ncclDevComm* devComm) {
     printf("   [%d] %d %p\n", c, devComm->ginNetDeviceTypes[c], devComm->ginHandles[c]);
     if (devComm->ginNetDeviceTypes[c] == NCCL_GIN_TYPE_GDAKI) ncclDevCommGdakiDump(devComm->ginHandles[c]);
     if (devComm->ginNetDeviceTypes[c] == NCCL_GIN_TYPE_EFA_GDA) ncclDevCommEfaGdaDump(devComm->ginHandles[c]);
+    if (devComm->ginNetDeviceTypes[c] == NCCL_GIN_TYPE_MRC_GDA) ncclDevCommMrcDump(devComm->ginHandles[c]);
     if (devComm->ginNetDeviceTypes[c] == NCCL_GIN_TYPE_PROXY) ncclDevCommProxyDump(devComm->ginHandles[c]);
   }
   printf("  Signals  %d shadows %p\n", devComm->ginSignalCount, devComm->ginSignalShadows);

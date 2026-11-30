@@ -248,6 +248,11 @@ $(INCDIR)/nccl_device/gin/efa_gda/%.h: include/nccl_device/gin/efa_gda/%.h
 	mkdir -p $(INCDIR)/nccl_device/gin/efa_gda
 	install -m 644 $< $@
 
+$(INCDIR)/nccl_device/gin/mrc/%.h: include/nccl_device/gin/mrc/%.h
+	@printf "Grabbing   %-35s > %s\n" $< $@
+	mkdir -p $(INCDIR)/nccl_device/gin/mrc
+	install -m 644 $< $@
+
 $(EFA_DP_DIRECT_INC_INSTALL)/include/device/%.cuh: $(EFA_DP_DIRECT_HOME)/include/device/%.cuh
 	@printf "Grabbing   %-35s > %s\n" $< $@
 	mkdir -p $(EFA_DP_DIRECT_INC_INSTALL)/include/device

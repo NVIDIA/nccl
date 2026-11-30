@@ -377,6 +377,12 @@ ncclGinType_t
       `getting started guide <https://github.com/aws/aws-ofi-nccl/blob/master/doc/gin-getting-started.md>`_
       for details. Available since NCCL 2.31.
 
+   .. c:enumerator:: NCCL_GIN_TYPE_MRC_GDA
+
+      Multi-Path Reliable Connection (MRC) GPUDirect Async (GDA) GIN type. Requires the MRC
+      GIN plugin for NCCL (``libnccl-gin-mrc.so``) - see the
+      `MRC NCCL plugin <https://github.com/microsoft/mrc-nccl-plugin>`_ for details.
+
 .. _device_api_gin_connection_type:
 
 ncclGinConnectionType_t

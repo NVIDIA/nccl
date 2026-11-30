@@ -78,6 +78,9 @@ struct rasDiagnosticsNetDeviceData {
   uint64_t hostHash; // reporting rank's node identity, for counting nodes per device group
   int speed;         // Mbps, from the network plugin
   int port;
+  int16_t railId; // from the network plugin, NCCL_NET_ID_UNDEF when it assigned none
+  int16_t planeId;
+  int16_t order; // index in the network plugin's device list, the order NCCL pairs the devices of two nodes by
   int8_t netDeviceType;
   int8_t linkLayer; // RAS_DIAG_NET_LINK_*
   int8_t portState; // IB port state, e.g. 4 for ACTIVE
@@ -89,11 +92,14 @@ struct rasDiagnosticsNetDeviceData {
   // Marker records only: the rank used a recognized IB verbs plugin, so it was expected to report a
   // device and its NICs went uninspected, as opposed to a plugin this check does not inspect at all.
   int8_t ibVerbsWithoutDevice;
+  int8_t railMissing; // NCCL merges devices by rail on this rank, yet none has a rail and none is merged
   char name[RAS_DIAG_NET_DEVICE_NAME_LEN];
+  char netPlugin[RAS_DIAG_NET_PLUGIN_NAME_LEN]; // network plugin the rank uses, on marker records too
 };
 
 int rasDiagnosticsNetDevicePrepare(const struct ncclTopoNetPropertiesSnapshot* netProps, int nNetProps,
                                    uint64_t hostHash, char* out, size_t outStride, int capacity);
+bool rasDiagnosticsNetRailMissing(const struct ncclTopoNetPropertiesSnapshot* netProps, int nNetProps);
 // The root exists so that the test can point the reader at a tree it built; callers use the default.
 void rasDiagnosticsNetReadPortAttrs(struct rasDiagnosticsNetDeviceData* netData,
                                     const char* sysfsRoot = "/sys/class/infiniband");

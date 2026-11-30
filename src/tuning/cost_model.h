@@ -42,6 +42,10 @@ ncclResult_t ncclTuningCostModelInit(struct ncclComm* comm);
 ncclResult_t ncclTuningCostModelFinalize(struct ncclComm* comm);
 ncclResult_t ncclTuningCostModelSimModel(int id, struct ncclTuningInput_t* const input,
                                          struct ncclTuningResult_t* const result);
+// Evaluate the initialized platform model for an algorithm/protocol, independently of
+// whether that Legacy entry is enabled for selection (GenK can reuse its estimate).
+ncclResult_t ncclTuningCostModelSimGeneral(struct ncclTuningInput_t* const input,
+                                           struct ncclTuningResult_t* const result);
 
 //////////
 // General Models

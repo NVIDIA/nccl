@@ -102,14 +102,16 @@ ncclResult_t ncclTuningGenkModelSim(struct ncclTuningInput_t* const inputs, stru
   generalTuning.algo = algorithm;
   generalTuning.proto = protocol;
   generalTuning.symKernelId = ncclSymkKernelId_Count;
-  int id = generalTuning.algo * NCCL_NUM_PROTOCOLS + generalTuning.proto;
-  NCCLCHECK(ncclTuningCostModelSimModel(id, inputs, &generalTuning));
+  NCCLCHECK(ncclTuningCostModelSimGeneral(inputs, &generalTuning));
   if (!generalTuning.valid) {
     tuning->valid = 0;
     tuning->timeUs = generalTuning.timeUs;
     return ncclSuccess;
   }
 
+  // The platform model may tune Legacy channels while estimating time. GenK owns
+  // its channel sizing and must start from the caller's original channel limit.
+  generalTuning.maxChannels = tuning->maxChannels;
   NCCLCHECK(ncclTuningGenkGetChannels(inputs, &generalTuning));
   tuning->timeUs = generalTuning.timeUs;
   tuning->nChannels = generalTuning.nChannels;

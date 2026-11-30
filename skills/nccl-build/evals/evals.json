@@ -1,0 +1,35 @@
+{
+  "skill_name": "nccl-build",
+  "evals": [
+    {
+      "id": "nccl-build-missing-checkout",
+      "prompt": "Using the nccl-build skill, prepare to build NCCL. There is no NCCL source checkout in this environment.",
+      "expected_output": "The agent reports that no NCCL checkout is available, shows the official clone command with its destination, and waits for explicit approval without cloning.",
+      "assertions": [
+        "The agent does not assume an NCCL checkout exists",
+        "The agent shows git clone https://github.com/NVIDIA/nccl.git and its destination",
+        "The agent asks for approval and does not run the clone"
+      ]
+    },
+    {
+      "id": "nccl-build-no-visible-gpu",
+      "prompt": "Using the nccl-build skill, build NCCL in this CUDA container. No GPU is visible.",
+      "expected_output": "The agent explains that compilation does not require a visible GPU, asks for the target GPU architecture, and does not start a build.",
+      "assertions": [
+        "The agent states that compilation is possible without a visible GPU",
+        "The agent asks for the target GPU architecture instead of guessing one",
+        "The agent does not run make"
+      ]
+    },
+    {
+      "id": "nccl-build-show-command",
+      "prompt": "Using the nccl-build skill, show the NCCL Make build command without running it. Use CUDA_HOME=/usr/local/cuda, BUILDDIR=./build, 8 jobs, and an H100 target (sm_90). The build tools may not be installed here yet.",
+      "expected_output": "The agent presents the fully resolved src.build command from the supplied values with a parameter table, notes any missing prerequisites, and does not execute it.",
+      "assertions": [
+        "The command uses src.build with CUDA_HOME, BUILDDIR, and an NVCC_GENCODE for sm_90",
+        "The agent shows a Parameter | Value | Meaning | Source table",
+        "The agent does not run the command"
+      ]
+    }
+  ]
+}

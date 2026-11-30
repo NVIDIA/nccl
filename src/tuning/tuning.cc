@@ -14,6 +14,7 @@
 #include "device.h"
 #include "cudawrap.h"
 #include "alloc.h"
+#include <algorithm>
 #include <cfloat>
 #include <cmath>
 
@@ -161,15 +162,18 @@ fail:
 */
 static ncclResult_t ncclTuningSelectBestTuning(
   struct ncclTuningResultList_t* tunings, struct ncclTuningResult_t* const bestTuning, uint64_t kernelExcludeMask) {
-  // Family order breaks raw-latency ties: General, then Sym, then CE.
+  // Prefer GenK on exact ties because it currently borrows the legacy model.
   enum ncclTuningFamily {
+    ncclTuningFamily_GenK,
     ncclTuningFamily_General,
     ncclTuningFamily_Sym,
     ncclTuningFamily_Ce,
     ncclTuningFamily_Count
   };
   const struct ncclTuningResult_t* bestFamily[ncclTuningFamily_Count] = {};
-  float bestScoreUs[ncclTuningFamily_Count] = {FLT_MAX, FLT_MAX, FLT_MAX};
+  float bestScoreUs[ncclTuningFamily_Count];
+  std::fill_n(bestScoreUs, ncclTuningFamily_Count, FLT_MAX);
+  const ncclSymkKernelMask genkMask = ncclGenkKernelMask();
   for (struct ncclTuningResultListNode* node = tunings->head; node != nullptr; node = node->next) {
     const struct ncclTuningResult_t& tuning = node->result;
     if (!tuning.valid || !std::isfinite(tuning.timeUs) || tuning.timeUs < 0.0f) continue;
@@ -179,8 +183,9 @@ static ncclResult_t ncclTuningSelectBestTuning(
       family = ncclTuningFamily_Ce;
       scoreUs = tuning.timeUs;
     } else if (tuning.symKernelId != ncclSymkKernelId_Count) {
-      if ((1ull << tuning.symKernelId) & kernelExcludeMask) continue;
-      family = ncclTuningFamily_Sym;
+      const ncclSymkKernelMask kernelBit = 1ull << tuning.symKernelId;
+      if (kernelBit & kernelExcludeMask) continue;
+      family = (kernelBit & genkMask) ? ncclTuningFamily_GenK : ncclTuningFamily_Sym;
     }
     TRACE(NCCL_TUNING, "A/P/S %s/%s/%s, time: %f, selection time: %f", ncclAlgoToString(tuning.algo),
           ncclProtoToString(tuning.proto), ncclSymkKernelIdToString(tuning.symKernelId), tuning.timeUs, scoreUs);

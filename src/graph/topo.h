@@ -248,6 +248,8 @@ struct ncclTopoNetPropertiesSnapshot {
   ncclNetVDeviceProps_t vProps;
   int speed;
   int port;
+  int16_t railId;
+  int16_t planeId;
   ncclNetDeviceType netDeviceType;
   char name[PATH_MAX];
   char pciPath[PATH_MAX];

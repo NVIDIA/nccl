@@ -72,6 +72,8 @@ struct rasDiagnosticsRankHeader {
   int commNRanks;
 };
 
+#define RAS_DIAG_NET_PLUGIN_NAME_LEN 32
+
 // Local-only view of a communicator. The collector builds this while holding ncclCommsMutex,
 // then check-specific code consumes it after the lock is released. Owned values only; nothing
 // points into the communicator, the plugin, or the topology.
@@ -83,7 +85,9 @@ struct rasDiagnosticsCommSnapshot {
   int localRank;
   int localRanks;
   uint64_t hostHash;
+  char netPlugin[RAS_DIAG_NET_PLUGIN_NAME_LEN]; // name of the network plugin the communicator uses
   bool netIbVerbs; // known verbs plugin (InfiniBand or RoCE), so sysfs describes its devices (comm lock held)
+  bool netMergeByRail; // NCCL only merges the devices the plugin put on the same rail (comm lock held)
   struct ncclTopoNetPropertiesSnapshot* netProps; // owned; properties of every device the plugin exposes
   int nNetProps;
 };

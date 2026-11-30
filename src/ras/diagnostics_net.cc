@@ -41,11 +41,15 @@ static const char* const kRasDiagNetPhysStates[] = {
 #define RAS_DIAG_NET_PHYS_LINKUP 5
 
 static void rasDiagnosticsNetFormatProps(char* buffer, size_t size, const struct rasDiagnosticsNetDeviceData* netData) {
-  snprintf(buffer, size, "net device type=%s, speed=%d Mbps, link layer=%s%s, state=%s/%s",
+  char railPlane[32] = "";
+
+  if (netData->railId != NCCL_NET_ID_UNDEF || netData->planeId != NCCL_NET_ID_UNDEF)
+    snprintf(railPlane, sizeof(railPlane), ", rail=%d, plane=%d", netData->railId, netData->planeId);
+  snprintf(buffer, size, "net device type=%s, speed=%d Mbps, link layer=%s%s, state=%s/%s, order=%d%s",
            RAS_DIAG_NET_STR(kRasDiagNetDeviceTypes, netData->netDeviceType), netData->speed,
            RAS_DIAG_NET_STR(kRasDiagNetLinkLayers, netData->linkLayer), netData->dataDirect ? ", Data Direct" : "",
            RAS_DIAG_NET_STR(kRasDiagNetPortStates, netData->portState),
-           RAS_DIAG_NET_STR(kRasDiagNetPhysStates, netData->physState));
+           RAS_DIAG_NET_STR(kRasDiagNetPhysStates, netData->physState), netData->order, railPlane);
 }
 
 // Only single-port devices resolve (to port 1): the plugin's port number does not index sysfs.
@@ -133,6 +137,9 @@ int rasDiagnosticsNetDevicePrepare(const struct ncclTopoNetPropertiesSnapshot* n
       record->netDeviceType = member->netDeviceType;
       record->speed = member->speed;
       record->port = member->port;
+      record->railId = member->railId;
+      record->planeId = member->planeId;
+      record->order = (int16_t)(member - netProps);
       snprintf(record->name, sizeof(record->name), "%.*s", (int)sizeof(record->name) - 1, member->name);
       count++;
     }
@@ -140,9 +147,22 @@ int rasDiagnosticsNetDevicePrepare(const struct ncclTopoNetPropertiesSnapshot* n
   return count;
 }
 
+// Several devices, none with a rail and none merged: where NCCL merges devices by rail, they all stay apart.
+bool rasDiagnosticsNetRailMissing(const struct ncclTopoNetPropertiesSnapshot* netProps, int nNetProps) {
+  int nDevices = 0;
+  for (int dev = 0; dev < nNetProps; dev++) {
+    const struct ncclTopoNetPropertiesSnapshot* props = netProps + dev;
+    if (!props->propertiesValid) continue;
+    if (props->railId != NCCL_NET_ID_UNDEF || props->vProps.ndevs > 1) return false;
+    nDevices++;
+  }
+  return nDevices > 1;
+}
+
 static ncclResult_t rasDiagnosticsNetDeviceFillLocalRecords(
   const struct rasDiagnosticsCommSnapshot* comm, char* records, size_t recordStride, int maxRecords, int* nRecords) {
   char* checkData = records + sizeof(struct rasDiagnosticsRankHeader);
+  const bool railMissing = comm->netMergeByRail && rasDiagnosticsNetRailMissing(comm->netProps, comm->nNetProps);
 
   *nRecords = 0;
   if (comm->netIbVerbs)
@@ -155,6 +175,8 @@ static ncclResult_t rasDiagnosticsNetDeviceFillLocalRecords(
         (struct rasDiagnosticsNetDeviceData*)(checkData + (size_t)i * recordStride);
 
       rasDiagnosticsNetReadPortAttrs(netData);
+      snprintf(netData->netPlugin, sizeof(netData->netPlugin), "%s", comm->netPlugin);
+      netData->railMissing = railMissing;
       // The read can rename "<device>_dma" onto the same port as "<device>", so deduplicate again.
       if (rasDiagnosticsNetDeviceSeen(checkData, recordStride, nUnique, netData->name, netData->port)) continue;
       // The caller writes the rank headers once the count is final.
@@ -173,6 +195,7 @@ static ncclResult_t rasDiagnosticsNetDeviceFillLocalRecords(
   memset(netData, 0, sizeof(*netData));
   netData->hostHash = comm->hostHash;
   netData->ibVerbsWithoutDevice = comm->netIbVerbs;
+  snprintf(netData->netPlugin, sizeof(netData->netPlugin), "%s", comm->netPlugin);
   *nRecords = 1;
   return ncclSuccess;
 }
@@ -293,6 +316,11 @@ ncclResult_t rasDiagnosticsNetDeviceSummarize(
       rasDiagnosticsRankHeaderFromRecord(records + (size_t)commStart * recordStride);
     ncclUniquePtr<uint8_t> seenRanks;
     char* commRecords = records + (size_t)commStart * recordStride;
+    const char* netPlugin = rasDiagnosticsNetDataFromRecord(commRecords)->netPlugin;
+    int pluginRanks[RAS_DIAG_RANK_SET_MAX]; // ranks using another network plugin than the first rank
+    const char* pluginRecord = nullptr; // a record of the first such rank
+    int nPluginStored = 0;
+    int nPluginMismatch = 0;
     int commEnd = commStart + 1;
     int nCommRecords;
     int deviceStart = 0;
@@ -302,6 +330,7 @@ ncclResult_t rasDiagnosticsNetDeviceSummarize(
     int nUninspectedRanks = 0;
     int nSkippedRanks = 0;
     int nNodesDiffer = 0;
+    int nNodesRailMissing = 0;
     int nDevicesFailed = 0;
 
     while (commEnd < nRecords) {
@@ -314,17 +343,34 @@ ncclResult_t rasDiagnosticsNetDeviceSummarize(
 
     if (startRank->commNRanks > 0) NCCLCHECKGOTO(ncclCalloc(seenRanks, startRank->commNRanks), ret, exit);
     for (int i = 0; i < nCommRecords; i++) {
-      const struct rasDiagnosticsRankHeader* rank =
-        rasDiagnosticsRankHeaderFromRecord(commRecords + (size_t)i * recordStride);
+      const char* record = commRecords + (size_t)i * recordStride;
+      const struct rasDiagnosticsRankHeader* rank = rasDiagnosticsRankHeaderFromRecord(record);
       if (rank->commRank >= 0 && rank->commRank < startRank->commNRanks && !seenRanks.get()[rank->commRank]) {
         seenRanks.get()[rank->commRank] = 1;
         nCommRanks++;
+        if (strcmp(rasDiagnosticsNetDataFromRecord(record)->netPlugin, netPlugin) != 0) {
+          if (nPluginMismatch == 0) pluginRecord = record;
+          if (nPluginStored < RAS_DIAG_RANK_SET_MAX) pluginRanks[nPluginStored++] = rank->commRank;
+          nPluginMismatch++;
+        }
       }
     }
     if (nCommRanks != startRank->commNRanks) {
       NCCLCHECKGOTO(rasDiagnosticsReportIncomplete(reporter, "Net device", startRank, nCommRanks), ret, exit);
       commStart = commEnd;
       continue;
+    }
+    if (nPluginMismatch > 0) {
+      char rankSet[128];
+      rasDiagnosticsFormatRankSet(rankSet, sizeof(rankSet), pluginRanks, nPluginStored, nPluginMismatch);
+      NCCLCHECKGOTO(rasDiagnosticsReport(reporter, RAS_DIAG_TAG_INFO,
+                                         "Net device: rank(s) %s differ from rank %d (network plugin %s; rank %d "
+                                         "uses %s) in comm 0x%lx",
+                                         rankSet, startRank->commRank, netPlugin,
+                                         rasDiagnosticsRankHeaderFromRecord(pluginRecord)->commRank,
+                                         rasDiagnosticsNetDataFromRecord(pluginRecord)->netPlugin,
+                                         startRank->commId.commHash),
+                    ret, exit);
     }
 
     // Pass by node: classify markers, count nodes, compare the NICs within each node.
@@ -357,6 +403,7 @@ ncclResult_t rasDiagnosticsNetDeviceSummarize(
       if (reference != nullptr) {
         nCommNodes++;
         if (differs) nNodesDiffer++;
+        if (reference->railMissing) nNodesRailMissing++;
       }
       if (reference != nullptr || uninspected) nExpectedNodes++;
       nodeStart = nodeEnd;
@@ -376,6 +423,13 @@ ncclResult_t rasDiagnosticsNetDeviceSummarize(
                                          nUninspectedRanks, startRank->commId.commHash),
                     ret, exit);
     }
+    if (nNodesRailMissing > 0) {
+      NCCLCHECKGOTO(rasDiagnosticsReport(reporter, RAS_DIAG_TAG_INFO,
+                                         "Net device: no NIC has a rail assigned on %d of %d nodes in comm 0x%lx "
+                                         "(NICs are merged by rail, so none is merged)",
+                                         nNodesRailMissing, nCommNodes, startRank->commId.commHash),
+                    ret, exit);
+    }
 
     // Pass by device: compare each device across the nodes reporting it.
     qsort(commRecords, nCommRecords, recordStride, rasDiagnosticsNetDeviceCompare);
@@ -388,6 +442,7 @@ ncclResult_t rasDiagnosticsNetDeviceSummarize(
         rasDiagnosticsNetDataFromRecord(commRecords + (size_t)start * recordStride);
       int referenceIdx = start; // lowest rank reporting the device
       int mismatchRanks[RAS_DIAG_RANK_SET_MAX];
+      const char* mismatchRecord = nullptr; // of the first rank that differs
       int nMismatchStored = 0;
       int nMismatch = 0;
       int nReportingNodes = 0;
@@ -410,9 +465,13 @@ ncclResult_t rasDiagnosticsNetDeviceSummarize(
       const int referenceRank = rasDiagnosticsRankHeaderFromRecord(referenceRecord)->commRank;
       for (int i = start; i < end; i++) {
         const char* record = commRecords + (size_t)i * recordStride;
+        const struct rasDiagnosticsNetDeviceData* netData = rasDiagnosticsNetDataFromRecord(record);
 
         if (i == referenceIdx) continue;
-        if (!rasDiagnosticsNetDataEqual(reference, rasDiagnosticsNetDataFromRecord(record))) {
+        // Rail, plane and order differ between the NICs of a node, so only this pass compares them.
+        if (!rasDiagnosticsNetDataEqual(reference, netData) || reference->railId != netData->railId ||
+            reference->planeId != netData->planeId || reference->order != netData->order) {
+          if (nMismatch == 0) mismatchRecord = record;
           if (nMismatchStored < RAS_DIAG_RANK_SET_MAX)
             mismatchRanks[nMismatchStored++] = rasDiagnosticsRankHeaderFromRecord(record)->commRank;
           nMismatch++;
@@ -430,12 +489,16 @@ ncclResult_t rasDiagnosticsNetDeviceSummarize(
       rasDiagnosticsNetFormatProps(props, sizeof(props), reference);
       if (nMismatch > 0) {
         char rankSet[128];
+        char mismatchProps[256];
         rasDiagnosticsFormatRankSet(rankSet, sizeof(rankSet), mismatchRanks, nMismatchStored, nMismatch);
+        rasDiagnosticsNetFormatProps(mismatchProps, sizeof(mismatchProps),
+                                     rasDiagnosticsNetDataFromRecord(mismatchRecord));
         nDevicesFailed++;
         NCCLCHECKGOTO(rasDiagnosticsReport(reporter, RAS_DIAG_TAG_INFO,
-                                           "Net device %s:%d: rank(s) %s differ from rank %d (%s) across %d of %d "
-                                           "nodes in comm 0x%lx",
+                                           "Net device %s:%d: rank(s) %s differ from rank %d (%s; rank %d reports %s) "
+                                           "across %d of %d nodes in comm 0x%lx",
                                            reference->name, reference->port, rankSet, referenceRank, props,
+                                           rasDiagnosticsRankHeaderFromRecord(mismatchRecord)->commRank, mismatchProps,
                                            nReportingNodes, nExpectedNodes, startRank->commId.commHash),
                       ret, exit);
       } else if (nReportingNodes < nExpectedNodes) {
@@ -466,10 +529,11 @@ ncclResult_t rasDiagnosticsNetDeviceSummarize(
                                          "state or Data Direct use) differs within %d of %d nodes in comm 0x%lx",
                                          nNodesDiffer, nCommNodes, startRank->commId.commHash),
                     ret, exit);
-    } else if (nCommNodes > 0 && nDevicesFailed == 0) {
+    } else if (nCommNodes > 0 && nDevicesFailed == 0 && nPluginMismatch == 0 && nNodesRailMissing == 0) {
       NCCLCHECKGOTO(rasDiagnosticsReport(reporter, RAS_DIAG_TAG_OK,
-                                         "Net device: NIC configuration consistent across %d nodes in comm 0x%lx",
-                                         nCommNodes, startRank->commId.commHash),
+                                         "Net device: NIC configuration consistent across %d nodes in comm 0x%lx "
+                                         "(network plugin %s)",
+                                         nCommNodes, startRank->commId.commHash, netPlugin),
                     ret, exit);
     }
 

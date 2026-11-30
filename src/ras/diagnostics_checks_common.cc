@@ -45,7 +45,10 @@ void rasDiagnosticsCommSnapshotInit(struct rasDiagnosticsCommSnapshot* snapshot,
   snapshot->localRank = comm->localRank;
   snapshot->localRanks = comm->localRanks;
   snapshot->hostHash = comm->peerInfo[comm->rank].hostHash;
-  snapshot->netIbVerbs = comm->ncclNet != nullptr && rasDiagnosticsNetPluginSupported(comm->ncclNet->name);
+  const char* netPlugin = comm->ncclNet != nullptr ? comm->ncclNet->name : nullptr;
+  snprintf(snapshot->netPlugin, sizeof(snapshot->netPlugin), "%s", netPlugin != nullptr ? netPlugin : "");
+  snapshot->netIbVerbs = rasDiagnosticsNetPluginSupported(netPlugin);
+  snapshot->netMergeByRail = false;
   snapshot->netProps = nullptr;
   snapshot->nNetProps = 0;
 }
@@ -93,6 +96,14 @@ static void rasDiagnosticsNetApplyLiveSpeed(struct rasDiagnosticsCommSnapshot* s
   }
 }
 
+// The merge policy NCCL applied when it built the topology of this communicator.
+static bool rasDiagnosticsNetMergesByRail(struct ncclComm* comm) {
+  int mergePolicy = NCCL_NET_MERGE_POLICY_ALL;
+  if (comm->topo == nullptr || comm->topo->nodes[CPU].count == 0) return false;
+  NOWARN(ncclTopoGetMergePolicy(&mergePolicy, comm->minCompCap, comm->topo->nodes[CPU].nodes[0].cpu.arch), NCCL_ENV);
+  return mergePolicy == NCCL_NET_MERGE_POLICY_RAIL;
+}
+
 ncclResult_t rasDiagnosticsCollectCommSnapshots(const struct rasDiagnosticsContext* ctx, bool collectNetDevices,
                                                 struct rasDiagnosticsCommSnapshot** snapshots, int* nSnapshots) {
   ncclUniquePtr<struct rasDiagnosticsCommSnapshot> result;
@@ -117,6 +128,7 @@ ncclResult_t rasDiagnosticsCollectCommSnapshots(const struct rasDiagnosticsConte
         (void)ncclTopoGetNetPropertiesSnapshot(comm, /*requireCommInitialized=*/!ctx->hasCommFilter,
                                                &snapshot->netProps, &snapshot->nNetProps);
         if (comm->ncclNet == &ncclNetIb) rasDiagnosticsNetApplyLiveSpeed(snapshot);
+        if (snapshot->nNetProps > 0) snapshot->netMergeByRail = rasDiagnosticsNetMergesByRail(comm);
       }
     }
   }

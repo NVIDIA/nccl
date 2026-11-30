@@ -1979,6 +1979,8 @@ ncclResult_t ncclTopoGetNetPropertiesSnapshot(struct ncclComm* comm, bool requir
     snapshot->vProps = properties.vProps;
     snapshot->speed = properties.speed;
     snapshot->port = properties.port;
+    snapshot->railId = properties.railId;
+    snapshot->planeId = properties.planeId;
     snapshot->netDeviceType = properties.netDeviceType;
     if (properties.name != nullptr) {
       int n = snprintf(snapshot->name, sizeof(snapshot->name), "%s", properties.name);

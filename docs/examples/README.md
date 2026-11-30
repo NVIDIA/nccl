@@ -47,8 +47,9 @@ communicate in a simple ring pattern.
 
 ### [Collectives](03_collectives/)
 
-This sample implementation shows the most basic NCCL collective communication
-call.
+These examples show basic AllReduce communication and per-collective
+configuration, including resource limits, algorithm selection, and environment
+precedence with the shared pthread/MPI launcher.
 
 ## Advanced Features
 

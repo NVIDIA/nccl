@@ -18,6 +18,8 @@
 
 #include <algorithm>
 
+NCCL_PARAM(CeCollEnable, "CE_COLL_ENABLE", 1);
+
 // Graph batching remains opt-in for copy lists without an explicit preference.
 NCCL_PARAM(CeBatchCaptureEnable, "CE_BATCH_CAPTURE_ENABLE", 0);
 
@@ -184,6 +186,10 @@ bool ncclCeImplemented(ncclFunc_t coll, int /*ncclDevRedOp_t*/ red, ncclDataType
 
 bool ncclCeAvailable(struct ncclComm* comm, ncclFunc_t coll, int /*ncclDevRedOp_t*/ red, ncclDataType_t ty,
                      ncclSymRegType_t winRegType, struct ncclDevrWindow* sendWin, struct ncclDevrWindow* recvWin) {
+  if (!ncclParamCeCollEnable()) {
+    TRACE(NCCL_TUNING, "Skipping CE collective: disabled by NCCL_CE_COLL_ENABLE");
+    return false;
+  }
   if (!ncclCeImplemented(coll, red, ty)) {
     TRACE(NCCL_TUNING, "Skipping CE collective: not implemented");
     return false;
@@ -924,6 +930,10 @@ fail:
 
 bool ncclHierCeAvailable(struct ncclComm* comm, ncclFunc_t coll, int /*ncclDevRedOp_t*/ red, ncclDataType_t ty,
                          ncclSymRegType_t winRegType, struct ncclDevrWindow* sendWin, struct ncclDevrWindow* recvWin) {
+  if (!ncclParamCeCollEnable()) {
+    TRACE(NCCL_TUNING, "Skipping hierarchical CE collective: disabled by NCCL_CE_COLL_ENABLE");
+    return false;
+  }
   if (!ncclCeImplemented(coll, red, ty)) {
     TRACE(NCCL_TUNING, "Skipping hierarchical CE collective: not implemented");
     return false;

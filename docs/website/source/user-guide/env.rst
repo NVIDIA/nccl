@@ -1999,6 +1999,22 @@ Values accepted
 2: (Default) Same as 1: not failing if there is no support, but failing if resources could not be allocated. In versions 2.27 and 2.28, NCCL tried to silently fall back on other transports if NVLS resource allocation failed. This, however, could result in a hang if the allocation failed on just some of the ranks, so in 2.29 the behavior reverted to pre-2.27 (i.e., same as 1). Future versions may re-enable the silent fallback if it can be made to work reliably.
 
 
+NCCL_CE_COLL_ENABLE
+-------------------
+(since 2.33)
+
+Controls whether copy-engine collective algorithms are eligible for selection, including unicast, multicast,
+and hierarchical CE collectives. This applies to all CTA policies, including ``ZERO``.
+Enabling CE does not force its selection or bypass its hardware and buffer-registration requirements.
+
+This setting does not disable symmetric SM kernels, RMA operations, or copies within a single GPU.
+Set the same value on all ranks before initializing NCCL.
+
+Values accepted
+^^^^^^^^^^^^^^^
+Default is 1 (enabled); set to 0 to exclude CE collective algorithms from selection.
+
+
 NCCL_IB_MERGE_NICS
 ------------------
 (since 2.20)

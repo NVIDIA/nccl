@@ -160,6 +160,7 @@ ncclResult_t ncclGinBarrierSizeRequirement(struct ncclComm* comm, struct ncclGin
 bool ncclGinResourcesRequested(struct ncclDevCommRequirements const* reqs);
 
 int computeLsaTeamSize(struct ncclComm* comm);
+ncclResult_t computeCftSizes(struct ncclComm* comm, int* cftSize, int* cftMcSize);
 // Compute the symmetric VA size (bigSize) from the comm's peer info without any side effects.
 size_t computeBigSize(struct ncclComm* comm);
 

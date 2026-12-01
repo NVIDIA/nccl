@@ -777,6 +777,7 @@ static ncclResult_t rasCollCommsInit(struct rasCollRequest** pReq, size_t* pReqL
       if (rank->status.asyncError == ncclSuccess && ncclComm->proxyState) {
         rank->status.asyncError = COMPILER_ATOMIC_LOAD(&ncclComm->proxyState->asyncResult, std::memory_order_acquire);
       }
+      if (rank->status.asyncError == ncclSuccess) rank->status.asyncError = ncclDevrReportedDeviceError(ncclComm);
       rank->status.finalizeCalled = (ncclComm->finalizeCalled != 0);
       rank->status.destroyFlag = (ncclComm->destroyFlag != 0);
       rank->status.abortFlag = (COMPILER_ATOMIC_LOAD(ncclComm->abortFlag, std::memory_order_acquire) != 0);

@@ -320,6 +320,7 @@ static ncclResult_t commFree(ncclComm_t comm) {
   }
   NCCLCHECK(ncclRegCleanup(comm));
   NCCLCHECK(ncclRasCommFini(comm));
+  NCCLCHECK(ncclDevrErrorQueueFree(comm));
 
   /* in commReclaim, we have guaranteed only last rank which calls ncclCommDestroy() will
    * free all intra-process communicators; therefore, we only need to focus on local
@@ -4106,7 +4107,12 @@ ncclResult_t ncclCommGetAsyncError(ncclComm_t comm, ncclResult_t* asyncError) {
   NCCLCHECK(CommCheck(comm, "ncclGetAsyncError", "comm"));
   NCCLCHECK(PtrCheck(asyncError, "ncclGetAsyncError", "asyncError"));
 
-  *asyncError = COMPILER_ATOMIC_LOAD(&comm->asyncResult, std::memory_order_acquire);
+  ncclResult_t deviceError;
+  bool deviceErrorFromQueue;
+  NCCLCHECK(ncclDevrPollDeviceError(comm, &deviceError, &deviceErrorFromQueue));
+  *asyncError = deviceErrorFromQueue ? deviceError : ncclSuccess;
+
+  if (*asyncError == ncclSuccess) *asyncError = COMPILER_ATOMIC_LOAD(&comm->asyncResult, std::memory_order_acquire);
   if (*asyncError == ncclSuccess && comm->proxyState) {
     *asyncError = COMPILER_ATOMIC_LOAD(&comm->proxyState->asyncResult, std::memory_order_acquire);
   }
@@ -4128,6 +4134,8 @@ ncclResult_t ncclCommGetAsyncError(ncclComm_t comm, ncclResult_t* asyncError) {
       }
     }
   }
+
+  if (*asyncError == ncclSuccess) *asyncError = deviceError;
 
   /* if there is linked group job, we should complete it. */
   if (*asyncError == ncclSuccess && comm->groupJob) {

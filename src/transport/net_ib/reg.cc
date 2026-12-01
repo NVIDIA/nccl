@@ -7,6 +7,8 @@
 
 #include "common.h"
 
+ncclResult_t ncclIbDeregMrInternal(ncclIbNetCommDevBase* base, ibv_mr* mhandle);
+
 ncclResult_t ncclIbRegMrDmaBufInternal2(ncclIbNetCommDevBase* base, void* data, size_t size, int type, uint64_t offset,
                                         int fd, uint64_t mrFlags, ibv_mr** mhandle) {
   static thread_local uintptr_t pageSize = 0;
@@ -76,19 +78,25 @@ ncclResult_t ncclIbRegMrDmaBufInternal(void* comm, void* data, size_t size, int 
     return ncclInternalError;
   }
   struct ncclIbNetCommBase* base = (struct ncclIbNetCommBase*)comm;
-  struct ncclIbMrHandle* mhandleWrapper = (struct ncclIbMrHandle*)malloc(sizeof(struct ncclIbMrHandle));
-  for (int i = 0; i < base->vProps.ndevs; i++) {
+  struct ncclIbMrHandle* mhandleWrapper;
+  NCCLCHECK(ncclCalloc(&mhandleWrapper, 1));
+  int i = 0;
+  for (; i < base->vProps.ndevs; i++) {
     // Each ncclIbNetCommDevBase is at different offset in send and recv netComms
     struct ncclIbNetCommDevBase* devComm = ncclIbGetNetCommDevBase(base, i);
     NCCLCHECKGOTO(ncclIbRegMrDmaBufInternal2(devComm, data, size, type, offset, fd, mrFlags, mhandleWrapper->mrs + i),
                   ret, fail);
   }
   *mhandle = (void*)mhandleWrapper;
-exit:
   return ret;
 fail:
+  // Each successful device acquired one cache reference, including cache hits.
+  while (i > 0) {
+    --i;
+    NCCLCHECKIGNORE(ncclIbDeregMrInternal(ncclIbGetNetCommDevBase(base, i), mhandleWrapper->mrs[i]), ret);
+  }
   free(mhandleWrapper);
-  goto exit;
+  return ret;
 }
 
 ncclResult_t ncclIbRegMrDmaBuf(void* comm, void* data, size_t size, int type, uint64_t offset, int fd, void** mhandle) {

@@ -45,8 +45,11 @@ static ncclResult_t ncclGin_v14_createContext(void* collComm, ncclGinConfig_v16_
 }
 
 ncclGin_t* getNcclGin_v14(void* lib) {
-  ncclGin_v14 = (ncclGin_v14_t*)dlsym(lib, "ncclGinPlugin_v14");
-  if (ncclGin_v14) {
+  // The wrappers above call through ncclGin_v14, so probing a library without this symbol (such as the
+  // NET plugin) must not clear the plugin that was already loaded.
+  ncclGin_v14_t* gin = (ncclGin_v14_t*)dlsym(lib, "ncclGinPlugin_v14");
+  if (gin) {
+    ncclGin_v14 = gin;
     INFO(NCCL_INIT | NCCL_NET, "GIN/Plugin: Loaded gin plugin %s (v14)", ncclGin_v14->name);
     ncclGin.name = ncclGin_v14->name;
     ncclGin.init = ncclGin_v14->init;

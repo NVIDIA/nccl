@@ -94,7 +94,7 @@ ncclResult_t ncclGenkGetAlgorithmProtocol(enum ncclSymkKernelId kernelId, int* a
 void ncclTuningGenkDisableByDefault(struct ncclComm* comm);
 // Returns the tuning mask bits of the GenK kernels enabled for collective func whose legacy Ring/Tree kernel, the one
 // with the same algorithm and protocol, is in selection.
-uint64_t ncclTuningGenkSelection(struct ncclComm* comm, ncclFunc_t func, uint64_t selection);
+ncclTuningMask ncclTuningGenkSelection(struct ncclComm* comm, ncclFunc_t func, ncclTuningMask selection);
 
 // CE (Copy Engine) collective model
 bool ncclCeAllGatherModelAvailable(const struct ncclComm* comm);

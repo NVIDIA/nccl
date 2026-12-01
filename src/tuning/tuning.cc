@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
+#include <inttypes.h>
 
 NCCL_PARAM(SymNoWinEnable, "SYM_NOWIN_ENABLE", 0);
 
@@ -142,7 +143,7 @@ ncclResult_t ncclTuningComputeAllTunings(struct ncclTuningInput_t* const input,
     tuning.id = i;
     tuning.valid = 1;
 
-    if (!(input->tuningMask & (1ULL << i))) {
+    if (!(input->tuningMask & ncclTuningMask::bit(i))) {
       tuning.valid = 0;
       continue;
     }
@@ -235,11 +236,12 @@ static ncclResult_t tuningComputeForMask(struct ncclTuningInput_t* const input,
                                          struct ncclTuningResult_t* const result) {
   ncclResult_t ret = ncclSuccess;
   TRACE(NCCL_TUNING,
-        "Input: { .comm = %p, .tuningMask = 0x%lx, .func = %s, .redOp = %d, .devRedop = %d, .dataType = %d, .nBytes = "
+        "Input: { .comm = %p, .tuningMask = 0x%016" PRIx64 "%016" PRIx64
+        ", .func = %s, .redOp = %d, .devRedop = %d, .dataType = %d, .nBytes = "
         "%lu, .numPipeOps = %d, .count = %lu, .countMax = %lu, .nWorks = %d, .winRegType = %d, .regBuff = %d }",
-        input->comm, input->tuningMask, ncclFuncToString(input->func), input->redOp, input->devRedOp, input->datatype,
-        input->nBytes, input->numPipeOps, input->count, input->countMax, input->nWorks, input->winRegType,
-        input->regBuff);
+        input->comm, input->tuningMask.word(1), input->tuningMask.word(0), ncclFuncToString(input->func), input->redOp,
+        input->devRedOp, input->datatype, input->nBytes, input->numPipeOps, input->count, input->countMax,
+        input->nWorks, input->winRegType, input->regBuff);
   struct ncclTuningResultList_t tunings;
   tunings.head = nullptr;
   struct ncclTuningResult_t bestTuning = NCCL_TUNING_RESULT_INIT;
@@ -325,7 +327,7 @@ static ncclResult_t tuningComputeForMask(struct ncclTuningInput_t* const input,
   // algSelection may have narrowed tuningMask, so EFFICIENCY must not resurrect NVLS when excluded.
   if (input->comm->tuner == NULL && (input->CTAPolicy & NCCL_CTA_POLICY_EFFICIENCY) &&
       ncclGetEnv("NCCL_ALGO") == NULL && ncclGetEnv("NCCL_PROTO") == NULL && !input->comm->MNNVL &&
-      (input->tuningMask & (1ull << (NCCL_ALGO_NVLS * NCCL_NUM_PROTOCOLS + NCCL_PROTO_SIMPLE)))) {
+      (input->tuningMask & ncclTuningMask::bit(NCCL_ALGO_NVLS * NCCL_NUM_PROTOCOLS + NCCL_PROTO_SIMPLE))) {
     if (input->regBuff && (input->func == ncclFuncAllGather || input->func == ncclFuncReduceScatter)) {
       if ((input->comm->nNodes > 1 && input->collNetSupport && input->nvlsSupport) ||
           (input->comm->nNodes == 1 && input->nvlsSupport)) {
@@ -422,9 +424,10 @@ static ncclResult_t tuningComputeForMask(struct ncclTuningInput_t* const input,
     if (protoEnv) {
       snprintf(ncclProtoEnvStr, 1023, " NCCL_PROTO was set to %s.", protoEnv);
     }
-    WARN("No algorithm/protocol nor symKernelId available for function %s with datatype %s tuning mask 0x%lx.%s%s%s",
-         ncclFuncToString(input->func), ncclDatatypeToString(input->datatype), input->tuningMask, ncclAlgoEnvStr,
-         ncclProtoEnvStr, ncclSymKernelIdEnvStr);
+    WARN("No algorithm/protocol nor symKernelId available for function %s with datatype %s tuning mask 0x%016" PRIx64
+         "%016" PRIx64 ".%s%s%s",
+         ncclFuncToString(input->func), ncclDatatypeToString(input->datatype), input->tuningMask.word(1),
+         input->tuningMask.word(0), ncclAlgoEnvStr, ncclProtoEnvStr, ncclSymKernelIdEnvStr);
     ret = (algoEnv || protoEnv || symKernelIdEnv) ? ncclInvalidUsage : ncclInternalError;
   }
 
@@ -435,9 +438,9 @@ static ncclResult_t tuningComputeForMask(struct ncclTuningInput_t* const input,
   if (input->forceAlgSelection && input->comm->nRanks > 1 && input->func != ncclFuncAlltoAll &&
       input->func != ncclFuncScatter && input->func != ncclFuncGather) {
     int tuningId = ncclTuningCollapseId(&bestTuning);
-    if (tuningId < 0 || (input->tuningMask & (1ULL << tuningId)) == 0) {
-      WARN("algSelection: no algorithm in the selected set (0x%lx) is available for %s", input->tuningMask,
-           ncclFuncToString(input->func));
+    if (tuningId < 0 || (input->tuningMask & ncclTuningMask::bit(tuningId)) == 0) {
+      WARN("algSelection: no algorithm in the selected set (0x%016" PRIx64 "%016" PRIx64 ") is available for %s",
+           input->tuningMask.word(1), input->tuningMask.word(0), ncclFuncToString(input->func));
       ret = ncclInvalidArgument;
     }
   }
@@ -460,7 +463,7 @@ exit:
 ncclResult_t ncclTuningCompute(struct ncclTuningInput_t* const input, struct ncclTuningResult_t* const result) {
   int tuningFunc = ncclTuningFuncIndex(input->func);
   bool envForced = tuningFunc >= 0 && input->comm->tuningContext.forced[tuningFunc];
-  uint64_t selection = envForced ? 0 : input->algSelection;
+  ncclTuningMask selection = envForced ? 0 : input->algSelection;
   if (selection == 0) return tuningComputeForMask(input, result);
   // Selecting a legacy Ring or Tree kernel also selects the GenK kernel that takes its place.
   selection |= ncclTuningGenkSelection(input->comm, input->func, selection);

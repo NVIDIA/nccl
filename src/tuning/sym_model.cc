@@ -119,7 +119,7 @@ ncclResult_t ncclTuningSymkModelSim(struct ncclTuningInput_t* const inputs, stru
   if ((tuning_kmask & ncclGenkKernelMask()) != 0) return ncclTuningGenkModelSim(inputs, tuning);
 
   if (tuning_kmask & ncclSymkCftKernelMask()) {
-    uint64_t cftTuningMask = uint64_t(ncclSymkCftKernelMask()) << NCCL_TUNING_SYM_KERNEL_ID_OFFSET;
+    ncclTuningMask cftTuningMask = ncclTuningMask(ncclSymkCftKernelMask()) << NCCL_TUNING_SYM_KERNEL_ID_OFFSET;
     // CFT has no calibrated timing model yet. Accept explicit CFT-only selections
     // or environment overrides, and keep its selection cost above modeled kernels.
     if ((!tuning->forced && (inputs->tuningMask & ~cftTuningMask) != 0) ||

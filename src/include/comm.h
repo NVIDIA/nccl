@@ -271,7 +271,7 @@ struct ncclTaskColl {
   int nvlsCTAs;
   int cgaClusterSize;
   // Resolved algorithm selection, captured at append time for the same reason.
-  uint64_t algMask;    // set bit == algorithm allowed by the filter; 0 == automatic (no filter)
+  ncclTuningMask algMask; // set bit == algorithm allowed by the filter; 0 == automatic (no filter)
   int forceAlgSelection; // 1 (default) == error on unsatisfiable selection; 0 == fall back to automatic
   int CTAPolicy;  // resolved effective CTAPolicy for this task
   // Per-call profiler annotation (0 == untagged), resolved at task-append time and
@@ -727,7 +727,7 @@ struct ncclComm {
 
   // Tuner values
   struct ncclTuningContext_t tuningContext;
-  uint64_t defaultAlgoMask; // NCCL_TUNING_MASK_ALL minus NVLS ids disabled by nvlsHostMode
+  ncclTuningMask defaultAlgoMask; // NCCL_TUNING_MASK_ALL minus NVLS ids disabled by nvlsHostMode
 
   /* This attribute can indicate the states of communicators and return code of
    * asynchronous NCCL operations. */
@@ -947,7 +947,7 @@ inline bool ncclNvlsSymmetricMultimemEnabled(const struct ncclComm* comm) {
   return comm->nvlsSupport && !(comm->config.nvlsHostMode & ncclNvlsHostModeDisableSymmetricMultimem);
 }
 
-inline uint64_t ncclCommDefaultAlgoMask(const struct ncclComm* comm) {
+inline ncclTuningMask ncclCommDefaultAlgoMask(const struct ncclComm* comm) {
   return comm->defaultAlgoMask != 0 ? comm->defaultAlgoMask : NCCL_TUNING_MASK_ALL;
 }
 

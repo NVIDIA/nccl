@@ -118,7 +118,7 @@ ncclResult_t ncclMakeSymmetricTaskList(struct ncclComm* comm, struct ncclTaskCol
     if (task->func == ncclFuncAlltoAll && !ncclSymkAlltoAllForced(comm)) symAvailable = false;
     // Env (NCCL_ALGO/PROTO/SYM_KERNEL) is a global override that wins over per-call
     // algSelection for any function it forced.
-    uint64_t effAlgMask = symTaskHasForcedTuning(comm, task->func) ? 0 : task->algMask;
+    ncclTuningMask effAlgMask = symTaskHasForcedTuning(comm, task->func) ? 0 : task->algMask;
     bool cfgAllowsSymk = (effAlgMask == 0) || ((effAlgMask & NCCL_TUNING_MASK_SYM_KERNELS) != 0);
 
     if (symAvailable && cfgAllowsSymk) {
@@ -190,13 +190,14 @@ ncclResult_t ncclMakeSymmetricTaskList(struct ncclComm* comm, struct ncclTaskCol
       struct ncclTuningInput_t input = {};
       input.comm = comm;
       // CFT uses its own teams; retain the legacy cross-clique restriction for other kernels.
-      input.tuningMask = comm->p2pCrossClique ? uint64_t(ncclSymkCftKernelMask()) << NCCL_TUNING_SYM_KERNEL_ID_OFFSET :
-                                                NCCL_TUNING_MASK_SYM_KERNELS;
+      input.tuningMask = comm->p2pCrossClique ?
+                           ncclTuningMask(ncclSymkCftKernelMask()) << NCCL_TUNING_SYM_KERNEL_ID_OFFSET :
+                           NCCL_TUNING_MASK_SYM_KERNELS;
       // Env (NCCL_ALGO/PROTO/SYM_KERNEL) is a global override that wins over per-call
       // algSelection for any function it forced.
-      uint64_t effAlgMask = symTaskHasForcedTuning(comm, headTask->func) ? 0 : headTask->algMask;
+      ncclTuningMask effAlgMask = symTaskHasForcedTuning(comm, headTask->func) ? 0 : headTask->algMask;
       if (effAlgMask != 0) {
-        uint64_t symkMask = effAlgMask & NCCL_TUNING_MASK_SYM_KERNELS;
+        ncclTuningMask symkMask = effAlgMask & NCCL_TUNING_MASK_SYM_KERNELS;
         if (symkMask != 0) input.tuningMask &= symkMask;
       }
       // A selection naming general kernels too must still reach the legacy fallback below,

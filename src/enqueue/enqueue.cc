@@ -2246,7 +2246,7 @@ ncclResult_t ncclGetAlgoInfo(struct ncclComm* comm, struct ncclTaskColl* info, i
   // Env (NCCL_ALGO/PROTO/SYM_KERNEL) is a global override that wins over per-call
   // algSelection for any function it forced.
   int tuningFunc = ncclTuningFuncIndex(info->func);
-  uint64_t effAlgMask = (tuningFunc >= 0 && comm->tuningContext.forced[tuningFunc]) ? 0 : info->algMask;
+  ncclTuningMask effAlgMask = (tuningFunc >= 0 && comm->tuningContext.forced[tuningFunc]) ? 0 : info->algMask;
   if (effAlgMask != 0) {
     input.tuningMask = effAlgMask & NCCL_TUNING_MASK_GENERAL_KERNELS;
   }
@@ -3205,7 +3205,7 @@ static ncclResult_t rawTaskAppend(struct ncclComm* comm, struct ncclInfo* info) 
   struct ncclRawTaskQueue* rtq = &comm->rawTaskQueue;
   struct ncclRawTask* t;
   struct ncclDevRedOpFull opDev;
-  uint64_t algMask = 0;
+  ncclTuningMask algMask = 0;
   bool isColl = !(info->coll == ncclFuncSend || info->coll == ncclFuncRecv || info->coll == ncclFuncPutSignal ||
                   info->coll == ncclFuncSignal || info->coll == ncclFuncWaitSignal);
 
@@ -3524,7 +3524,7 @@ static ncclResult_t taskAppend(struct ncclComm* comm, struct ncclInfo* info) {
     // kernel selector, so without this an unsatisfiable selection (bad syntax, or a function with
     // no selectable algorithm) would be silently accepted despite forceAlgSelection. getAlgMask
     // rejects it when forceAlgSelection is set, else logs and falls back to automatic.
-    uint64_t algMask;
+    ncclTuningMask algMask;
     NCCLCHECK(ncclCollConfigGetAlgMask(&info->collConfig, info->coll, &algMask));
 
     if (info->datatype == ncclFloat8e4m3 || info->datatype == ncclFloat8e5m2) {

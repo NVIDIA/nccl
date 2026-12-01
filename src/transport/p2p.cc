@@ -345,6 +345,127 @@ NCCL_PARAM(P2pDirectDisable, "P2P_DIRECT_DISABLE", 0);
 #define P2P_SAME_PID(MYINFO, PEERINFO) \
   ((MYINFO->hostHash == PEERINFO->hostHash) && (MYINFO->pidHash == PEERINFO->pidHash))
 
+// Legacy allocations already share their address within the process; only peer access is missing.
+static ncclResult_t p2pEnableLegacyPeerAccess(struct ncclComm* comm, int peerRank) {
+  int peerDev = comm->peerInfo[peerRank].cudaDev;
+  // MLOPart siblings also share physical GPU memory without enabling peer access.
+  if (peerDev == comm->cudaDev || comm->peerInfo[peerRank].busId == comm->busId) {
+    return ncclSuccess;
+  }
+  int savedDev;
+  CUDACHECK(cudaGetDevice(&savedDev));
+  CUDACHECK(cudaSetDevice(peerDev));
+  cudaError_t peerAccessErr = cudaDeviceEnablePeerAccess(comm->cudaDev, 0);
+  if (peerAccessErr == cudaErrorPeerAccessAlreadyEnabled) {
+    cudaGetLastError();
+    peerAccessErr = cudaSuccess;
+  }
+  CUDACHECK(cudaSetDevice(savedDev));
+  CUDACHECK(peerAccessErr);
+  return ncclSuccess;
+}
+
+static ncclResult_t p2pEnableVmmPeerAccess(void* userbuff, size_t size, int peerDev) {
+  CUmemGenericAllocationHandle handle;
+  CUresult status = CUPFN(cuMemRetainAllocationHandle(&handle, userbuff));
+  if (status != CUDA_SUCCESS) {
+    WARN("Failed to query VMM allocation for buffer %p: CUDA error %d", userbuff, status);
+    return ncclUnhandledCudaError;
+  }
+  CUCHECK(cuMemRelease(handle));
+
+  CUmemAccessDesc accessDesc = {};
+  accessDesc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+  accessDesc.location.id = peerDev;
+  accessDesc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+  const CUdeviceptr userPtr = (CUdeviceptr)userbuff;
+  const CUdeviceptr userEnd = userPtr + size;
+  CUdeviceptr base = 0;
+  CUdeviceptr segment = userPtr;
+  bool needsAccess = CUPFN(cuMemGetAccess) == nullptr;
+  while (segment < userEnd) {
+    CUdeviceptr segmentBase;
+    size_t segmentSize;
+    CUCHECK(cuMemGetAddressRange(&segmentBase, &segmentSize, segment));
+    // Some drivers report a zero base for CPU-backed mappings.
+    if (segmentBase == 0) segmentBase = segment;
+    if (segmentBase > segment || segmentSize > UINTPTR_MAX - segmentBase || segmentBase + segmentSize <= segment ||
+        (segment != userPtr && segmentBase != segment))
+      return ncclInvalidArgument;
+    if (segment == userPtr) base = segmentBase;
+    if (!needsAccess) {
+      unsigned long long flags;
+      // If the access query fails, let the grant determine whether the peer can use this range.
+      needsAccess =
+        CUPFN(cuMemGetAccess(&flags, &accessDesc.location, segment)) != CUDA_SUCCESS || flags != accessDesc.flags;
+    }
+    segment = segmentBase + segmentSize;
+  }
+  if (needsAccess) {
+    status = CUPFN(cuMemSetAccess(base, segment - base, &accessDesc, 1));
+    if (status != CUDA_SUCCESS) {
+      const char* errorString = "unknown CUDA error";
+      (void)CUPFN(cuGetErrorString(status, &errorString));
+      WARN("Failed to grant VMM access to device %d for buffer %p: CUDA error %d '%s'", peerDev, userbuff, status,
+           errorString);
+      printCudaDriverErrorHint(status);
+      return ncclUnhandledCudaError;
+    }
+  }
+  return ncclSuccess;
+}
+
+// Prepare the receiver's original mapping before publishing it to a same-process sender.
+ncclResult_t ncclP2pEnableDirectWrite(struct ncclComm* comm, void* userbuff, size_t size, int peerRank) {
+  if (userbuff == nullptr || size == 0) return ncclInvalidArgument;
+  if (peerRank < 0 || peerRank >= comm->nRanks) return ncclInvalidArgument;
+  if (!P2P_SAME_PID((&comm->peerInfo[comm->rank]), (&comm->peerInfo[peerRank])) || ncclParamP2pDirectDisable() ||
+      useMemcpy)
+    return ncclInvalidUsage;
+  CUdeviceptr userPtr = (CUdeviceptr)userbuff;
+  if (size > UINTPTR_MAX - userPtr) return ncclInvalidArgument;
+  // Ranks on the same CUDA device already share access, including managed and pool allocations.
+  if (comm->peerInfo[peerRank].cudaDev == comm->cudaDev) {
+    return ncclSuccess;
+  }
+  cudaPointerAttributes attr;
+  CUDACHECK(cudaPointerGetAttributes(&attr, userbuff));
+  if (attr.type == cudaMemoryTypeHost) {
+    // Mapped pinned memory needs no peer grant, but its published pointer must be usable by the sender.
+    int savedDev;
+    CUDACHECK(cudaGetDevice(&savedDev));
+    CUDACHECK(cudaSetDevice(comm->peerInfo[peerRank].cudaDev));
+    cudaPointerAttributes peerAttr;
+    cudaError_t attrErr = cudaPointerGetAttributes(&peerAttr, userbuff);
+    CUDACHECK(cudaSetDevice(savedDev));
+    CUDACHECK(attrErr);
+    if (peerAttr.devicePointer != userbuff) {
+      WARN("Same-process P2P pinned buffer %p has no matching device pointer on device %d", userbuff,
+           comm->peerInfo[peerRank].cudaDev);
+      return ncclInvalidArgument;
+    }
+    return ncclSuccess;
+  }
+  if (attr.type != cudaMemoryTypeDevice) {
+    WARN("Same-process P2P direct access requires device or mapped pinned memory for buffer %p", userbuff);
+    return ncclInvalidArgument;
+  }
+  int legacyIpcCap = 0;
+  CUCHECK(cuPointerGetAttribute(&legacyIpcCap, CU_POINTER_ATTRIBUTE_IS_LEGACY_CUDA_IPC_CAPABLE, userPtr));
+  if (legacyIpcCap) {
+    // Enabling access to the local rank's device only covers allocations owned by that device.
+    if (attr.device != comm->cudaDev) {
+      WARN("Same-process P2P buffer %p belongs to device %d instead of device %d", userbuff, attr.device,
+           comm->cudaDev);
+      return ncclInvalidArgument;
+    }
+    NCCLCHECK(p2pEnableLegacyPeerAccess(comm, peerRank));
+  } else {
+    NCCLCHECK(p2pEnableVmmPeerAccess(userbuff, size, comm->peerInfo[peerRank].cudaDev));
+  }
+  return ncclSuccess;
+}
+
 static ncclResult_t p2pGetInfo(struct ncclComm* comm, struct ncclPeerInfo* info1, struct ncclPeerInfo* info2, int* read,
                                int* intermediateRank) {
   int p2p;
@@ -429,6 +550,7 @@ ncclResult_t p2pSendSetup(struct ncclComm* comm, struct ncclTopoGraph* graph, st
     info->rank = myInfo->rank;
     if (P2P_SAME_PID(myInfo, peerInfo) && ncclParamP2pDirectDisable() == 0 && useMemcpy == 0) {
       resources->type = P2P_DIRECT;
+      send->conn.flags |= NCCL_P2P_DIRECT;
       INFO(NCCL_INIT | NCCL_P2P, "Channel %02d/%01d : %d[%d] -> %d[%d] via P2P/direct pointer%s", channelId, connIndex,
            myInfo->rank, myInfo->nvmlDev, peerInfo->rank, peerInfo->nvmlDev, useReadStr);
     } else {
@@ -511,6 +633,7 @@ ncclResult_t p2pRecvSetup(struct ncclComm* comm, struct ncclTopoGraph* graph, st
     info->rank = myInfo->rank;
     if (P2P_SAME_PID(myInfo, peerInfo) && ncclParamP2pDirectDisable() == 0 && useMemcpy == 0) {
       resources->type = P2P_DIRECT;
+      recv->conn.flags |= NCCL_P2P_DIRECT;
     } else {
       if (ncclCuMemEnable()) {
         // cuMem API support

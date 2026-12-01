@@ -102,7 +102,6 @@ bool ncclCuMemHostEnable() {
   if (cudaDev < 0 || cudaDev >= NCCL_MAX_LOCAL_RANKS) return false;
   int state = COMPILER_ATOMIC_LOAD(&ncclCuMemHostProbeCache[cudaDev], std::memory_order_relaxed);
   if (state != ncclCuMemHostUninitialized) return state == ncclCuMemHostEnabled;
-  // ret is only used by CHECKGOTO and is not returned.
   ncclResult_t ret = ncclSuccess;
   int cudaApiVersion;
   bool ncclCumemHostEnable = false;
@@ -142,6 +141,7 @@ exit:
                         std::memory_order_relaxed);
   return ncclCumemHostEnable;
 error:
+  INFO(NCCL_INIT, "Host cuMem capability probe failed on device %d (NCCL error %d), disabling host cuMem", cudaDev, ret);
   ncclCumemHostEnable = false;
   goto exit;
 #endif

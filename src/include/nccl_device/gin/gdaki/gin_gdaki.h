@@ -435,15 +435,52 @@ NCCL_DEVICE_INLINE static ncclResult_t waitImpl(ncclGinCtx ctx, ncclGinRequest_t
   return waitImplCore</*HasTimeout=*/true, doca_sharing_mode>(ctx, request, ord, abortFlag, timeoutCycles);
 }
 
+template <bool HasTimeout, enum doca_gpu_dev_verbs_resource_sharing_mode resource_sharing_mode>
+NCCL_DEVICE_INLINE static ncclResult_t flushOneQp(doca_gpu_dev_verbs_qp* qp, uint32_t* abortFlag, uint32_t& steps,
+                                                  uint64_t startCycle, uint64_t timeoutCycles, bool& stop) {
+  using nccl::utility::testAbort;
+  (void)startCycle;    // referenced only when HasTimeout is true
+  (void)timeoutCycles; // referenced only when HasTimeout is true
+
+  uint64_t ticket = doca_gpu_dev_verbs_atomic_read<uint64_t, resource_sharing_mode>(&qp->sq_rsvd_index);
+  if (ticket == 0) return ncclSuccess; // No need to poll if there are no outstanding operations
+  --ticket;
+
+  // doca_gpu_dev_verbs_wait blocks indefinitely; only usable when there's
+  // no deadline AND no abort flag to honor.
+  if NCCL_IF_CONSTEXPR (!HasTimeout) {
+    if (abortFlag == nullptr) {
+      doca_gpu_dev_verbs_wait<resource_sharing_mode>(qp, ticket);
+      return ncclSuccess;
+    }
+  }
+
+  NVCC_PRAGMA_UNROLL_DISABLED
+  while (true) {
+    int status = doca_gpu_dev_verbs_poll_one_cq_at<resource_sharing_mode>(qp, ticket);
+    if (status == 0) break;
+    if NCCL_IF_CONSTEXPR (HasTimeout) {
+      if (clock64() - startCycle >= timeoutCycles) return ncclTimeout;
+    }
+    if (testAbort(abortFlag, steps)) {
+      if NCCL_IF_CONSTEXPR (HasTimeout) {
+        stop = true;
+        return ncclSuccess;
+      } else break; // Original non-timeout path advances to the next QP on abort.
+    }
+  }
+  return ncclSuccess;
+}
+
 template <bool HasTimeout, enum doca_gpu_dev_verbs_resource_sharing_mode resource_sharing_mode, typename Coop>
 NCCL_DEVICE_INLINE static ncclResult_t flushImplModeCore(ncclGinCtx ctx, Coop coop, cuda::memory_order ord,
                                                          uint32_t* abortFlag, uint64_t timeoutCycles) {
   (void)timeoutCycles; // referenced only when HasTimeout is true
   using nccl::utility::loadConst;
-  using nccl::utility::testAbort;
 
   ncclGinGdakiGPUContext* gdaki = &((struct ncclGinGdakiGPUContext*)ctx.handle)[ctx.contextId];
   doca_gpu_dev_verbs_qp* qps = loadConst(&gdaki->gdqp);
+  doca_gpu_dev_verbs_qp* companionQps = loadConst(&gdaki->companion_gdqp);
   uint32_t steps = 0;
   uint64_t startCycle = 0;
   (void)startCycle; // referenced only when HasTimeout is true
@@ -451,33 +488,16 @@ NCCL_DEVICE_INLINE static ncclResult_t flushImplModeCore(ncclGinCtx ctx, Coop co
 
   NVCC_PRAGMA_UNROLL_DISABLED
   for (int peer = coop.thread_rank(); peer < ctx.nRanks; peer += coop.size()) {
-    uint64_t ticket = doca_gpu_dev_verbs_atomic_read<uint64_t, resource_sharing_mode>(&qps[peer].sq_rsvd_index);
-    if (ticket == 0) continue; // No need to poll if there are no outstanding operations
-    --ticket;
-
-    // doca_gpu_dev_verbs_wait blocks indefinitely; only usable when there's
-    // no deadline AND no abort flag to honor.
-    if NCCL_IF_CONSTEXPR (!HasTimeout) {
-      if (abortFlag == nullptr) {
-        doca_gpu_dev_verbs_wait<resource_sharing_mode>(&qps[peer], ticket);
-        continue;
-      }
+    bool stop = false;
+    ncclResult_t res =
+      flushOneQp<HasTimeout, resource_sharing_mode>(&qps[peer], abortFlag, steps, startCycle, timeoutCycles, stop);
+    if (res != ncclSuccess) return res;
+    if (!stop && companionQps != nullptr) {
+      res = flushOneQp<HasTimeout, resource_sharing_mode>(&companionQps[peer], abortFlag, steps, startCycle,
+                                                          timeoutCycles, stop);
+      if (res != ncclSuccess) return res;
     }
-
-    NVCC_PRAGMA_UNROLL_DISABLED
-    while (true) {
-      int status = doca_gpu_dev_verbs_poll_one_cq_at<resource_sharing_mode>(&qps[peer], ticket);
-      if (status == 0) break;
-      if NCCL_IF_CONSTEXPR (HasTimeout) {
-        if (clock64() - startCycle >= timeoutCycles) return ncclTimeout;
-      }
-      if (testAbort(abortFlag, steps)) {
-        if NCCL_IF_CONSTEXPR (HasTimeout) {
-          cuda::atomic_thread_fence(ord, cuda::thread_scope_system);
-          return ncclSuccess;
-        } else break; // Original non-timeout path advances to the next peer on abort.
-      }
-    }
+    if (stop) break;
   }
   cuda::atomic_thread_fence(ord, cuda::thread_scope_system);
   return ncclSuccess;

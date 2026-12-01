@@ -77,7 +77,6 @@ struct ncclGinCtx {
   void* handle;
   int contextId;
   uint8_t resourceSharingMode;
-  bool enableSignalSmall = false;
 };
 
 template <unsigned backendMask>

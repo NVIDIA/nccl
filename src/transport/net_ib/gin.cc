@@ -337,15 +337,18 @@ static ncclResult_t ncclGinIbGdakiValidateDeviceSupport(struct ncclGinIbCollComm
     int gdakiSupported;
     int ddpSupported;
     int64_t ddpMode;
-  } localSupported = {1, 1, ncclParamGinIbOooAll()};
+    int writeImmSupported;
+  } localSupported = {1, 1, ncclParamGinIbOooAll(), 1};
   decltype(localSupported)* rankSupported = nullptr;
   int allSupported = 1;
   int ddpAllSupported = 1;
+  int writeImmAllSupported = 1;
   int ddpMode = -1; // -2: invalid/conflicting, -1: auto, 0: off, 1: on.
 
   if (ncclGinIbGdrGpuSupport(true) != ncclSuccess) localSupported.gdakiSupported = 0;
   if (ncclGinGdakiCheckDeviceSupport(cComm) != ncclSuccess) localSupported.gdakiSupported = 0;
   if (ncclGinGdakiDdpCheckDeviceSupport(cComm) != ncclSuccess) localSupported.ddpSupported = 0;
+  if (ncclGinGdakiWriteImmCheckSupport() != ncclSuccess) localSupported.writeImmSupported = 0;
 
   NCCLCHECKGOTO(ncclIbMalloc((void**)&rankSupported, cComm->nranks * sizeof(*rankSupported)), status, out);
   NCCLCHECKGOTO(cComm->allGather(cComm, &localSupported, rankSupported, sizeof(localSupported)), status, out);
@@ -355,6 +358,8 @@ static ncclResult_t ncclGinIbGdakiValidateDeviceSupport(struct ncclGinIbCollComm
 
     // DDP can be enabled only if every rank reports support.
     ddpAllSupported &= rankSupported[r].ddpSupported;
+    // A sender may use Write with Immediate only if every receiver can deliver it.
+    writeImmAllSupported &= rankSupported[r].writeImmSupported;
 
     // Reduce DDP mode across ranks:
     //   Auto (-1) adopts any valid setting; off/on accepts only auto or the same setting.
@@ -376,6 +381,7 @@ static ncclResult_t ncclGinIbGdakiValidateDeviceSupport(struct ncclGinIbCollComm
     cComm->gdakiUnsupported = true;
     goto out;
   }
+  cComm->writeImmSupported = writeImmAllSupported;
 
   if (ddpMode == -2) {
     WARN("[%d] GIN/GDAKI: NCCL_GIN_IB_OOO_OPT must be -1, 0 or 1; 0 and 1 cannot coexist across ranks", cComm->rank);

@@ -32,6 +32,8 @@ struct ncclGinGdakiGPUContext {
   // Local buffer we don't consume but is required for some operations.
   __be32 sink_buffer_lkey;
   bool use_mcst; // default true; set false to skip mcst flush
+  // True when every rank of this GIN connection agreed to deliver SignalAddSmall with Write with Immediate.
+  bool enable_signal_small;
 
   uint64_t* last_issued_get;  // per-peer (0 = no gets)
   uint64_t* last_visible_get; // per-peer

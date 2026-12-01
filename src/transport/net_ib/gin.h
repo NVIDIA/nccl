@@ -31,6 +31,7 @@ struct ncclGinIbCollComm {
                               int* gidIndex);
   bool gdakiUnsupported;
   bool ddpEnabled;
+  bool writeImmSupported;
 };
 
 #endif

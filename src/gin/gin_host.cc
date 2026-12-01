@@ -347,7 +347,6 @@ static ncclResult_t ginDevCommSetupWithBackend(
     if (deviceCodeVersion < backendVersionArray[i]) break;
     backendVersion = i;
   }
-  devComm->ginSmallSignalsRequired = reqs->ginSmallSignalsRequired;
 
   // Must precede createContext, which allocates the signal table.
   int ginSignalCount = 0;
@@ -480,7 +479,7 @@ static ncclResult_t ginDevCommSetupWithBackend(
     peerArray,
     peerArrayCount,
     reqs->ginSpecializations,
-    devComm->ginSmallSignalsRequired,
+    reqs->ginSmallSignalsRequired,
   };
 
   for (int commIdx = 0; commIdx < backend->ginCommCount; commIdx++) {
@@ -500,8 +499,6 @@ static ncclResult_t ginDevCommSetupWithBackend(
     devComm->ginHandles[commIdx] = ginStateDevComm->devHandles[commIdx]->handle;
     if (ginStateDevComm->devHandles[commIdx]->needsProxyProgress) needsProxyProgress = true;
   }
-  // The backend clears ginSmallSignalsRequired if not every rank can support it.
-  devComm->ginSmallSignalsRequired = ginConfig.ginSmallSignalsRequired;
 
   // Add devComm and (re)start progress threads as needed.
   {

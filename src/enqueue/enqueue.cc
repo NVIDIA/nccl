@@ -3197,9 +3197,8 @@ static ncclResult_t rmaTaskAppend(struct ncclComm* comm, struct ncclInfo* info) 
 
 // TODO(raw task): move this raw task capture implementation into raw_task.cc
 // once the remaining enqueue-local profiler and red-op dependencies are split.
-// Only a plain or profiler-tag-only Broadcast is merged into an AllGatherV, and never when that
-// path is disabled or in confidential-computing mode. Any other Broadcast stays a regular
-// collective.
+// Merge broadcasts without scheduling overrides when AllGatherV is enabled and the communicator
+// is not in confidential-computing mode. Profiler tags and launch events travel with each broadcast.
 static bool rawBcastCanMerge(struct ncclComm* comm, const struct ncclInfo* info) {
   if (!ncclParamAllgathervEnable() || comm->ccEnable) return false;
   if (info->collConfig.size == 0) return true;
@@ -3207,8 +3206,8 @@ static bool rawBcastCanMerge(struct ncclComm* comm, const struct ncclInfo* info)
   ncclCollConfig_t config = info->collConfig;
   bool envOverridden = ncclGetEnvCtaPolicy() != NCCL_CONFIG_UNDEF_INT;
   config.CTAPolicy = ncclCollConfigResolveCTAPolicy(config.CTAPolicy, comm->config.CTAPolicy, envOverridden);
-  return !ncclCollConfigNeedAggIsolate(&config) && ncclCollConfigGetLaunchCompletionEvent(&config) == nullptr &&
-         config.cgaClusterSize == NCCL_CONFIG_UNDEF_INT && config.CTAPolicy == comm->config.CTAPolicy;
+  return !ncclCollConfigNeedAggIsolate(&config) && config.cgaClusterSize == NCCL_CONFIG_UNDEF_INT &&
+         config.CTAPolicy == comm->config.CTAPolicy;
 }
 
 static ncclResult_t rawTaskAppend(struct ncclComm* comm, struct ncclInfo* info) {

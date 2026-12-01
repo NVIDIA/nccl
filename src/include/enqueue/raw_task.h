@@ -46,6 +46,7 @@ struct ncclRawTaskAllGatherVBcast {
   void* sendbuff;
   void* recvbuff;
   size_t count;
+  cudaEvent_t launchCompletionEvent;
   struct ncclProfilerApiCtx profiler; // from the originating broadcast call
 };
 

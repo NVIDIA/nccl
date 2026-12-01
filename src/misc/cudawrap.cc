@@ -184,6 +184,7 @@ DECLARE_CUDA_PFN(cuMemImportFromShareableHandle, 10020);
 DECLARE_CUDA_PFN(cuMemMap, 10020);
 DECLARE_CUDA_PFN(cuMemRelease, 10020);
 DECLARE_CUDA_PFN(cuMemRetainAllocationHandle, 11000);
+DECLARE_CUDA_PFN(cuMemGetAccess, 10020);
 DECLARE_CUDA_PFN(cuMemSetAccess, 10020);
 DECLARE_CUDA_PFN(cuMemUnmap, 10020);
 DECLARE_CUDA_PFN(cuMemGetAllocationPropertiesFromHandle, 10020);
@@ -310,6 +311,7 @@ static ncclResult_t cudaPfnFuncLoader(void) {
   LOAD_SYM(cuMemMap, 10020, 1);
   LOAD_SYM(cuMemRelease, 10020, 1);
   LOAD_SYM(cuMemRetainAllocationHandle, 11000, 1);
+  LOAD_SYM(cuMemGetAccess, 10020, 1);
   LOAD_SYM(cuMemSetAccess, 10020, 1);
   LOAD_SYM(cuMemUnmap, 10020, 1);
   LOAD_SYM(cuMemGetAllocationPropertiesFromHandle, 10020, 1);

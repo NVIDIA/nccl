@@ -57,6 +57,7 @@ ncclResult_t ncclP2pAllocateShareableBuffer(size_t size, int directMap, ncclIpcD
                                             ncclMemType_t memtype = ncclMemOffload, unsigned flags = ncclMemPersistHint,
                                             bool skipLegacyIpcExport = false);
 ncclResult_t ncclP2pFreeShareableBuffer(ncclIpcDesc* ipcDesc);
+ncclResult_t ncclP2pEnableDirectWrite(struct ncclComm* comm, void* userbuff, size_t size, int peerRank);
 ncclResult_t ncclP2pImportShareableBuffer(struct ncclComm* comm, int peer, size_t size, ncclIpcDesc* ipcDesc,
                                           void** devMemPtr, void* ownerPtr = nullptr,
                                           unsigned flags = ncclMemPersistHint);

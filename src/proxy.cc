@@ -1790,7 +1790,7 @@ enum {
   PROXY_ABORT = 2
 };
 
-void* ncclProxyService(void* _args) {
+void* ncclProxyService(void* _args, bool cuMemDeviceEnabled) {
   struct ncclProxyState* proxyState = (struct ncclProxyState*)_args;
   // set the thread affinity before cudaSetDevice
   std::call_once(proxyCpusetOnceFlag, proxyCpusetOnceFunc);
@@ -1844,9 +1844,7 @@ void* ncclProxyService(void* _args) {
     INFO(NCCL_INIT, "proxy listening socket at %s", ncclSocketToString(&proxyState->listenSock->addr, line));
   }
   while (stop == PROXY_RUNNING || npeers > 0) {
-    /* Even if local comm aborts, we cannot let proxy thread exit if we still have peer
-     * connections. Need to wait until all other related comms call abort and safely exit
-     * together, or we could face segmentation fault. */
+    // Legacy device IPC and direct-mode peers must disconnect before their shared resources are freed.
     if (COMPILER_ATOMIC_LOAD(proxyState->abortFlag, std::memory_order_acquire) != 0) stop = PROXY_ABORT;
     /* never let proxy service thread blocks in poll, or it cannot receive abortFlag. */
     int ret = 0;
@@ -1918,7 +1916,8 @@ void* ncclProxyService(void* _args) {
       if (pollfds[s].fd == NCCL_INVALID_SOCKET) continue;
 
       // Progress all ops for this ncclProxyLocalPeer
-      if (stop == PROXY_ABORT && proxyState->cuMemHostEnabled && !proxyState->directMode &&
+      // Imported cuMem device mappings and legacy shared host mappings retain their own references.
+      if (stop == PROXY_ABORT && cuMemDeviceEnabled && !proxyState->directMode &&
           COMPILER_ATOMIC_LOAD(&proxyState->stop, std::memory_order_acquire)) {
         closeConn = 1;
       }
@@ -2157,7 +2156,7 @@ ncclResult_t ncclProxyCreate(struct ncclComm* comm) {
     proxyState->directMode = comm->directMode;
     memcpy(proxyState->buffSizes, comm->buffSizes, sizeof(comm->buffSizes));
 
-    comm->proxyState->thread = std::thread(ncclProxyService, comm->proxyState);
+    comm->proxyState->thread = std::thread(ncclProxyService, comm->proxyState, comm->cuMemSupport != 0);
     ncclSetThreadName(comm->proxyState->thread, "NCCL Service %2d", comm->cudaDev);
 
     // UDS support

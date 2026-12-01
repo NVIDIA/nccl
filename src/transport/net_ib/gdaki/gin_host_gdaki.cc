@@ -23,6 +23,7 @@
 #include "gin_host_gdaki.h"
 #include "plugin/nccl_net.h"
 #include "param.h"
+#include "gdrwrap.h"
 
 #include "doca_gpunetio_host.h"
 #include "doca-gpunetio/src/doca_verbs_device_attr.hpp"
@@ -761,29 +762,14 @@ static void gdakiSignalMapsDestroy(struct gdaki_context* ctx) {
   ctx->signalMaps = nullptr;
 }
 
-// Must be called on every rank: a sender uses Write with Immediate based on the result, and its receiver needs the RQ
-// and the signal map. GPUNetIO maps the signals through its own GDRCopy handle, separate from NCCL's.
-static ncclResult_t gdakiSmallSignalsAgree(struct ncclGinIbCollComm* cComm, bool requested, bool* enabled) {
-  ncclResult_t status = ncclSuccess;
-  // Every rank must reach the all-reduce, so a failed probe counts as unsupported rather than returning early.
-  bool gdrcopy = false;
-  if (requested && doca_gpu_verbs_signal_is_cpu_progress_imm_supported(&gdrcopy, nullptr) != DOCA_SUCCESS)
-    gdrcopy = false;
-  uint32_t local = (requested && gdrcopy) ? 1u : 0u;
-  uint32_t agreed = ~0u;
-  uint32_t* all = (uint32_t*)calloc(cComm->nranks, sizeof(uint32_t));
-  EQCHECK(all, nullptr);
-  NCCLCHECKGOTO(cComm->allGather(cComm, &local, all, sizeof(uint32_t)), status, out);
-  for (int r = 0; r < cComm->nranks; r++) agreed &= all[r];
-  *enabled = (agreed & 1u) != 0;
-  if (requested && !*enabled) {
-    INFO(NCCL_NET | NCCL_INIT, "GIN/GDAKI: SignalAddSmall falls back to atomics (%s)",
-         local ? "GDRCopy unavailable or ginSmallSignalsRequired unset on another rank" :
-                 "GDRCopy unavailable on this rank");
-  }
-out:
-  free(all);
-  return status;
+// GPUNetIO maps the signals through its own GDRCopy handle, separate from NCCL's.
+ncclResult_t ncclGinGdakiWriteImmCheckSupport() {
+  if (ncclParamGdrCopyEnable() == 0) return ncclInvalidUsage;
+  bool is_cpu_progress_imm_supported = false;
+  if (doca_gpu_verbs_signal_is_cpu_progress_imm_supported(&is_cpu_progress_imm_supported, nullptr) != DOCA_SUCCESS ||
+      !is_cpu_progress_imm_supported)
+    return ncclInvalidUsage;
+  return ncclSuccess;
 }
 
 ncclResult_t ncclGinGdakiDdpCheckDeviceSupport(void* collComm) {
@@ -856,16 +842,18 @@ ncclResult_t ncclGinGdakiCreateContext(void* collComm, ncclGinConfig_t* config, 
   // TODO: Take these config parameters from the environment variables or users.
   const int num_counters = nCounters;
   const int num_signals = nSignals;
-  bool small_signals_agreed = false;
-  NCCLCHECK(gdakiSmallSignalsAgree(cComm, config->ginSmallSignalsRequired, &small_signals_agreed));
-  config->ginSmallSignalsRequired = small_signals_agreed;
+  // ginSmallSignalsRequired must match on every rank, and writeImmSupported was agreed across ranks at connect time.
+  const bool small_signals_agreed = config->ginSmallSignalsRequired && cComm->writeImmSupported;
+  if (config->ginSmallSignalsRequired && !small_signals_agreed) {
+    INFO(NCCL_NET | NCCL_INIT, "GIN/GDAKI: SignalAddSmall falls back to atomics (GDRCopy unavailable on a rank)");
+  }
   if (small_signals_agreed && (uint32_t)num_signals > DOCA_GPUNETIO_VERBS_SIGNAL_MAX_SIGNALS) {
     WARN("GIN/GDAKI: ginSmallSignalsRequired supports at most %u signals, but %d were requested "
          "(including signals reserved for GIN barriers and resource requirements)",
          (unsigned)DOCA_GPUNETIO_VERBS_SIGNAL_MAX_SIGNALS, num_signals);
     return ncclInvalidUsage;
   }
-  const bool enable_signal_small = small_signals_agreed;
+  const bool enable_signal_small = small_signals_agreed && num_signals > 0;
   const uint32_t requested_qp_size = queueDepth > 0 ? queueDepth : ncclParamGinGdakiQpDepth();
   ncclNetProperties_t props;
   ncclNetDeviceHandle_t* devHandle = nullptr;
@@ -939,7 +927,7 @@ ncclResult_t ncclGinGdakiCreateContext(void* collComm, ncclGinConfig_t* config, 
   gdaki_ctx->gqps = (struct doca_gpu_verbs_qp_hl**)calloc(nqps, sizeof(*gdaki_ctx->gqps));
   EQCHECKGOTO(gdaki_ctx->gqps, nullptr, status, out);
 
-  if (enable_signal_small && num_signals > 0) {
+  if (enable_signal_small) {
     gdaki_ctx->signalMaps = (struct doca_gpu_verbs_signal_map**)calloc(ncontexts, sizeof(*gdaki_ctx->signalMaps));
     EQCHECKGOTO(gdaki_ctx->signalMaps, nullptr, status, out);
   }
@@ -1040,7 +1028,7 @@ ncclResult_t ncclGinGdakiCreateContext(void* collComm, ncclGinConfig_t* config, 
   gdaki_ctx->qp_sq_size =
     enable_signal_small ? std::max(requested_qp_size, GDAKI_MIN_SIGNAL_ADD_SMALL_WQES) : requested_qp_size;
   // Receive WQEs are only consumed by Write with Immediate and match the effective transmit depth.
-  gdaki_ctx->qp_rq_size = (enable_signal_small && num_signals > 0) ? gdaki_ctx->qp_sq_size : 0;
+  gdaki_ctx->qp_rq_size = enable_signal_small ? gdaki_ctx->qp_sq_size : 0;
   INFO(NCCL_NET, "GIN/GDAKI: qp_sq_size=%u qp_rq_size=%u enable_signal_small=%d", gdaki_ctx->qp_sq_size,
        gdaki_ctx->qp_rq_size, enable_signal_small);
 
@@ -1368,7 +1356,7 @@ ncclResult_t ncclGinGdakiCreateContext(void* collComm, ncclGinConfig_t* config, 
                                               gin_gdaki_gpu_ctx->gdqp, gin_gdaki_gpu_ctx->companion_gdqp,
                                               gin_gdaki_gpu_ctx->counters_table, gin_gdaki_gpu_ctx->signals_table,
                                               gin_gdaki_gpu_ctx->sink_buffer_lkey, gin_gdaki_gpu_ctx->last_issued_get,
-                                              gin_gdaki_gpu_ctx->last_visible_get, use_mcst,
+                                              gin_gdaki_gpu_ctx->last_visible_get, use_mcst, enable_signal_small,
                                               gin_gdaki_gpu_ctx->signal_reset_queue),
                   status, out);
   }

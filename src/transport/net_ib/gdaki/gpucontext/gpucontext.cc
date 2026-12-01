@@ -13,7 +13,8 @@ void ncclGinGdakiGPUContext_initCurrent(void* ctxArray, int idx, struct doca_gpu
                                         struct ncclGinGdakiGlobalGPUBufferTable<uint64_t> counters_table,
                                         struct ncclGinGdakiGlobalGPUBufferTable<uint64_t> signals_table,
                                         __be32 sink_buffer_lkey, uint64_t* last_issued_get, uint64_t* last_visible_get,
-                                        bool use_mcst, struct doca_gpu_dev_verbs_signal_reset_queue reset_queue) {
+                                        bool use_mcst, bool enable_signal_small,
+                                        struct doca_gpu_dev_verbs_signal_reset_queue reset_queue) {
   ncclGinGdakiGPUContext* ctx = (ncclGinGdakiGPUContext*)ctxArray + idx;
   ctx->gdqp = gdqp;
   ctx->companion_gdqp = companion_gdqp;
@@ -23,6 +24,7 @@ void ncclGinGdakiGPUContext_initCurrent(void* ctxArray, int idx, struct doca_gpu
   ctx->last_issued_get = last_issued_get;
   ctx->last_visible_get = last_visible_get;
   ctx->use_mcst = use_mcst;
+  ctx->enable_signal_small = enable_signal_small;
   ctx->signal_reset_queue = reset_queue;
 }
 
@@ -31,7 +33,8 @@ ncclResult_t ncclGinGdakiGPUContext_init(int version, void* ctxArray, int idx, s
                                          struct ncclGinGdakiGlobalGPUBufferTable<uint64_t> counters_table,
                                          struct ncclGinGdakiGlobalGPUBufferTable<uint64_t> signals_table,
                                          __be32 sink_buffer_lkey, uint64_t* last_issued_get, uint64_t* last_visible_get,
-                                         bool use_mcst, struct doca_gpu_dev_verbs_signal_reset_queue reset_queue) {
+                                         bool use_mcst, bool enable_signal_small,
+                                         struct doca_gpu_dev_verbs_signal_reset_queue reset_queue) {
   switch (version) {
   case 1:
     ncclGinGdakiGPUContext_v1_init(ctxArray, idx, gdqp, companion_gdqp, counters_table, signals_table,
@@ -43,7 +46,8 @@ ncclResult_t ncclGinGdakiGPUContext_init(int version, void* ctxArray, int idx, s
     break;
   case NCCL_GIN_GDAKI_GPU_CONTEXT_VERSION:
     ncclGinGdakiGPUContext_initCurrent(ctxArray, idx, gdqp, companion_gdqp, counters_table, signals_table,
-                                       sink_buffer_lkey, last_issued_get, last_visible_get, use_mcst, reset_queue);
+                                       sink_buffer_lkey, last_issued_get, last_visible_get, use_mcst,
+                                       enable_signal_small, reset_queue);
     break;
   default:
     WARN("Invalid GIN gdaki backend version %d", version);

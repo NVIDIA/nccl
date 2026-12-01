@@ -50,14 +50,17 @@ NCCL_DEVICE_INLINE uint32_t docaOptFlagsFromGinOptFlags(uint32_t ginOptFlags) {
 
 // SignalAddSmall uses Write with Immediate when enabled and its indexed signal ID fits in the immediate.
 // Other signal actions use NIC atomics. An application may switch mechanisms for an ID only across resetSignal.
-constexpr uint32_t kNoImmSignal = UINT32_MAX;
+constexpr uint32_t kImmSignalNone = UINT32_MAX;
 static_assert(DOCA_GPUNETIO_VERBS_SIGNAL_IMM_VAL_MASK >= UINT16_MAX,
               "SignalAddSmall values must fit in the signal immediate");
 
-NCCL_DEVICE_INLINE uint32_t immSignalIdOf(ncclGinSignalDescriptor signal, bool enableSignalSmall) {
-  if (!enableSignalSmall || signal.type != NCCL_GIN_SIGNAL_TYPE_INDEXED || !signal.isSmall) return kNoImmSignal;
+NCCL_DEVICE_INLINE uint32_t immSignalIdOf(ncclGinCtx ctx, ncclGinSignalDescriptor signal) {
+  using nccl::utility::loadConst;
+  if (signal.type != NCCL_GIN_SIGNAL_TYPE_INDEXED || !signal.isSmall) return kImmSignalNone;
+  ncclGinGdakiGPUContext* gdaki = &((struct ncclGinGdakiGPUContext*)ctx.handle)[ctx.contextId];
+  if (!loadConst(&gdaki->enable_signal_small)) return kImmSignalNone;
   const uint32_t signalId = (uint32_t)signal.indexedSignal.signalId;
-  return signalId <= DOCA_GPUNETIO_VERBS_SIGNAL_IMM_ID_MASK ? signalId : kNoImmSignal;
+  return signalId <= DOCA_GPUNETIO_VERBS_SIGNAL_IMM_ID_MASK ? signalId : kImmSignalNone;
 }
 
 template <enum doca_gpu_dev_verbs_resource_sharing_mode resource_sharing_mode, typename Coop>
@@ -112,10 +115,10 @@ NCCL_DEVICE_INLINE static void putImplMode(
     }
 
     const bool warpPut = (optFlags & ncclGinOptFlagWarp) && hasWins && !hasAtomicSignal &&
-                         immSignalId == kNoImmSignal && !hasCounter &&
+                         immSignalId == kImmSignalNone && !hasCounter &&
                          __all_sync(~0u, bytes <= DOCA_GPUNETIO_VERBS_MAX_TRANSFER_SIZE);
 
-    if (immSignalId != kNoImmSignal) {
+    if (immSignalId != kImmSignalNone) {
       const uint16_t immVal = (uint16_t)signalOpArg;
       const size_t immBytes = hasWins ? bytes : 0;
       if (hasCounter) {
@@ -220,7 +223,7 @@ NCCL_DEVICE_INLINE static void putValueImplMode(ncclGinCtx ctx, Coop coop, int p
       doca_gpu_dev_verbs_fence_release<DOCA_GPUNETIO_VERBS_SYNC_SCOPE_SYS>();
     }
 
-    if (immSignalId != kNoImmSignal) {
+    if (immSignalId != kImmSignalNone) {
       doca_gpu_dev_verbs_p_immediate<T, DOCA_GPUNETIO_VERBS_SIGNAL_OP_ADD, resource_sharing_mode>(
         qp, raddr, srcData, immSignalId, (uint16_t)signalOpArg, codeOpt);
     } else if (hasAtomicSignal) {
@@ -601,9 +604,9 @@ struct ncclGinApi_Put<NCCL_NET_DEVICE_GIN_GDAKI> {
     using nccl::utility::loadConst;
     size_t signalOffset = 0;
     __be32 signalKey = 0;
-    const uint32_t immSignalId = nccl::gin::gdaki::immSignalIdOf(signal, ctx.enableSignalSmall);
+    const uint32_t immSignalId = nccl::gin::gdaki::immSignalIdOf(ctx, signal);
     const bool hasAtomicSignal =
-      signal.type != NCCL_GIN_SIGNAL_TYPE_NONE && immSignalId == nccl::gin::gdaki::kNoImmSignal;
+      signal.type != NCCL_GIN_SIGNAL_TYPE_NONE && immSignalId == nccl::gin::gdaki::kImmSignalNone;
     if (hasAtomicSignal && signal.type == NCCL_GIN_SIGNAL_TYPE_INDEXED) {
       ncclGinGdakiGPUContext* gdaki = &((struct ncclGinGdakiGPUContext*)ctx.handle)[ctx.contextId];
       signalOffset = sizeof(uint64_t) * (signal.indexedSignal.signalId + loadConst(&gdaki->signals_table.offset));
@@ -630,9 +633,9 @@ struct ncclGinApi_PutValue<NCCL_NET_DEVICE_GIN_GDAKI> {
     using nccl::utility::loadConst;
     size_t signalOffset = 0;
     __be32 signalKey = 0;
-    const uint32_t immSignalId = nccl::gin::gdaki::immSignalIdOf(signal, ctx.enableSignalSmall);
+    const uint32_t immSignalId = nccl::gin::gdaki::immSignalIdOf(ctx, signal);
     const bool hasAtomicSignal =
-      signal.type != NCCL_GIN_SIGNAL_TYPE_NONE && immSignalId == nccl::gin::gdaki::kNoImmSignal;
+      signal.type != NCCL_GIN_SIGNAL_TYPE_NONE && immSignalId == nccl::gin::gdaki::kImmSignalNone;
     if (signal.type == NCCL_GIN_SIGNAL_TYPE_VA) {
       ncclGinGdakiMemHandle* signalMh = (ncclGinGdakiMemHandle*)signal.vaSignal.signalWindow;
       signalKey = loadConst(loadConst(&signalMh->rkeys) + peer);
@@ -675,7 +678,7 @@ struct ncclGinApi_ResetSignal<NCCL_NET_DEVICE_GIN_GDAKI> {
       ncclGinGdakiGPUContext* gdaki = &((struct ncclGinGdakiGPUContext*)ctx.handle)[ctx.contextId];
       const uint32_t signalId = signal.indexedSignal.signalId;
       uint64_t* slot = loadConst(&gdaki->signals_table.buffer) + signalId;
-      if (ctx.enableSignalSmall && signalId <= DOCA_GPUNETIO_VERBS_SIGNAL_IMM_ID_MASK) {
+      if (loadConst(&gdaki->enable_signal_small) && signalId <= DOCA_GPUNETIO_VERBS_SIGNAL_IMM_ID_MASK) {
         doca_gpu_dev_verbs_signal_reset(slot, signalId, loadConst(&gdaki->signal_reset_queue));
       } else {
         *slot = 0;

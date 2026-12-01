@@ -11,7 +11,7 @@
 #include "os.h"          // strncasecmp (portable across Linux/Windows)
 #include <cstring>       // strlen
 
-#define ALGBIT(p) (1ull << (p))
+#define ALGBIT(p) ncclTuningMask::bit(p)
 #define F_AR (1u << ncclFuncAllReduce)
 #define F_AG (1u << ncclFuncAllGather)
 #define F_RS (1u << ncclFuncReduceScatter)
@@ -103,33 +103,33 @@ static constexpr int algRegistryCount = (int)(sizeof(algRegistry) / sizeof(algRe
 
 // OR of every selectable algorithm (the real rows) -- the base the parser negates ('^') against.
 // The registry is compile-time constant, so this reduces to a single constant (no runtime loop).
-static constexpr uint64_t computeAllAlgBits() {
-  uint64_t m = 0;
+static constexpr ncclTuningMask computeAllAlgBits() {
+  ncclTuningMask m = 0;
   for (int i = 0; i < algRegistryCount; i++) m |= algRegistry[i].mask;
   return m;
 }
-static constexpr uint64_t kAllAlgBits = computeAllAlgBits();
+static constexpr ncclTuningMask kAllAlgBits = computeAllAlgBits();
 
-uint64_t ncclAlgAllBits() {
+ncclTuningMask ncclAlgAllBits() {
   return kAllAlgBits;
 }
 
-uint64_t ncclAlgTagMask(const char* tag) {
+ncclTuningMask ncclAlgTagMask(const char* tag) {
   if (tag == NULL || tag[0] == '\0') return 0;
   // A tag matches a registry name only from its start (case-insensitive), so "RING" selects
   // RING_LL/LL128/SIMPLE but not SYMK_RailRing_LsaSTMC, while "NVLS" still spans NVLS_SIMPLE and
   // NVLSTREE_SIMPLE. strncasecmp over the tag length is that prefix test: a shorter name hits its
   // '\0' before the tag ends and compares unequal.
   size_t tagLen = strlen(tag);
-  uint64_t m = 0;
+  ncclTuningMask m = 0;
   for (int i = 0; i < algRegistryCount; i++) {
     if (strncasecmp(algRegistry[i].name, tag, tagLen) == 0) m |= algRegistry[i].mask;
   }
   return m;
 }
 
-uint64_t ncclAlgValidForFuncMask(ncclFunc_t func) {
-  uint64_t m = 0;
+ncclTuningMask ncclAlgValidForFuncMask(ncclFunc_t func) {
+  ncclTuningMask m = 0;
   for (int i = 0; i < algRegistryCount; i++) {
     if (algRegistry[i].collMask & (1u << func)) m |= algRegistry[i].mask;
   }

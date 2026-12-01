@@ -76,8 +76,8 @@ ncclResult_t ncclCeAllGatherUseMulticast(struct ncclComm* comm, size_t perRankBy
 
   struct ncclTuningInput_t input = {};
   input.comm = comm;
-  input.tuningMask = (1ull << (NCCL_TUNING_CE_METHOD_ID_OFFSET + ncclCeMethodId_AllGather_UC)) |
-                     (1ull << (NCCL_TUNING_CE_METHOD_ID_OFFSET + ncclCeMethodId_AllGather_MC));
+  input.tuningMask = ncclTuningMask::bit(NCCL_TUNING_CE_METHOD_ID_OFFSET + ncclCeMethodId_AllGather_UC) |
+                     ncclTuningMask::bit(NCCL_TUNING_CE_METHOD_ID_OFFSET + ncclCeMethodId_AllGather_MC);
   input.func = ncclFuncAllGather;
   input.datatype = ncclInt8;
   input.nBytes = perRankBytes;

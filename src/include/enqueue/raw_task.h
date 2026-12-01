@@ -13,6 +13,7 @@
 #include "sym_kernels.h"
 #include "nccl.h"
 #include "config/collconfig.h"
+#include "tuning.h"
 #include "profiler.h"
 
 #include <map>
@@ -37,7 +38,7 @@ struct ncclRawTaskColl {
   ncclRedOp_t opHost;
   struct ncclDevRedOpFull opDev;
   cudaStream_t stream;
-  uint64_t algMask;
+  ncclTuningMask algMask;
 };
 
 // Per-root contribution stored when merging broadcasts into an AllGatherV.
@@ -55,7 +56,7 @@ using ncclRawTaskAllGatherVBcastMap = std::map<int, ncclRawTaskAllGatherVBcast>;
 struct ncclRawTaskAllGatherV {
   size_t maxCount;
   cudaStream_t stream;
-  uint64_t algMask;
+  ncclTuningMask algMask;
   ncclRawTaskAllGatherVBcastMap* bcastTasks;
 };
 

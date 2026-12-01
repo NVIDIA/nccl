@@ -115,8 +115,8 @@ void ncclTuningGenkDisableByDefault(struct ncclComm* comm) {
   }
 }
 
-uint64_t ncclTuningGenkSelection(struct ncclComm* comm, ncclFunc_t func, uint64_t selection) {
-  uint64_t genkSelection = 0;
+ncclTuningMask ncclTuningGenkSelection(struct ncclComm* comm, ncclFunc_t func, ncclTuningMask selection) {
+  ncclTuningMask genkSelection = 0;
   ncclSymkKernelMask genkMask = ncclTuningGenkEnabledMask(comm, func);
   while (genkMask != 0) {
     int const k = popFirstOneBit(&genkMask);

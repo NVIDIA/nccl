@@ -577,6 +577,7 @@ static ncclResult_t enqueueBroadcastTask(struct ncclComm* comm, struct ncclTaskT
   task->datatype = ncclInt8;
   task->trafficBytes = task->count * ncclFuncTrafficPerByte(task->func, comm->nRanks);
   setChunkSteps(task);
+  task->launchCompletionEvent = bcast->launchCompletionEvent;
   ncclTaskCaptureProfilerCtx(task, bcast->profiler);
   task->opHost = ncclSum;
   // Carry over the AllGatherV's resolved channel budget. scheduleCollTasksToPlan clamps
@@ -649,6 +650,7 @@ static ncclResult_t preSchedAllGatherVTasks(
       t->count = bcast->count;
       t->datatype = ncclInt8;
       t->root = root;
+      t->launchCompletionEvent = bcast->launchCompletionEvent;
       ncclTaskCaptureProfilerCtx(t, bcast->profiler);
       t->eventHandle = {};
 

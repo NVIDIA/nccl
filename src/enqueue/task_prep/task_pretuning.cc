@@ -225,6 +225,7 @@ static ncclResult_t addBcastToAllGatherV(struct ncclComm* comm, struct ncclRawTa
   contrib.sendbuff = (void*)bcast->sendbuff;
   contrib.recvbuff = bcast->recvbuff;
   contrib.count = count;
+  contrib.launchCompletionEvent = ncclCollConfigGetLaunchCompletionEvent(&bcastRaw->collConfig);
   contrib.profiler = bcastRaw->profiler;
   (*agv->bcastTasks)[bcast->root] = contrib;
   ncclMemoryPoolFree(&comm->memPool_ncclRawTask, bcastRaw);

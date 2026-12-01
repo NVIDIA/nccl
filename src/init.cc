@@ -3277,7 +3277,9 @@ static ncclResult_t commDestroySync(struct ncclAsyncJob* job_) {
              comm->commHash, comm->rank);
       }
     }
-    if (COMPILER_ATOMIC_LOAD(comm->abortFlag, std::memory_order_acquire) == 0) {
+    // Scope the proxy teardown barrier to communicators spanning topology domains,
+    // as in ncclTopoGetPxnRanks. An excluded local rank may abort its parent.
+    if (COMPILER_ATOMIC_LOAD(comm->abortFlag, std::memory_order_acquire) == 0 && comm->topo->inter) {
       int* hostRanks;
       int hostRank = 0;
       int nHostRanks = 0;

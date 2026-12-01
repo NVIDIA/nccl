@@ -109,6 +109,9 @@ struct ncclDevrState {
 
   struct ncclIntruQueue<struct ncclDevrRegTask, &ncclDevrRegTask::next> regTaskQueue;
   struct ncclIntruQueue<struct ncclDevrCommCreateTask, &ncclDevrCommCreateTask::next> commCreateTaskQueue;
+
+  struct ncclDevErrorQueue* errorQueue; // mapped host memory
+  struct ncclDevAsyncError* asyncError; // device memory
 };
 
 struct ncclGinBackendState;
@@ -129,6 +132,19 @@ ncclResult_t ncclDevCommGinSignalsPerBarrier_v22902(ncclComm_t comm, struct nccl
                                                     int nRanks, int* outSlots);
 ncclResult_t ncclDevCommGinSignalsPerBarrier_v23204(ncclComm_t comm, struct ncclGinBackendState const* backend,
                                                     int nRanks, int* outSlots);
+
+// Consumes and prints the next error reported by device code through ncclDeviceAsyncError into `deviceError`, and sets
+// `fromQueue`. When the queue is empty, `deviceError` is ncclInvalidUsage if an entry was consumed before, otherwise
+// ncclSuccess.
+ncclResult_t ncclDevrPollDeviceError(struct ncclComm* comm, ncclResult_t* deviceError, bool* fromQueue);
+// ncclInvalidUsage once a device error has been consumed by ncclDevrPollDeviceError.
+ncclResult_t ncclDevrReportedDeviceError(struct ncclComm* comm);
+// Frees the device error queue. Called after ncclRasCommFini, since RAS reads the queue.
+ncclResult_t ncclDevrErrorQueueFree(struct ncclComm* comm);
+
+// Copy hooks for device code built against 2.31.0 through 2.32.7, whose devComm ends before asyncError.
+ncclResult_t ncclDevCommCopyNewToOld_v23100(ncclComm_t comm, void* oldDevComm, struct ncclDevComm const* newDevComm);
+ncclResult_t ncclDevCommCopyOldToNew_v23100(ncclComm_t comm, struct ncclDevComm* newDevComm, void const* oldDevComm);
 
 // One of NCCL's own GIN barrier requirements; ncclGinDevCommSetup re-sizes it for each backend it tries.
 struct ncclGinBarrierReq {

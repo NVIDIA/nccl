@@ -26,7 +26,9 @@
 #include "gin/gin_host.h"
 #endif
 #include "argcheck.h"
+#include "dev_error_format.h"
 #include <mutex>
+#include <thread>
 
 int64_t ncclParamEnqueueRearchEnable();
 
@@ -35,14 +37,23 @@ NCCL_PARAM(EnableVersionCheck, "ENABLE_VERSION_CHECK", 1);
 NCCL_PARAM(ElasticBufferRegister, "ELASTIC_BUFFER_REGISTER", 1);
 NCCL_PARAM(SymReuseSysmemHandles, "SYM_REUSE_SYSMEM_HANDLES", 0);
 NCCL_PARAM(DevApiJit, "DEV_API_JIT", 0);
+NCCL_PARAM(DevErrorQueueBlock, "DEV_ERROR_QUEUE_BLOCK", 0);
+NCCL_PARAM(DevErrorDrainGraceMs, "DEV_ERROR_DRAIN_GRACE_MS", 10);
+
+static std::mutex ncclDevErrorMutex;
+static void devErrorQueueDrain(struct ncclComm* comm);
 
 extern struct ncclDevCommCompat ncclDevCommCompat_v22902, ncclDevCommCompat_v22907, ncclDevCommCompat_v23000,
-  ncclDevCommCompat_v23100, ncclDevCommCompat_v23204;
+  ncclDevCommCompat_v23100, ncclDevCommCompat_v23204, ncclDevCommCompat_v23300;
 
 // The order of entries in the array shouldn't matter (with the exception of the terminating nullptr)
-static struct ncclDevCommCompat* devCommCompat[] = {&ncclDevCommCompat_v22902, &ncclDevCommCompat_v22907,
-                                                    &ncclDevCommCompat_v23000, &ncclDevCommCompat_v23100,
-                                                    &ncclDevCommCompat_v23204, nullptr};
+static struct ncclDevCommCompat* devCommCompat[] = {&ncclDevCommCompat_v22902,
+                                                    &ncclDevCommCompat_v22907,
+                                                    &ncclDevCommCompat_v23000,
+                                                    &ncclDevCommCompat_v23100,
+                                                    &ncclDevCommCompat_v23204,
+                                                    &ncclDevCommCompat_v23300,
+                                                    nullptr};
 
 // Device code before 2.32.4 has `barrierIndex * team.nRanks` compiled into ncclGinBarrierSession and no
 // signal-efficient barrier, whatever the plugin reports.
@@ -285,6 +296,8 @@ ncclResult_t ncclDevrFinalize(struct ncclComm* comm) {
   ncclResult_t ret = ncclSuccess;
   cudaStreamCaptureMode captureMode = cudaStreamCaptureModeRelaxed;
   if (devr->bigSize == 0) return ncclSuccess;
+
+  devErrorQueueDrain(comm);
 
   CUDACHECKIGNORE(cudaThreadExchangeStreamCaptureMode(&captureMode));
 
@@ -1111,6 +1124,113 @@ static void symMemoryDropRef(struct ncclComm* comm, struct ncclDevrMemory* mem) 
   }
 }
 
+static ncclResult_t devAsyncErrorInitOnce(struct ncclComm* comm, cudaStream_t stream) {
+  struct ncclDevrState* devr = &comm->devrState;
+  if (COMPILER_ATOMIC_LOAD(&devr->errorQueue, std::memory_order_relaxed) != nullptr) return ncclSuccess;
+  ncclResult_t ret = ncclSuccess;
+  struct ncclDevErrorQueue* queue;
+  struct ncclDevAsyncError* asyncErrorHost;
+  NCCLCHECK(ncclCudaHostCalloc(&queue, 1));
+  NCCLCHECKGOTO(ncclShadowPoolAlloc(&devr->shadows, &devr->asyncError, &asyncErrorHost, stream), ret, fail);
+  asyncErrorHost->queue = queue;
+  asyncErrorHost->counter = 0;
+  asyncErrorHost->blockOnFull = ncclParamDevErrorQueueBlock() != 0;
+  CUDACHECKGOTO(cudaMemcpyAsync(devr->asyncError, asyncErrorHost, sizeof(*asyncErrorHost), cudaMemcpyHostToDevice,
+                                stream),
+                ret, fail);
+  COMPILER_ATOMIC_STORE(&devr->errorQueue, queue, std::memory_order_release);
+  return ncclSuccess;
+fail:
+  ncclCudaHostFree(queue);
+  return ret;
+}
+
+ncclResult_t ncclDevrPollDeviceError(struct ncclComm* comm, ncclResult_t* deviceError, bool* fromQueue) {
+  *deviceError = ncclSuccess;
+  *fromQueue = false;
+  struct ncclDevErrorQueue* queue = COMPILER_ATOMIC_LOAD(&comm->devrState.errorQueue, std::memory_order_acquire);
+  if (queue == nullptr) return ncclSuccess;
+
+  uint64_t consumed = COMPILER_ATOMIC_LOAD(&queue->consumed, std::memory_order_relaxed);
+  while (COMPILER_ATOMIC_LOAD(&queue->slots[consumed % NCCL_DEV_ERROR_SLOTS].seq, std::memory_order_relaxed) !=
+         consumed + 1) {
+    uint64_t latest = COMPILER_ATOMIC_LOAD(&queue->consumed, std::memory_order_relaxed);
+    if (latest == consumed) {
+      *deviceError = consumed > 0 ? ncclInvalidUsage : ncclSuccess;
+      return ncclSuccess;
+    }
+    consumed = latest;
+  }
+  std::lock_guard<std::mutex> lock(ncclDevErrorMutex);
+  consumed = COMPILER_ATOMIC_LOAD(&queue->consumed, std::memory_order_relaxed);
+  struct ncclDevErrorSlot* slot = &queue->slots[consumed % NCCL_DEV_ERROR_SLOTS];
+  if (COMPILER_ATOMIC_LOAD(&slot->seq, std::memory_order_acquire) == consumed + 1) {
+    char formatted[sizeof(slot->text)];
+    nccl::utility::devErrorFormat(slot->text, sizeof(slot->text), formatted, sizeof(formatted));
+    WARN("Device error on rank %d (block %u thread %u): %s", comm->rank, slot->block, slot->thread, formatted);
+    *deviceError = (ncclResult_t)slot->ret;
+    *fromQueue = true;
+    COMPILER_ATOMIC_STORE(&queue->consumed, consumed + 1, std::memory_order_release);
+  } else {
+    *deviceError = consumed > 0 ? ncclInvalidUsage : ncclSuccess;
+  }
+  return ncclSuccess;
+}
+
+ncclResult_t ncclDevrReportedDeviceError(struct ncclComm* comm) {
+  struct ncclDevErrorQueue* queue = COMPILER_ATOMIC_LOAD(&comm->devrState.errorQueue, std::memory_order_acquire);
+  if (queue == nullptr) return ncclSuccess;
+  return COMPILER_ATOMIC_LOAD(&queue->consumed, std::memory_order_relaxed) > 0 ? ncclInvalidUsage : ncclSuccess;
+}
+
+ncclResult_t ncclDevrErrorQueueFree(struct ncclComm* comm) {
+  struct ncclDevErrorQueue* queue = COMPILER_ATOMIC_LOAD(&comm->devrState.errorQueue, std::memory_order_relaxed);
+  if (queue == nullptr) return ncclSuccess;
+  COMPILER_ATOMIC_STORE(&comm->devrState.errorQueue, (struct ncclDevErrorQueue*)nullptr, std::memory_order_release);
+  NCCLCHECK(ncclCudaHostFree(queue));
+  return ncclSuccess;
+}
+
+// Prints the device errors still queued when the communicator is torn down. In drop mode, prints up to one queue's
+// worth of ready entries without waiting. In block mode, consuming entries also releases device threads blocked on a
+// full queue, so draining continues until no new entry has arrived for the grace period.
+static void devErrorQueueDrain(struct ncclComm* comm) {
+  struct ncclDevErrorQueue* queue = COMPILER_ATOMIC_LOAD(&comm->devrState.errorQueue, std::memory_order_acquire);
+  if (queue == nullptr) return;
+  int drained = 0;
+  ncclResult_t err;
+  bool popped;
+  if (ncclParamDevErrorQueueBlock()) {
+    uint64_t consumed = COMPILER_ATOMIC_LOAD(&queue->consumed, std::memory_order_relaxed);
+    if (COMPILER_ATOMIC_LOAD(&queue->slots[consumed % NCCL_DEV_ERROR_SLOTS].seq, std::memory_order_relaxed) ==
+        consumed + 1) {
+      const uint64_t graceNs = ncclParamDevErrorDrainGraceMs() * 1000000ULL;
+      uint64_t lastEntry = clockNano();
+      // Poll until graceNs elapses without a new entry.
+      while (clockNano() - lastEntry < graceNs) {
+        if (ncclDevrPollDeviceError(comm, &err, &popped) != ncclSuccess) break;
+        if (popped) {
+          drained++;
+          lastEntry = clockNano();
+        } else {
+          std::this_thread::yield();
+        }
+      }
+    }
+  } else {
+    while (drained < NCCL_DEV_ERROR_SLOTS) {
+      if (ncclDevrPollDeviceError(comm, &err, &popped) != ncclSuccess || !popped) break;
+      drained++;
+    }
+  }
+  if (drained > 0) INFO(NCCL_DESTROY, "Drained %d device errors at communicator teardown", drained);
+  uint64_t dropped = COMPILER_ATOMIC_LOAD(&queue->dropped, std::memory_order_relaxed);
+  if (dropped > 0) {
+    WARN("Dropped %lu device error reports on rank %d because the error queue was full", (unsigned long)dropped,
+         comm->rank);
+  }
+}
+
 static ncclResult_t symWindowTableInitOnce(struct ncclComm* comm, cudaStream_t stream) {
   struct ncclDevrState* devr = &comm->devrState;
   struct ncclDevCommWindowTable* tableDev = devr->windowTable;
@@ -1923,6 +2043,9 @@ ncclResult_t ncclDevrCommCreateInternal(struct ncclComm* comm, struct ncclDevCom
 
   NCCLCHECKGOTO(symWindowTableInitOnce(comm, stream), ret, fail_stream); // ensure devr->windowTable exists
   outDevComm->windowTable = devr->windowTable;
+
+  NCCLCHECKGOTO(devAsyncErrorInitOnce(comm, stream), ret, fail_stream);
+  outDevComm->asyncError = devr->asyncError;
 
   if (bufSizeTotal == 0) {
     outDevComm->resourceWindow = nullptr;

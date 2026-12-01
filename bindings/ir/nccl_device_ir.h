@@ -31,7 +31,7 @@
 // Same-build opaque storage for a host-initialized ncclDevComm.
 // Must outlive GIN and barrier sessions that reference it.
 struct ncclIrDevComm {
-  uint64_t storage[31];
+  uint64_t storage[32];
 };
 
 /****************************** Coop types ***********************************/

@@ -123,15 +123,26 @@ NCCL_DEVICE_INLINE void ncclFlowLL128StoreData(T* dst, uint64_t (&data)[NCCL_LL1
   }
 }
 
+// Load a flag from the part's shared memory.
+NCCL_DEVICE_INLINE uint64_t ncclFlowLL128LoadSharedFlag(uint64_t const* sharedFlag) {
+  uint64_t flag;
+  asm volatile("ld.volatile.shared.u64 %0, [%1];" : "=l"(flag) : "l"(__cvta_generic_to_shared(sharedFlag)) : "memory");
+  return flag;
+}
+
 NCCL_DEVICE_INLINE void ncclFlowLL128LoadWire(uint64_t (&data)[NCCL_LL128_SHMEM_ELEMS_PER_THREAD], uint64_t* src,
-                                              uint64_t flag, bool flagThread, uint32_t* abortFlag) {
+                                              uint64_t const* sharedFlag, bool flagThread, uint32_t* abortFlag) {
   uint32_t spins = 0;
   bool needReload;
   do {
-    needReload = false;
     NVCC_PRAGMA_UNROLL_AUTO
     for (int u = 0; u < NCCL_LL128_SHMEM_ELEMS_PER_THREAD; u += 2) {
       ncclFlowLL128Load128(src + u * 32, data[u], data[u + 1]);
+    }
+    uint64_t const flag = (uint32_t)ncclFlowLL128LoadSharedFlag(sharedFlag);
+    needReload = false;
+    NVCC_PRAGMA_UNROLL_AUTO
+    for (int u = 0; u < NCCL_LL128_SHMEM_ELEMS_PER_THREAD; u += 2) {
       needReload |= flagThread && data[u + 1] != flag;
     }
     if (nccl::utility::testAbort(abortFlag, spins)) needReload = false;
@@ -191,7 +202,7 @@ NCCL_DEVICE_INLINE void ncclFlowBase<Backend, SlicesPerChunk, MaxPeers>::process
   if (isWorker) {
     void* sendBuf[NCCL_FLOW_MAX_PEERS];
     void* recvBuf[NCCL_FLOW_MAX_PEERS];
-    uint32_t sendFlag[NCCL_FLOW_MAX_PEERS], recvFlag[NCCL_FLOW_MAX_PEERS];
+    uint32_t sendFlag[NCCL_FLOW_MAX_PEERS];
     if (Send && role == RoleSendWait) {
       shmem.sendBuf[rolePeer] = backend.waitSend();
       shmem.sendFlag[rolePeer] = backend.stepFlag();
@@ -208,10 +219,7 @@ NCCL_DEVICE_INLINE void ncclFlowBase<Backend, SlicesPerChunk, MaxPeers>::process
       }
     }
     if NCCL_IF_CONSTEXPR (Recv) {
-      for (int peer = 0; peer < chunkRecvPeers; peer++) {
-        recvBuf[peer] = shmem.recvBuf[peer];
-        recvFlag[peer] = (uint32_t)shmem.recvFlag[peer];
-      }
+      for (int peer = 0; peer < chunkRecvPeers; peer++) recvBuf[peer] = shmem.recvBuf[peer];
     }
 
     int srcMisalign16 = 0, dstMisalign16 = 0, dstMisalign4 = 0;
@@ -248,7 +256,10 @@ NCCL_DEVICE_INLINE void ncclFlowBase<Backend, SlicesPerChunk, MaxPeers>::process
 
       if NCCL_IF_CONSTEXPR (Recv) {
         for (int peer = 0; peer < chunkRecvPeers; peer++) {
-          ncclFlowLL128LoadWire(peerData, (uint64_t*)recvBuf[peer] + wireOffset, recvFlag[peer], flagThread, abortFlag);
+          // The receive flags stay in shared memory: the role threads write them before workers.sync() above and
+          // not again before every worker has left this loop.
+          ncclFlowLL128LoadWire(peerData, (uint64_t*)recvBuf[peer] + wireOffset, &shmem.recvFlag[peer], flagThread,
+                                abortFlag);
           if (peer == 0 && dataValid) ncclFlowLL128LoadDataFinish(data, flagThread);
           NVCC_PRAGMA_UNROLL_AUTO
           for (int u = 0; u < NCCL_LL128_SHMEM_ELEMS_PER_THREAD; u++) {

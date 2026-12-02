@@ -356,10 +356,10 @@ static ncclResult_t recordAlgoNeedConnect(struct ncclComm* comm, int algorithm, 
   return ncclSuccess;
 }
 
-// The legacy symmetric scheduler launches planner->collSymTaskQueue and finishes the genk
-// initialization started here.
-static ncclResult_t preSchedLegacySymTask(struct ncclComm* comm, struct ncclTaskTuningInfo* tInfo) {
-  struct ncclKernelPlanner* planner = &comm->planner;
+// Builds the task of a collective that falls back to the legacy symmetric scheduler, which
+// launches planner->collSymTaskQueue and finishes the genk initialization started here.
+static ncclResult_t preSchedLegacySymTask(struct ncclComm* comm, struct ncclTaskTuningInfo* tInfo,
+                                          struct ncclIntruQueue<struct ncclTaskColl, &ncclTaskColl::next>* symTasks) {
   struct ncclTaskColl* task =
     ncclMemoryPoolAlloc<struct ncclTaskColl>(&comm->memPool_ncclTaskColl, &comm->memPermanent);
   ncclSymkKernelMask kernelBit = 1ull << tInfo->tuningOut.symKernelId;
@@ -379,11 +379,76 @@ static ncclResult_t preSchedLegacySymTask(struct ncclComm* comm, struct ncclTask
   task->nWarps = tInfo->tuningOut.nWarps;
   task->minChunkPayloadBytes = tInfo->tuningOut.minChunkPayloadBytes;
   task->chunkSizeBytes = tInfo->tuningOut.chunkSizeBytes;
-  task->isSymLast = 1;
   convertSymTaskDevOp(comm, task);
-  ncclIntruQueueEnqueue(&planner->collSymTaskQueue, task);
+  ncclIntruQueueEnqueue(symTasks, task);
   NCCLCHECK(freeRaw(comm, tInfo));
   return ncclSuccess;
+}
+
+// Moves tasks to symTaskQueue, the queue the legacy symmetric scheduler launches from, so that
+// GenK tasks that can share a launch are consecutive, and marks the last task of each launch.
+// A launch of several tasks gets one channel count and one thread count.
+static void fuseLegacySymTasks(struct ncclComm* comm,
+                               struct ncclIntruQueue<struct ncclTaskColl, &ncclTaskColl::next>* tasks,
+                               struct ncclIntruQueue<struct ncclTaskColl, &ncclTaskColl::next>* symTaskQueue) {
+  while (!ncclIntruQueueEmpty(tasks)) {
+    // The first remaining task starts a launch, and the tasks that can share it join it in order.
+    struct ncclTaskColl* head = ncclIntruQueueDequeue(tasks);
+    struct ncclIntruQueue<struct ncclTaskColl, &ncclTaskColl::next> launch;
+    struct ncclIntruQueue<struct ncclTaskColl, &ncclTaskColl::next> others;
+    int sumChannels = head->nMaxChannels;
+    int nWarps = head->nWarps;
+
+    ncclIntruQueueConstruct(&launch);
+    ncclIntruQueueConstruct(&others);
+    head->isSymLast = 0;
+    ncclIntruQueueEnqueue(&launch, head);
+    // Only GenK kernels take several tasks per launch; AlltoAll LL, the other kernel handed to the
+    // legacy symmetric scheduler, takes one. A task whose per-call configuration must not spread
+    // to other tasks keeps its own launch, as in the new symmetric scheduler.
+    if (((1ull << head->devFuncId) & ncclGenkKernelMask()) != 0 && !head->aggIsolate) {
+      while (!ncclIntruQueueEmpty(tasks)) {
+        // As in ncclMakeSymmetricTaskList, a launch is full when the arguments of one more task
+        // would not fit. The profiler's counters always count, so that ranks that differ in
+        // profiling end a launch at the same task.
+        if (ncclSymkDevWorkArgsSize<ncclGenkDevWorkArgs>(MAXCHANNELS, launch.nElems + 1, /*profiler=*/true) >
+            comm->workArgsBytes) {
+          break;
+        }
+        struct ncclTaskColl* task = ncclIntruQueueDequeue(tasks);
+        // The scheduler picks the kernel from the head task's kernel, reduction op and datatype.
+        if (!task->aggIsolate && task->devFuncId == head->devFuncId && task->opDev.op == head->opDev.op &&
+            task->datatype == head->datatype) {
+          // The launch records kernel phases only if its head task asked for them, so a task
+          // that joins it must not wait for them otherwise.
+          task->eActivationMask &= head->eActivationMask | ~ncclProfileKernelPhase;
+          task->isSymLast = 0;
+          ncclIntruQueueEnqueue(&launch, task);
+          sumChannels += task->nMaxChannels;
+          nWarps = std::max(nWarps, (int)task->nWarps);
+        } else {
+          ncclIntruQueueEnqueue(&others, task);
+        }
+      }
+      // The tasks passed over go back in front of the tasks not looked at.
+      ncclIntruQueueTransfer(&others, tasks);
+      ncclIntruQueueTransfer(tasks, &others);
+    }
+
+    if (launch.nElems > 1) {
+      // Each task was tuned alone. The launch gets the channels its tasks would use in separate
+      // launches, within the channels GenK has resources for (see ncclGenkInitDevComm), and the
+      // largest thread count, which every task of the same kernel can run with. Every task
+      // carries them, as the profiler reports each task's thread count.
+      int const nChannels = std::min(sumChannels, std::min(comm->nChannels, comm->config.maxCTAs));
+      for (struct ncclTaskColl* task = ncclIntruQueueHead(&launch); task != nullptr; task = task->next) {
+        task->nMaxChannels = nChannels;
+        task->nWarps = nWarps;
+      }
+    }
+    ncclIntruQueueTail(&launch)->isSymLast = 1;
+    ncclIntruQueueTransfer(symTaskQueue, &launch);
+  }
 }
 
 static ncclResult_t preSchedLegacyTasks(
@@ -392,19 +457,22 @@ static ncclResult_t preSchedLegacyTasks(
   bool algoNeedConnect[NCCL_NUM_ALGORITHMS];
   struct ncclKernelPlanner* planner = &comm->planner;
   struct ncclIntruQueue<struct ncclTaskTuningInfo, &ncclTaskTuningInfo::next> remainTasks;
+  struct ncclIntruQueue<struct ncclTaskColl, &ncclTaskColl::next> symTasks;
 
   // Symmetric fallback tasks leave the queue here, so the algorithm passes below only see
   // general-algorithm tasks.
   ncclIntruQueueConstruct(&remainTasks);
+  ncclIntruQueueConstruct(&symTasks);
   while (!ncclIntruQueueEmpty(legacyTaskQueue)) {
     struct ncclTaskTuningInfo* tInfo = ncclIntruQueueDequeue(legacyTaskQueue);
     if (ncclTaskUsesLegacySymSched(tInfo)) {
-      NCCLCHECK(preSchedLegacySymTask(comm, tInfo));
+      NCCLCHECK(preSchedLegacySymTask(comm, tInfo, &symTasks));
     } else {
       ncclIntruQueueEnqueue(&remainTasks, tInfo);
     }
   }
   ncclIntruQueueTransfer(legacyTaskQueue, &remainTasks);
+  fuseLegacySymTasks(comm, &symTasks, &planner->collSymTaskQueue);
 
   // Buffer registration below gates graph registration on planner->persistent, so establish it
   // here; the legacy launcher only sets it later in ncclLaunchPrepare.

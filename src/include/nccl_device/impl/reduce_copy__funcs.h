@@ -403,6 +403,40 @@ NCCL_DEVICE_INLINE void ncclLsaCopyTma(Coop coop, T* srcPtr, ncclWindow_t window
   ncclLsaCopyTma<T, Coop, IntCount>(coop, srcPtr, dst, count, devComm, smemPtr, smemBytesTotal);
 }
 
+// [ID 4.1C] CFT Copy: 1 local source -> N CFT destinations (lambda-based)
+template <typename T, typename Coop, typename DstLambda, typename IntCount>
+NCCL_DEVICE_INLINE ncclResult_t ncclCftCopy(Coop coop, T* srcPtr, DstLambda dstLambda, int nDst, IntCount count,
+                                            ncclCftSmem& cftSmem, char* smemPtr, int smemBytes) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && defined(CUDART_VERSION) && CUDART_VERSION >= 13040
+  return nccl::utility::cftCopy<T, IntCount, Coop, DstLambda>(coop, srcPtr, dstLambda, nDst, count, cftSmem, smemPtr,
+                                                              smemBytes);
+#else
+  return ncclInvalidUsage;
+#endif
+}
+
+// [ID 4.2Ca] CFT Copy: 1 local source -> N CFT destinations (with ncclSymPtr + ncclTeam + ncclDevComm)
+template <typename T, typename Coop, typename IntCount>
+NCCL_DEVICE_INLINE ncclResult_t ncclCftCopy(Coop coop, T* srcPtr, ncclSymPtr<T> dst, IntCount count, ncclTeam team,
+                                            ncclDevComm const& devComm, ncclCftSmem& cftSmem, char* smemPtr,
+                                            int smemBytes) {
+  // Every team member, the local rank included (unicast loopback), is written with put.
+  auto dstLambda = [=] __device__(int dstIdx, size_t tileOffset, ncclCftLeId* leId, size_t* leOffset) {
+    ncclGetCftLeInfo(dst.window, dst.offset + tileOffset, dstIdx, team, devComm, leId, leOffset);
+  };
+  return ncclCftCopy<T, Coop, decltype(dstLambda), IntCount>(coop, srcPtr, dstLambda, team.nRanks, count, cftSmem,
+                                                             smemPtr, smemBytes);
+}
+
+// [ID 4.2Cc] CFT Copy: 1 local source -> N CFT destinations (with ncclWindow_t + ncclTeam + ncclDevComm)
+template <typename T, typename Coop, typename IntCount>
+NCCL_DEVICE_INLINE ncclResult_t ncclCftCopy(Coop coop, T* srcPtr, ncclWindow_t window, size_t offset, IntCount count,
+                                            ncclTeam team, ncclDevComm const& devComm, ncclCftSmem& cftSmem,
+                                            char* smemPtr, int smemBytes) {
+  ncclSymPtr<T> dst{window, offset};
+  return ncclCftCopy<T, Coop, IntCount>(coop, srcPtr, dst, count, team, devComm, cftSmem, smemPtr, smemBytes);
+}
+
 // [ID 4.3a] Multimem Copy: 1 local source -> 1 multimem destination (with ncclSymPtr)
 template <typename T, typename Coop, typename IntCount, int UNROLL>
 NCCL_DEVICE_INLINE void ncclMultimemCopy(Coop coop, T* srcPtr, ncclSymPtr<T> dst, IntCount count,

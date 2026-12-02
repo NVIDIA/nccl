@@ -12,9 +12,12 @@
 #include "multimem__funcs.h"
 #include "vector__types.h"
 #include "vector__funcs.h"
+#include "cft__funcs.h"
 #include "../coop.h"
 #include <cassert>
+#include <cuda/std/type_traits>
 #include <type_traits>
+#include <utility>
 
 #ifndef NCCL_DEVICE_DEBUG_CHECKS
 #define NCCL_DEVICE_DEBUG_CHECKS 0
@@ -590,6 +593,306 @@ NCCL_DEVICE_INLINE void lsaCopyTma(Coop coop, T* srcPtr, DstLambda dstLambda, in
   coop.sync();
 }
 #endif // __CUDA_ARCH__ >= 1000
+
+// CFT reduce/copy engines address the local rank through its own logical endpoint (unicast loopback), which needs
+// CUDA 13.4+ and CU_DEVICE_ATTRIBUTE_LOGICAL_ENDPOINT_UNICAST_ACCESS_ON_OWNER_DEVICE_SUPPORTED != 0 (host-checked).
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && defined(CUDART_VERSION) && CUDART_VERSION >= 13040
+// A destination lambda with five parameters (..., &counterLeOffset) selects counted puts.
+template <typename DstLambda>
+constexpr bool isCftCountedDstLambda =
+  cuda::std::is_invocable_v<DstLambda&, int, size_t, ncclCftLeId*, size_t*, size_t*>;
+
+template <typename DstLambda>
+constexpr bool isCftPlainDstLambda = cuda::std::is_invocable_v<DstLambda&, int, size_t, ncclCftLeId*, size_t*>;
+
+// Serial CFT copy for coops with fewer than 2 warps: one [data tile][mbarrier] slot, load -> put -> flush per tile.
+template <typename T, typename IntCount, typename Coop, typename DstLambda>
+NCCL_DEVICE_INLINE ncclResult_t cftCopyLeaderWarp(Coop coop, T* srcPtr, DstLambda dstLambda, int nDst, IntCount count,
+                                                  ncclCftSmem& cftSmem, char* smemPtr, int smemBytes) {
+  using Pack = EltPackForBytes<T, 16>;
+  using Bar = cuda::barrier<cuda::thread_scope_block>;
+
+  constexpr int barFootprint = (int)((sizeof(Bar) + 15) & ~size_t(15));
+  constexpr int minSlotBytes = barFootprint + 16;
+  constexpr size_t maxInflightBytes = 16u << 20;
+
+  const size_t totalBytes = (size_t)count * sizeof(T);
+  const int smemBytesAligned = smemBytes & ~15;
+
+  if (totalBytes == 0 || nDst <= 0) return ncclSuccess;
+  if (smemBytesAligned < minSlotBytes) {
+#if NCCL_DEVICE_DEBUG_CHECKS
+    if (coop.thread_rank() == 0) {
+      assert(false && "smemBytes must fit at least one 16B tile plus a TMA mbarrier (see lsaCopyTma minSlotBytes)");
+    }
+#endif
+    return ncclInvalidArgument;
+  }
+
+  const size_t tileSize = (size_t)smemBytesAligned - barFootprint;
+  Pack* tmaBuff = reinterpret_cast<Pack*>(smemPtr);
+  Bar* tmaBar = reinterpret_cast<Bar*>(smemPtr + tileSize);
+  Pack* srcPack = reinterpret_cast<Pack*>(srcPtr);
+
+  ncclCft<Coop> cft{coop, cftSmem};
+  bool failed = false;
+
+  if (coop.thread_rank() == 0) {
+    init(tmaBar, 1);
+  }
+  coop.sync();
+
+  for (size_t smemTileIndex = 0; smemTileIndex < totalBytes; smemTileIndex += tileSize) {
+    const uint32_t bytes =
+      (uint32_t)((totalBytes - smemTileIndex < tileSize) ? (totalBytes - smemTileIndex) : tileSize);
+    const size_t tilePackIdx = smemTileIndex / sizeof(Pack);
+
+    // PHASE 1: TMA bulk load GMEM -> SMEM using a single thread
+    if (coop.thread_rank() == 0) {
+      cuda::device::memcpy_async_tx(tmaBuff, srcPack + tilePackIdx, cuda::aligned_size_t<16>(bytes), *tmaBar);
+      typename Bar::arrival_token token = cuda::device::barrier_arrive_tx(*tmaBar, 1, bytes);
+      tmaBar->wait(std::move(token));
+    }
+    coop.sync();
+
+    // PHASE 2: SMEM -> each CFT destination (counted: also adds bytes to the destination's counter).
+    size_t inflightBytes = 0;
+    for (int dstIdx = 0; dstIdx < nDst; dstIdx++) {
+      if (inflightBytes + bytes > maxInflightBytes) {
+        cft.submit(coop);
+        cft.flushSmem(coop);
+        bool hasReport;
+        cft.flush(coop, &hasReport);
+        failed |= hasReport;
+        inflightBytes = 0;
+      }
+      ncclCftLeId leId;
+      size_t leOffset;
+      if NCCL_IF_CONSTEXPR (isCftCountedDstLambda<DstLambda>) {
+        size_t counterLeOffset;
+        dstLambda(dstIdx, smemTileIndex, &leId, &leOffset, &counterLeOffset);
+        cft.putCounted(coop, leId, leOffset, counterLeOffset, smemPtr, bytes);
+      } else {
+        dstLambda(dstIdx, smemTileIndex, &leId, &leOffset);
+        cft.put(coop, leId, leOffset, smemPtr, bytes);
+      }
+      inflightBytes += bytes;
+    }
+    cft.submit(coop);
+    cft.flushSmem(coop);
+    bool hasReport;
+    cft.flush(coop, &hasReport);
+    failed |= hasReport;
+  }
+  coop.sync();
+  return failed ? ncclRemoteError : ncclSuccess;
+}
+
+// CFT copy from an SMEM source (no TMA load needed)
+template <typename T, typename IntCount, typename Coop, typename DstLambda>
+NCCL_DEVICE_INLINE ncclResult_t cftCopySmemSrc(Coop coop, T* srcPtr, DstLambda dstLambda, int nDst, IntCount count,
+                                               ncclCftSmem& cftSmem) {
+  constexpr size_t maxInflightBytes = 16u << 20;
+  const uint32_t bytes = (uint32_t)((size_t)count * sizeof(T));
+  ncclMemFence(coop, cuda::memory_order_release, ncclMemProxyType::Generic, ncclMemProxyType::Fabric,
+               ncclMemFenceScope::Cta);
+
+  ncclCft<Coop> cft{coop, cftSmem};
+  bool failed = false;
+  bool hasReport;
+  size_t inflightBytes = 0;
+  for (int dstIdx = 0; dstIdx < nDst; dstIdx++) {
+    if (inflightBytes + bytes > maxInflightBytes) {
+      cft.submit(coop);
+      cft.flush(coop, &hasReport);
+      failed |= hasReport;
+      inflightBytes = 0;
+    }
+    ncclCftLeId leId;
+    size_t leOffset;
+    if NCCL_IF_CONSTEXPR (isCftCountedDstLambda<DstLambda>) {
+      size_t counterLeOffset;
+      dstLambda(dstIdx, 0, &leId, &leOffset, &counterLeOffset);
+      cft.putCounted(coop, leId, leOffset, counterLeOffset, srcPtr, bytes);
+    } else {
+      dstLambda(dstIdx, 0, &leId, &leOffset);
+      cft.put(coop, leId, leOffset, srcPtr, bytes);
+    }
+    inflightBytes += bytes;
+  }
+  cft.submit(coop);
+  cft.flushSmem(coop);
+  cft.flush(coop, &hasReport);
+  failed |= hasReport;
+  coop.sync();
+  return failed ? ncclRemoteError : ncclSuccess;
+}
+
+// CFT-based Copy (Broadcast) Loop: same warp-specialized pipeline as lsaCopyTma, with fabric puts as the stores.
+// dstLambda(i, tileByteOffset, &leId, &leOffset) writes each tile with put;
+// dstLambda(i, tileByteOffset, &leId, &leOffset, &counterLeOffset) writes it with putCounted.
+template <typename T, typename IntCount, typename Coop, typename DstLambda>
+NCCL_DEVICE_INLINE ncclResult_t cftCopy(Coop coop, T* srcPtr, DstLambda dstLambda, int nDst, IntCount count,
+                                        ncclCftSmem& cftSmem, char* smemPtr, int smemBytes) {
+  using Pack = EltPackForBytes<T, 16>;
+  static_assert(sizeof(Pack) == 16, "cftCopy requires 16-byte Pack");
+  static_assert(isCftCountedDstLambda<DstLambda> || isCftPlainDstLambda<DstLambda>,
+                "dstLambda must be (i, tileOff, leId*, leOff*) or (i, tileOff, leId*, leOff*, counterLeOff*)");
+  constexpr int nStages = 4;
+  constexpr int warpSize = 32;
+  constexpr int barBytes = (int)((2 * nStages * sizeof(uint64_t) + 15) & ~size_t(15));
+  constexpr int minSmemBytes = barBytes + nStages * 16;
+  // Non-fetching fabric ops in flight per ncclCftSmem are capped at 16MB; flush before exceeding it.
+  constexpr size_t maxInflightBytes = 16u << 20;
+
+  const size_t totalBytes = (size_t)count * sizeof(T);
+  if (totalBytes == 0 || nDst <= 0) return ncclSuccess;
+  // Every CFT put moves a multiple of 16 bytes.
+  if (totalBytes % 16 != 0) {
+#if NCCL_DEVICE_DEBUG_CHECKS
+    if (coop.thread_rank() == 0) {
+      assert(false && "cftCopy: count * sizeof(T) is not a multiple of 16; copy refused");
+    }
+#endif
+    return ncclInvalidArgument;
+  }
+  const bool smemSrc = __isShared(srcPtr);
+#if NCCL_DEVICE_DEBUG_CHECKS
+  if (coop.thread_rank() == 0 && smemSrc) {
+    const char* cftSmemBegin = reinterpret_cast<const char*>(&cftSmem);
+    const char* srcBegin = reinterpret_cast<const char*>(srcPtr);
+    assert(reinterpret_cast<uintptr_t>(srcBegin) % 16 == 0 && "cftCopy: SMEM src is not 16-byte aligned");
+    assert((srcBegin + totalBytes <= smemPtr || smemPtr + smemBytes <= srcBegin) &&
+           "cftCopy: SMEM src overlaps the staging buffer");
+    assert((srcBegin + totalBytes <= cftSmemBegin || cftSmemBegin + sizeof(ncclCftSmem) <= srcBegin) &&
+           "cftCopy: SMEM src overlaps cftSmem mbarrier");
+  }
+#endif
+
+  // If src is in SMEM, we can directly issue puts from SMEM, no TMA loading of data needed.
+  if (smemSrc) {
+    return cftCopySmemSrc<T, IntCount, Coop, DstLambda>(coop, srcPtr, dstLambda, nDst, count, cftSmem);
+  }
+
+  if (ncclCoopWithinWarp(coop) || coop.size() < 2 * warpSize || smemBytes < minSmemBytes) {
+    return cftCopyLeaderWarp<T, IntCount, Coop, DstLambda>(coop, srcPtr, dstLambda, nDst, count, cftSmem, smemPtr,
+                                                           smemBytes);
+  }
+
+  // smem layout: [fullBar x nStages][emptyBar x nStages] (padded to 16B) then nStages data tiles ("buf").
+  using Bar = cuda::barrier<cuda::thread_scope_block>;
+  Bar* fullBar = reinterpret_cast<Bar*>(smemPtr);
+  Bar* emptyBar = fullBar + nStages;
+  char* buf = smemPtr + barBytes;
+  const size_t smemStageTile = (size_t)(((smemBytes - barBytes) / nStages) & ~15); // size of a single SMEM stage tile
+
+  const int warpId = coop.thread_rank() / warpSize;
+  const int laneId = coop.thread_rank() % warpSize;
+
+  ncclCft<Coop> cft{coop, cftSmem};
+
+  static_assert(nStages <= warpSize, "stage pipeline length must be less than 32.");
+  if (warpId == 0 && laneId < nStages) {
+    init(&fullBar[laneId], 1);
+    init(&emptyBar[laneId], 1);
+    ptx::fence_mbarrier_init(ptx::sem_release, ptx::scope_cluster);
+  }
+  coop.sync();
+
+  if (warpId < 2 && electSync()) {
+    const size_t totalBytes = (size_t)count * sizeof(T);
+    const size_t nTiles = (totalBytes + smemStageTile - 1) / smemStageTile;
+    char* src = reinterpret_cast<char*>(srcPtr);
+
+    if (warpId == 0) { // loader warp
+      for (size_t i = 0; i < nTiles; i++) {
+        // every data tile i is pre-assigned a stage, phase the loader waits for, and byte offset.
+        const int stage = (int)(i % nStages);
+        const uint32_t phase = (uint32_t)((i / nStages) & 1);
+        const size_t offset = i * smemStageTile;
+        const uint32_t nBytes =
+          (uint32_t)((totalBytes - offset < smemStageTile) ? (totalBytes - offset) : smemStageTile);
+        char* tile = buf + stage * smemStageTile;
+
+        // wait until the store warp has drained this stage before issuing the next load, notifying, and moving on.
+        while (!ptx::mbarrier_try_wait_parity(reinterpret_cast<uint64_t*>(&emptyBar[stage]), phase ^ 1)) {
+        }
+        cuda::device::memcpy_async_tx(tile, src + offset, cuda::aligned_size_t<16>(nBytes), fullBar[stage]);
+        (void)cuda::device::barrier_arrive_tx(fullBar[stage], 1, nBytes);
+      }
+    } else { // storer warp
+#if CUDART_VERSION >= 13050
+      constexpr int K = (nStages >= 3) ? 1 : 0; // max put groups that can get left outstanding
+#else
+      constexpr int K = 0; // submit groups (and per-group read waits) need CUDA 13.5
+#endif
+      ncclCoopThread storer;
+      size_t inflightBytes = 0;
+      bool failed = false;
+      bool hasReport;
+
+      for (size_t i = 0; i < nTiles; i++) {
+        // every data tile i is pre-assigned a stage, phase the loader waits for, and byte offset.
+        const int stage = (int)(i % nStages);
+        const uint32_t phase = (uint32_t)((i / nStages) & 1);
+        const size_t offset = i * smemStageTile;
+        const uint32_t nBytes =
+          (uint32_t)((totalBytes - offset < smemStageTile) ? (totalBytes - offset) : smemStageTile);
+        char* tile = buf + stage * smemStageTile;
+
+        // wait until this storer warp's stage is available
+        while (!ptx::mbarrier_try_wait_parity(reinterpret_cast<uint64_t*>(&fullBar[stage]), phase)) {
+        }
+
+        // issue fabric puts to each dst and commit the group
+        for (int dstIdx = 0; dstIdx < nDst; dstIdx++) {
+          if (inflightBytes + nBytes > maxInflightBytes) {
+            // CFT has a max of 16MB in flight. A single tile sent to many destinations can potentially go over this limit
+            // so we flush between all destinations.
+            cft.submit(storer);
+            cft.flush(storer, &hasReport);
+            failed |= hasReport;
+            inflightBytes = 0;
+          }
+          ncclCftLeId leId;
+          size_t leOffset;
+          if NCCL_IF_CONSTEXPR (isCftCountedDstLambda<DstLambda>) {
+            size_t counterLeOffset;
+            dstLambda(dstIdx, offset, &leId, &leOffset, &counterLeOffset);
+            cft.putCounted(storer, leId, leOffset, counterLeOffset, tile, nBytes);
+          } else {
+            dstLambda(dstIdx, offset, &leId, &leOffset);
+            cft.put(storer, leId, leOffset, tile, nBytes);
+          }
+          inflightBytes += nBytes;
+        }
+        cft.submit(storer);
+
+        if (i + 1 > (size_t)K) {
+          // Only the K most recently submitted tiles may still be unfinished (not yet read out of smem).
+          // Wait until at most K committed fabric submit groups of this thread are still reading shared memory.
+#if CUDART_VERSION >= 13050
+          asm volatile("fabric.wait.sync_restrict::read %0;" ::"n"(K) : "memory");
+#else
+          asm volatile("fabric.wait.sync_restrict::reads;" ::: "memory");
+#endif
+          // After submitting tile i, wait until tile (i - K) is read out, then free its stage.
+          (void)ptx::mbarrier_arrive(reinterpret_cast<uint64_t*>(&emptyBar[(i - K) % nStages]));
+        }
+      }
+      // default flush of all the tiles
+      cft.flushSmem(storer);
+      cft.flush(storer, &hasReport);
+      failed |= hasReport;
+      // at the end, we store failed into SMEM so the other (loader) warp can see it
+      *reinterpret_cast<int*>(buf) = failed ? 1 : 0;
+    }
+  }
+  coop.sync();
+  // every coop thread returns the same result for your cuda kernel to interpret
+  return *reinterpret_cast<int*>(buf) != 0 ? ncclRemoteError : ncclSuccess;
+}
+#endif // CFT: __CUDA_ARCH__ >= 1000 && CUDART_VERSION >= 13040
 
 } // namespace utility
 } // namespace nccl

@@ -1,0 +1,7 @@
+data/
+data_v4grid/
+__pycache__/
+*.pyc
+build/
+OLD/
+CLAUDE.md

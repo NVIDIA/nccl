@@ -234,6 +234,13 @@ ctypedef struct ncclResourceWindow_vidmem_t 'ncclResourceWindow_vidmem_t':
 ctypedef struct ncclMultimemHandle_t 'ncclMultimemHandle_t':
     void* mcBasePtr
 
+ctypedef struct ncclDevErrorSlot 'ncclDevErrorSlot':
+    uint64_t seq
+    int32_t ret
+    uint32_t block
+    uint32_t thread
+    char text[(1024 - 20)]
+
 ctypedef struct ncclTeam_t 'ncclTeam_t':
     int nRanks
     int rank
@@ -271,6 +278,11 @@ cdef struct ncclConfigExt:
     nccl_bindings_nccl__anon_pod0 key
     nccl_bindings_nccl__anon_pod1 val
 ctypedef ncclConfigExt ncclConfigExt_t
+
+ctypedef struct ncclDevErrorQueue 'ncclDevErrorQueue':
+    ncclDevErrorSlot slots[64]
+    uint64_t consumed
+    uint64_t dropped
 
 cdef struct ncclTeamRequirements:
     ncclTeamRequirements* next
@@ -321,48 +333,10 @@ ctypedef struct ncclCollConfig_t 'ncclCollConfig_t':
     uint64_t userProfilerTag
     cudaEvent_t launchCompletionEvent
 
-ctypedef struct ncclDevComm_t 'ncclDevComm_t':
-    unsigned int magic
-    unsigned int version
-    int rank
-    int nRanks
-    uint32_t nRanks_rcp32
-    int lsaRank
-    int lsaSize
-    uint32_t lsaSize_rcp32
-    ncclDevCommWindowTable_t windowTable
-    ncclWindow_t resourceWindow
-    ncclResourceWindow_vidmem_t resourceWindow_inlined
-    ncclGinBarrierHandle_t hybridDenseGinBarrier
-    ncclMultimemHandle_t lsaMultimem
-    ncclLsaBarrierHandle_t lsaBarrier
-    ncclGinBarrierHandle_t railGinBarrier
-    uint8_t ginConnectionCount
-    uint8_t backendIndex
-    uint8_t ginNetDeviceTypes[4]
-    void* ginHandles[4]
-    int ginSignalCount
-    int ginCounterCount
-    uint64_t* ginSignalShadows
-    uint32_t ginContextCount
-    int ginConnectionStride
-    int ginContextStride
-    _cyb_bool ginStrongLegacySignals
-    _cyb_bool ginSmallSignalsRequired
-    uint32_t* abortFlag
-    ncclLsaBarrierHandle_t hybridLsaBarrier
-    ncclGinBarrierHandle_t hybridRailGinBarrier
-    ncclGinBarrierHandle_t worldGinBarrier
-    uint32_t ginConnectionStride_rcp32
-    int cftRank
-    int cftSize
-    int cftMultimemRank
-    int cftMultimemSize
-    uint32_t cftMultimemSize_rcp32
-    ncclCftLeId ucLeId
-    ncclCftLeId mcLeId
-    ncclCftBarrierHandle_t cftBarrier
-    ncclCftBarrierHandle_t cftMultimemBarrier
+ctypedef struct ncclDevAsyncError 'ncclDevAsyncError':
+    ncclDevErrorQueue* queue
+    uint64_t counter
+    uint32_t blockOnFull
 
 ctypedef struct ncclDevCommRequirements_t 'ncclDevCommRequirements_t':
     size_t size
@@ -396,6 +370,49 @@ ctypedef struct ncclDevCommRequirements_t 'ncclDevCommRequirements_t':
     int ginCustomArrayCount
     ncclGinSpecialization_t ginSpecializations
     _cyb_bool ginSmallSignalsRequired
+
+ctypedef struct ncclDevComm_t 'ncclDevComm_t':
+    unsigned int magic
+    unsigned int version
+    int rank
+    int nRanks
+    uint32_t nRanks_rcp32
+    int lsaRank
+    int lsaSize
+    uint32_t lsaSize_rcp32
+    ncclDevCommWindowTable_t windowTable
+    ncclWindow_t resourceWindow
+    ncclResourceWindow_vidmem_t resourceWindow_inlined
+    ncclGinBarrierHandle_t hybridDenseGinBarrier
+    ncclMultimemHandle_t lsaMultimem
+    ncclLsaBarrierHandle_t lsaBarrier
+    ncclGinBarrierHandle_t railGinBarrier
+    uint8_t ginConnectionCount
+    uint8_t backendIndex
+    uint8_t ginNetDeviceTypes[4]
+    void* ginHandles[4]
+    int ginSignalCount
+    int ginCounterCount
+    uint64_t* ginSignalShadows
+    uint32_t ginContextCount
+    int ginConnectionStride
+    int ginContextStride
+    _cyb_bool ginStrongLegacySignals
+    uint32_t* abortFlag
+    ncclLsaBarrierHandle_t hybridLsaBarrier
+    ncclGinBarrierHandle_t hybridRailGinBarrier
+    ncclGinBarrierHandle_t worldGinBarrier
+    uint32_t ginConnectionStride_rcp32
+    int cftRank
+    int cftSize
+    int cftMultimemRank
+    int cftMultimemSize
+    uint32_t cftMultimemSize_rcp32
+    ncclCftLeId ucLeId
+    ncclCftLeId mcLeId
+    ncclCftBarrierHandle_t cftBarrier
+    ncclCftBarrierHandle_t cftMultimemBarrier
+    ncclDevAsyncError* asyncError
 
 
 ###############################################################################

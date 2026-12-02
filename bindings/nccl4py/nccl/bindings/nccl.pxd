@@ -26,6 +26,9 @@ from .cynccl cimport *
 ctypedef ncclParamHandle_t ParamHandle
 ctypedef ncclDevCommWindowTable_t DevCommWindowTable
 ctypedef ncclRmaDevHandle_t RmaDevHandle
+ctypedef ncclDevErrorSlot DevErrorSlot
+ctypedef ncclDevErrorQueue DevErrorQueue
+ctypedef ncclDevAsyncError DevAsyncError
 
 ctypedef cudaStream_t Stream
 

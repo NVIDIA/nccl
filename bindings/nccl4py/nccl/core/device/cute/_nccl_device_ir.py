@@ -376,10 +376,10 @@ class _NcclMultimemHandle(_NativeStructMemoryMixin):
 class _NcclIrDevComm(_NativeStructMemoryMixin):
     """Opaque ``ncclIrDevComm`` storage from the matching NCCL device IR build."""
 
-    _nbytes = 248
+    _nbytes = 256
     _memory_alignment = 8
 
-    storage: _array_type(cutlass.Uint64, 31)
+    storage: _array_type(cutlass.Uint64, 32)
 
 
 @cute.native_struct

@@ -65,7 +65,7 @@ int main(int argc, char** argv) {
 
   // Pass explicit handles separately for the epoch/reuse checks in the IR kernel.
   void* args[] = {&dcomm, &dcomm.hybridLsaBarrier, &dcomm.hybridRailGinBarrier};
-  CU_CHECK(cuLaunchKernel(kernel, 16, 1, 1, 512, 1, 1, 0, stream, args, NULL));
+  CU_CHECK(cuLaunchKernel(kernel, 16, 1, 1, 256, 1, 1, 0, stream, args, NULL));
   CU_CHECK(cuStreamSynchronize(stream));
 
   printf("[MPI Rank %d] Completed kernel\n", rank);

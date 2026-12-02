@@ -17,7 +17,10 @@
 #include "diagnostics_log.h"
 #include "diagnostics.h"
 #include "diagnostics_checks.h"
+#include "diagnostics_checks_common.h"
 #include "transport.h"
+
+#define RAS_DIAG_MISSING_PEERS_MAX 10
 
 ncclResult_t rasDiagnosticsFormatLine(char* out, size_t outSize, const char* line) {
   int len;
@@ -77,8 +80,40 @@ static const struct rasDiagnosticsCheck rasDiagnosticsChecks[RAS_DIAG_CHECK_COUN
   {RAS_DIAG_CHECK_NET_DEVICE, rasDiagnosticsNetDeviceCollectLocal, rasDiagnosticsNetDeviceSummarize},
 };
 
-static ncclResult_t rasDiagnosticsSummarizePeerPayloads(
-  const struct rasDiagnosticsContext* ctx, const struct rasDiagnosticsReporter* reporter, const char* data, int nData);
+static ncclResult_t rasDiagnosticsSummarizePeerPayloads(const struct rasDiagnosticsContext* ctx,
+                                                        const struct rasDiagnosticsReporter* reporter, const char* data,
+                                                        int nData, const union ncclSocketAddress* collPeers,
+                                                        int nCollPeers);
+
+struct rasDiagnosticsProcessKey {
+  uint64_t hostHash;
+  uint64_t pidHash;
+};
+
+static int rasDiagnosticsProcessKeyCompare(const void* p1, const void* p2) {
+  const struct rasDiagnosticsProcessKey* a = (const struct rasDiagnosticsProcessKey*)p1;
+  const struct rasDiagnosticsProcessKey* b = (const struct rasDiagnosticsProcessKey*)p2;
+
+  if (a->hostHash != b->hostHash) return a->hostHash < b->hostHash ? -1 : 1;
+  return (a->pidHash < b->pidHash ? -1 : (a->pidHash > b->pidHash ? 1 : 0));
+}
+
+static ncclResult_t rasDiagnosticsCountCommProcesses(const struct ncclComm* comm, int* nProcs) {
+  struct rasDiagnosticsProcessKey* keys = nullptr;
+
+  *nProcs = 0;
+  NCCLCHECK(ncclCalloc(&keys, comm->nRanks));
+  for (int r = 0; r < comm->nRanks; r++) {
+    keys[r].hostHash = comm->peerInfo[r].hostHash;
+    keys[r].pidHash = comm->peerInfo[r].pidHash;
+  }
+  qsort(keys, comm->nRanks, sizeof(*keys), rasDiagnosticsProcessKeyCompare);
+  for (int r = 0; r < comm->nRanks; r++) {
+    if (r == 0 || rasDiagnosticsProcessKeyCompare(keys + r, keys + r - 1) != 0) (*nProcs)++;
+  }
+  free(keys);
+  return ncclSuccess;
+}
 
 ncclResult_t rasDiagnosticsContextInit(struct rasDiagnosticsContext* ctx, const struct ncclComm* comm) {
   if (ctx == nullptr) {
@@ -99,6 +134,7 @@ ncclResult_t rasDiagnosticsContextInit(struct rasDiagnosticsContext* ctx, const 
   ctx->commFilter.hostHash = comm->peerInfo[0].hostHash;
   ctx->commFilter.pidHash = comm->peerInfo[0].pidHash;
   ctx->commNRanks = comm->nRanks;
+  NCCLCHECK(rasDiagnosticsCountCommProcesses(comm, &ctx->commNProcs));
   return ncclSuccess;
 }
 
@@ -225,6 +261,8 @@ static ncclResult_t rasDiagnosticsCollectLocalPeerPayload(const struct rasDiagno
   }
 
   peerHeader.payloadBytes = sizeof(peerHeader);
+  peerHeader.peer.hostHash = getHostHash();
+  (void)getHostName(peerHeader.peer.hostName, sizeof(peerHeader.peer.hostName), '.');
   NCCLCHECKGOTO(rasDiagnosticsAppendData(&payload, &payloadBytes, &peerHeader, sizeof(peerHeader)), ret, fail);
 
   for (const struct rasDiagnosticsCheck& tableCheck : rasDiagnosticsChecks) {
@@ -356,7 +394,8 @@ ncclResult_t rasDiagnosticsResume(struct rasClient* client) {
   nRanks = diagnostics->ctx.hasCommFilter ? diagnostics->ctx.commNRanks : coll->nPeers;
 
   if (!client->internal) (void)diagnostics->reporter.emit(diagnostics->reporter.target, "=== RAS Diagnostics ===");
-  ret = rasDiagnosticsSummarizePeerPayloads(&diagnostics->ctx, &diagnostics->reporter, coll->data, coll->nData);
+  ret = rasDiagnosticsSummarizePeerPayloads(&diagnostics->ctx, &diagnostics->reporter, coll->data, coll->nData,
+                                            coll->peers, coll->nPeers);
   if (ret != ncclSuccess) WARN("RAS diagnostics summary returned %d", ret);
   snprintf(line, sizeof(line), "RAS diagnostics completed in %.1f ms across %d %s",
            (double)(clockNano() - coll->startTime) / (CLOCK_UNITS_PER_SEC / 1000), nRanks,
@@ -397,12 +436,66 @@ static ncclResult_t rasDiagnosticsAccountCheckRecords(struct rasDiagnosticsLocal
   return ncclSuccess;
 }
 
+// rasPeers is sorted by address; the collective's peer list is not.
+static void rasDiagnosticsFormatMissingPeers(const union ncclSocketAddress* peers, int nPeers, char* buf,
+                                             size_t bufLen) {
+  union ncclSocketAddress* sorted = nullptr;
+  int nMissing = 0, pos = 0;
+
+  buf[0] = '\0';
+  if (nPeers > 0) {
+    if (ncclCalloc(&sorted, nPeers) != ncclSuccess) return;
+    memcpy(sorted, peers, nPeers * sizeof(*sorted));
+    qsort(sorted, nPeers, sizeof(*sorted), ncclSocketsCompare);
+  }
+  for (int rasIdx = 0, collIdx = 0; rasIdx < nRasPeers; rasIdx++) {
+    char host[128];
+    if (rasPeerIsDead(&rasPeers[rasIdx].addr)) continue;
+    while (collIdx < nPeers && ncclSocketsCompare(sorted + collIdx, &rasPeers[rasIdx].addr) < 0) collIdx++;
+    if (collIdx < nPeers && ncclSocketsCompare(sorted + collIdx, &rasPeers[rasIdx].addr) == 0) continue;
+    if (nMissing < RAS_DIAG_MISSING_PEERS_MAX && pos >= 0 && (size_t)pos < bufLen) {
+      pos += snprintf(buf + pos, bufLen - pos, "%s%s:%d", nMissing == 0 ? "" : ", ",
+                      ncclSocketToHost(&rasPeers[rasIdx].addr, host, sizeof(host)), (int)rasPeers[rasIdx].pid);
+    } else if (nMissing == RAS_DIAG_MISSING_PEERS_MAX && pos >= 0 && (size_t)pos < bufLen) {
+      pos += snprintf(buf + pos, bufLen - pos, ", ...");
+    }
+    nMissing++;
+  }
+  free(sorted);
+}
+
+// The summaries of the checks cover only the processes that answered and do not say so.
+static ncclResult_t rasDiagnosticsReportShortGather(const struct rasDiagnosticsContext* ctx,
+                                                    const struct rasDiagnosticsReporter* reporter, int nPeersInComm,
+                                                    const union ncclSocketAddress* collPeers, int nCollPeers,
+                                                    int nPayloads) {
+  if (ctx->hasCommFilter) {
+    if (nPeersInComm >= ctx->commNProcs) return ncclSuccess;
+    return rasDiagnosticsReport(reporter, RAS_DIAG_TAG_INFO,
+                                "diagnostics incomplete: gathered %d of %d processes of comm 0x%lx", nPeersInComm,
+                                ctx->commNProcs, ctx->commFilter.commHash);
+  } else {
+    const int expected = nRasPeers - nRasDeadPeers;
+    char missing[RAS_DIAG_MISSING_PEERS_MAX * 160];
+    if (nPayloads >= expected) return ncclSuccess;
+    rasDiagnosticsFormatMissingPeers(collPeers, nCollPeers, missing, sizeof(missing));
+    // A peer that answered without a payload is short but not missing from the gather, so it cannot be named.
+    return rasDiagnosticsReport(reporter, RAS_DIAG_TAG_INFO,
+                                "diagnostics incomplete: gathered %d of %d RAS peers%s%s%s", nPayloads, expected,
+                                missing[0] ? " (missing: " : "", missing, missing[0] ? ")" : "");
+  }
+}
+
 static ncclResult_t rasDiagnosticsSummarizePeerPayloads(const struct rasDiagnosticsContext* baseCtx,
                                                         const struct rasDiagnosticsReporter* reporter, const char* data,
-                                                        int nData) {
+                                                        int nData, const union ncclSocketAddress* collPeers,
+                                                        int nCollPeers) {
   ncclResult_t ret = ncclSuccess;
   struct rasDiagnosticsLocalData combined[RAS_DIAG_CHECK_COUNT] = {};
   int writeOffset[RAS_DIAG_CHECK_COUNT] = {};
+  struct rasDiagnosticsContext ctx;
+  struct rasDiagnosticsPeerEntry* peerEntries = nullptr;
+  int nPayloads = 0, nPeersInComm = 0;
   int offset;
 
   if (baseCtx == nullptr) {
@@ -467,20 +560,30 @@ static ncclResult_t rasDiagnosticsSummarizePeerPayloads(const struct rasDiagnost
       ret = ncclInternalError;
       goto exit;
     }
+    // Every check skips processes outside the filtered communicator, so a peer that sent a check is one of them.
+    if (peerHeader->nChecks > 0) nPeersInComm++;
+    nPayloads++;
     offset = peerEnd;
   }
+
+  NCCLCHECKGOTO(rasDiagnosticsReportShortGather(baseCtx, reporter, nPeersInComm, collPeers, nCollPeers, nPayloads), ret,
+                exit);
 
   for (int id = 0; id < RAS_DIAG_CHECK_COUNT; id++) {
     if (combined[id].recordsBytes > 0) {
       NCCLCHECKGOTO(ncclCalloc(&combined[id].records, combined[id].recordsBytes), ret, exit);
     }
   }
+  NCCLCHECKGOTO(ncclCalloc(&peerEntries, nPayloads), ret, exit);
 
   // Copy each peer's records into the pre-sized buffers.
-  for (offset = 0; offset < nData;) {
+  for (offset = 0, nPayloads = 0; offset < nData; nPayloads++) {
     const struct rasDiagnosticsPeerPayloadHeader* peerHeader =
       (const struct rasDiagnosticsPeerPayloadHeader*)(data + offset);
     int peerOffset = offset + sizeof(*peerHeader);
+
+    peerEntries[nPayloads] = peerHeader->peer;
+    peerEntries[nPayloads].hostName[sizeof(peerEntries[nPayloads].hostName) - 1] = '\0';
 
     for (int checkIdx = 0; checkIdx < peerHeader->nChecks; checkIdx++) {
       const struct rasDiagnosticsCheckPayloadHeader* checkHeader =
@@ -497,16 +600,21 @@ static ncclResult_t rasDiagnosticsSummarizePeerPayloads(const struct rasDiagnost
     offset += peerHeader->payloadBytes;
   }
 
+  ctx = *baseCtx;
+  ctx.peers = peerEntries;
+  ctx.nPeers = nPayloads;
+
   for (const struct rasDiagnosticsCheck& tableCheck : rasDiagnosticsChecks) {
     rasDiagnosticsCheckId checkId = tableCheck.id;
     int id = (int)checkId;
     const char* records = combined[id].records;
     int recordsBytes = combined[id].recordsBytes;
 
-    NCCLCHECKGOTO(rasDiagnosticsSummarizeCheck(checkId, baseCtx, reporter, records, recordsBytes), ret, exit);
+    NCCLCHECKGOTO(rasDiagnosticsSummarizeCheck(checkId, &ctx, reporter, records, recordsBytes), ret, exit);
   }
 
 exit:
+  free(peerEntries);
   for (int i = 0; i < RAS_DIAG_CHECK_COUNT; i++) free(combined[i].records);
   return ret;
 }

@@ -17,6 +17,8 @@
 struct ncclComm;
 struct ncclTopoNetPropertiesSnapshot;
 
+#define RAS_DIAG_HOST_NAME_LEN 64
+
 typedef enum {
   RAS_DIAG_CHECK_GPU_MODEL = 0,
   RAS_DIAG_CHECK_CUDA_DRIVER_VERSION = 1,
@@ -39,6 +41,9 @@ struct rasDiagnosticsContext {
   bool hasCommFilter;
   struct rasCommId commFilter;
   int commNRanks; // Rank count of the filtered communicator; 0 when unscoped.
+  int commNProcs; // Processes the filtered communicator spans; 0 when unscoped.
+  const struct rasDiagnosticsPeerEntry* peers; // Processes whose payloads are being summarized; else null.
+  int nPeers;
 };
 
 struct rasDiagnosticsLocalData {
@@ -76,6 +81,12 @@ struct rasDiagnosticsRankHeader {
 
 #define RAS_DIAG_NET_PLUGIN_NAME_LEN 32
 
+// A process that answered a gather, so that records of GPUs and processes can name their host from its hash.
+struct rasDiagnosticsPeerEntry {
+  uint64_t hostHash;
+  char hostName[RAS_DIAG_HOST_NAME_LEN];
+};
+
 // Local-only view of a communicator. The collector builds this while holding ncclCommsMutex,
 // then check-specific code consumes it after the lock is released. Owned values only; nothing
 // points into the communicator, the plugin, or the topology.
@@ -101,6 +112,7 @@ struct rasDiagnosticsCommSnapshot {
 struct rasDiagnosticsPeerPayloadHeader {
   int nChecks;
   int payloadBytes; // Includes this header.
+  struct rasDiagnosticsPeerEntry peer;
 };
 
 struct rasDiagnosticsCheckPayloadHeader {

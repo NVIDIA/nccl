@@ -620,17 +620,18 @@ Available Checks
 
 The report includes results for the following checks:
 
-* **GPU inventory:** Checks that communicator ranks report the same number of GPUs and use the same GPU model.
-* **CUDA driver version:** Checks that all ranks report the same CUDA version supported by the driver.
-* **NVIDIA graphics driver version:** Checks that the graphics driver version reported through NVML is consistent across
-  all ranks.
-* **Volatile ECC errors:** Checks volatile SRAM and DRAM ECC error counters for the GPU used by each rank.
+* **GPU inventory:** Checks that every GPU the job uses is of the same model and that their hosts have the same number
+  of GPUs.
+* **CUDA driver version:** Checks that every process reports the same CUDA version supported by the driver.
+* **NVIDIA graphics driver version:** Checks that the graphics driver version reported through NVML is the same on
+  every process.
+* **Volatile ECC errors:** Checks volatile SRAM and DRAM ECC error counters of every GPU the job uses.
 * **Xid and SXid events:** Scans the host kernel log for GPU Xids and NVSwitch SXids, maps each event to the host
   where it was detected, and classifies it into predefined guidance groups using the
   `Xid Error Catalog <https://docs.nvidia.com/deploy/xid-errors/analyzing-xid-catalog.html>`_ and
   `Fabric Manager guide <https://docs.nvidia.com/hgx-platforms/fabric-manager-user-guide/index.html>`_.
 * **NVLink state:** Reports the issues the NVLink fabric raises for a GPU, such as degraded bandwidth or an unhealthy
-  route. Also checks that ranks report the same number of NVLinks, that every link is active, and that all active
+  route. Also checks that every GPU reports the same number of NVLinks, that every link is active, and that all active
   links run at the same speed.
 * **Network-device consistency:** Checks the network devices the network plugin exposes:
 
@@ -743,7 +744,7 @@ Output Format
 ^^^^^^^^^^^^^
 
 Each report line starts with the host name and process ID of the NCCL process that initiated the request, followed by
-``NCCL DIAG``. A report includes a header, result lines organized by check and communicator, and a completion line.
+``NCCL DIAG``. A report includes a header, result lines organized by check, and a completion line.
 These reports bypass ``NCCL_DEBUG`` and ``NCCL_DEBUG_SUBSYS`` filtering and are not redirected by
 ``NCCL_DEBUG_FILE``. The DIAG debug subsystem covers detailed information from both active and RAS diagnostics;
 select it with ``NCCL_DEBUG=INFO`` (or ``TRACE``) and ``NCCL_DEBUG_SUBSYS=DIAG`` (or ``ALL``).
@@ -754,14 +755,14 @@ For example, an on-demand report with no reported issues might look like:
 .. code::
 
   node042:12345 NCCL DIAG === RAS Diagnostics ===
-  node042:12345 NCCL DIAG [OK]   GPU inventory: 4x NVIDIA H100 per node consistent across 8 ranks in comm 0x1234
-  node042:12345 NCCL DIAG [OK]   CUDA driver version: 13000 consistent across 8 ranks in comm 0x1234
-  node042:12345 NCCL DIAG [OK]   ECC: no uncorrected volatile errors across 8 ranks in comm 0x1234
-  node042:12345 NCCL DIAG [OK]   NVLink: 18 links per GPU, all active at consistent speed, no fabric issues across 8 ranks in comm 0x1234
+  node042:12345 NCCL DIAG [OK]   GPU inventory: 4x NVIDIA H100 per node consistent across 8 GPUs on 2 hosts
+  node042:12345 NCCL DIAG [OK]   CUDA driver version: 13000 consistent across 8 processes on 2 hosts
+  node042:12345 NCCL DIAG [OK]   ECC: no uncorrected volatile errors across 8 GPUs on 2 hosts
+  node042:12345 NCCL DIAG [OK]   NVLink: 18 links per GPU, all active at consistent speed, no fabric issues across 8 GPUs on 2 hosts
   node042:12345 NCCL DIAG [OK]   NCCL environment: NCCL_* env vars consistent across 8 ranks in comm 0x1234
   node042:12345 NCCL DIAG [OK]   rdma_topo check: passed on 8/8 ranks in comm 0x1234
   node042:12345 NCCL DIAG [OK]   Xid/SXid: no events requiring immediate attention across 2 hosts
-  node042:12345 NCCL DIAG [OK]   NVIDIA graphics driver version: 610.47.03 consistent across 8 ranks in comm 0x1234
+  node042:12345 NCCL DIAG [OK]   NVIDIA graphics driver version: 610.47.03 consistent across 8 processes on 2 hosts
   node042:12345 NCCL DIAG [OK]   Net device: NIC configuration consistent across 2 nodes in comm 0x1234 (network plugin IB)
   node042:12345 NCCL DIAG RAS diagnostics completed in 12.3 ms across 8 RAS peers
 

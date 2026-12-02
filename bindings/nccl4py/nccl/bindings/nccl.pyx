@@ -3373,673 +3373,6 @@ cdef class ConfigExt:
         return obj
 
 
-cdef _get_dev_comm_dtype_offsets():
-    cdef ncclDevComm_t pod
-    return _numpy.dtype({
-        'names': ['magic', 'version', 'rank', 'n_ranks', 'n_ranks_rcp32', 'lsa_rank', 'lsa_size', 'lsa_size_rcp32', 'window_table', 'resource_window', 'resource_window_inlined', 'hybrid_dense_gin_barrier', 'lsa_multimem', 'lsa_barrier', 'rail_gin_barrier', 'gin_connection_count', 'backend_index', 'gin_net_device_types', 'gin_handles', 'gin_signal_count', 'gin_counter_count', 'gin_signal_shadows', 'gin_context_count', 'gin_connection_stride', 'gin_context_stride', 'gin_strong_legacy_signals', 'gin_small_signals_required', 'abort_flag', 'hybrid_lsa_barrier', 'hybrid_rail_gin_barrier', 'world_gin_barrier', 'gin_connection_stride_rcp32', 'cft_rank', 'cft_size', 'cft_multimem_rank', 'cft_multimem_size', 'cft_multimem_size_rcp32', 'uc_le_id', 'mc_le_id', 'cft_barrier', 'cft_multimem_barrier'],
-        'formats': [_numpy.uint32, _numpy.uint32, _numpy.int32, _numpy.int32, _numpy.uint32, _numpy.int32, _numpy.int32, _numpy.uint32, _numpy.intp, _numpy.intp, resource_window_vidmem_dtype, gin_barrier_handle_dtype, multimem_handle_dtype, lsa_barrier_handle_dtype, gin_barrier_handle_dtype, _numpy.uint8, _numpy.uint8, (_numpy.uint8, 4), (_numpy.int64, 4), _numpy.int32, _numpy.int32, _numpy.intp, _numpy.uint32, _numpy.int32, _numpy.int32, _numpy.bool_, _numpy.bool_, _numpy.intp, lsa_barrier_handle_dtype, gin_barrier_handle_dtype, gin_barrier_handle_dtype, _numpy.uint32, _numpy.int32, _numpy.int32, _numpy.int32, _numpy.int32, _numpy.uint32, _numpy.uint32, _numpy.uint32, cft_barrier_handle_dtype, cft_barrier_handle_dtype],
-        'offsets': [
-            (<intptr_t>&(pod.magic)) - (<intptr_t>&pod),
-            (<intptr_t>&(pod.version)) - (<intptr_t>&pod),
-            (<intptr_t>&(pod.rank)) - (<intptr_t>&pod),
-            (<intptr_t>&(pod.nRanks)) - (<intptr_t>&pod),
-            (<intptr_t>&(pod.nRanks_rcp32)) - (<intptr_t>&pod),
-            (<intptr_t>&(pod.lsaRank)) - (<intptr_t>&pod),
-            (<intptr_t>&(pod.lsaSize)) - (<intptr_t>&pod),
-            (<intptr_t>&(pod.lsaSize_rcp32)) - (<intptr_t>&pod),
-            (<intptr_t>&(pod.windowTable)) - (<intptr_t>&pod),
-            (<intptr_t>&(pod.resourceWindow)) - (<intptr_t>&pod),
-            (<intptr_t>&(pod.resourceWindow_inlined)) - (<intptr_t>&pod),
-            (<intptr_t>&(pod.hybridDenseGinBarrier)) - (<intptr_t>&pod),
-            (<intptr_t>&(pod.lsaMultimem)) - (<intptr_t>&pod),
-            (<intptr_t>&(pod.lsaBarrier)) - (<intptr_t>&pod),
-            (<intptr_t>&(pod.railGinBarrier)) - (<intptr_t>&pod),
-            (<intptr_t>&(pod.ginConnectionCount)) - (<intptr_t>&pod),
-            (<intptr_t>&(pod.backendIndex)) - (<intptr_t>&pod),
-            (<intptr_t>&(pod.ginNetDeviceTypes)) - (<intptr_t>&pod),
-            (<intptr_t>&(pod.ginHandles)) - (<intptr_t>&pod),
-            (<intptr_t>&(pod.ginSignalCount)) - (<intptr_t>&pod),
-            (<intptr_t>&(pod.ginCounterCount)) - (<intptr_t>&pod),
-            (<intptr_t>&(pod.ginSignalShadows)) - (<intptr_t>&pod),
-            (<intptr_t>&(pod.ginContextCount)) - (<intptr_t>&pod),
-            (<intptr_t>&(pod.ginConnectionStride)) - (<intptr_t>&pod),
-            (<intptr_t>&(pod.ginContextStride)) - (<intptr_t>&pod),
-            (<intptr_t>&(pod.ginStrongLegacySignals)) - (<intptr_t>&pod),
-            (<intptr_t>&(pod.ginSmallSignalsRequired)) - (<intptr_t>&pod),
-            (<intptr_t>&(pod.abortFlag)) - (<intptr_t>&pod),
-            (<intptr_t>&(pod.hybridLsaBarrier)) - (<intptr_t>&pod),
-            (<intptr_t>&(pod.hybridRailGinBarrier)) - (<intptr_t>&pod),
-            (<intptr_t>&(pod.worldGinBarrier)) - (<intptr_t>&pod),
-            (<intptr_t>&(pod.ginConnectionStride_rcp32)) - (<intptr_t>&pod),
-            (<intptr_t>&(pod.cftRank)) - (<intptr_t>&pod),
-            (<intptr_t>&(pod.cftSize)) - (<intptr_t>&pod),
-            (<intptr_t>&(pod.cftMultimemRank)) - (<intptr_t>&pod),
-            (<intptr_t>&(pod.cftMultimemSize)) - (<intptr_t>&pod),
-            (<intptr_t>&(pod.cftMultimemSize_rcp32)) - (<intptr_t>&pod),
-            (<intptr_t>&(pod.ucLeId)) - (<intptr_t>&pod),
-            (<intptr_t>&(pod.mcLeId)) - (<intptr_t>&pod),
-            (<intptr_t>&(pod.cftBarrier)) - (<intptr_t>&pod),
-            (<intptr_t>&(pod.cftMultimemBarrier)) - (<intptr_t>&pod),
-        ],
-        'itemsize': sizeof(ncclDevComm_t),
-    })
-
-dev_comm_dtype = _get_dev_comm_dtype_offsets()
-
-cdef class DevComm:
-    """Empty-initialize an instance of `ncclDevComm_t`.
-
-
-    .. seealso:: `ncclDevComm_t`
-    """
-    cdef:
-        ncclDevComm_t _data
-        ncclDevComm_t *_ptr
-        object _owner
-        bint _readonly
-
-    def __init__(self):
-        self._ptr = &self._data
-        self._owner = None
-        self._readonly = False
-
-    def __repr__(self):
-        return f"<{__name__}.DevComm object at {hex(id(self))}>"
-
-    @property
-    def ptr(self):
-        """Get the pointer address to the data as Python :class:`int`."""
-        return <intptr_t>(self._ptr)
-
-    cdef intptr_t _get_ptr(self):
-        return <intptr_t>(self._ptr)
-
-    def __int__(self):
-        return <intptr_t>(self._ptr)
-
-    def __eq__(self, other):
-        cdef DevComm other_
-        if not isinstance(other, DevComm):
-            return False
-        other_ = other
-        return (_cyb_memcmp(<void *><intptr_t>(self._ptr), <void *><intptr_t>(other_._ptr), sizeof(ncclDevComm_t)) == 0)
-
-    def __getbuffer__(self, _cyb_cpython.Py_buffer *buffer, int flags):
-        _cyb___getbuffer(self, buffer, <void *>self._ptr, sizeof(ncclDevComm_t), self._readonly)
-
-    def __releasebuffer__(self, Py_buffer *buffer):
-        pass
-
-    def __setitem__(self, key, val):
-        cdef _cyb_Py_buffer view
-        if key == 0:
-            if self._readonly:
-                raise ValueError("This DevComm instance is read-only")
-            _cyb_PyObject_GetBuffer(val, &view, _cyb_PyBUF_SIMPLE)
-            try:
-                if <size_t>view.len < sizeof(ncclDevComm_t):
-                    raise ValueError(
-                        "source buffer too small: expected at least %d bytes, got %d" % (sizeof(ncclDevComm_t), view.len)
-                    )
-                _cyb_memmove(<void*>&self._data, view.buf, sizeof(ncclDevComm_t))
-                self._ptr = &self._data
-                self._owner = None
-                self._readonly = view.readonly != 0
-            finally:
-                _cyb_PyBuffer_Release(&view)
-        else:
-            setattr(self, key, val)
-
-    @property
-    def resource_window_inlined(self):
-        """ResourceWindowVidmem: """
-        return ResourceWindowVidmem.from_ptr(
-            <intptr_t>&(self._ptr[0].resourceWindow_inlined),
-            readonly=self._readonly,
-            owner=self,
-        )
-
-    @resource_window_inlined.setter
-    def resource_window_inlined(self, val):
-        if self._readonly:
-            raise ValueError("This DevComm instance is read-only")
-        cdef ResourceWindowVidmem val_ = val
-        _cyb_memcpy(<void *>&(self._ptr[0].resourceWindow_inlined), <void *>(val_._get_ptr()), sizeof(ncclResourceWindow_vidmem_t) * 1)
-
-    @property
-    def hybrid_dense_gin_barrier(self):
-        """GinBarrierHandle: """
-        return GinBarrierHandle.from_ptr(
-            <intptr_t>&(self._ptr[0].hybridDenseGinBarrier),
-            readonly=self._readonly,
-            owner=self,
-        )
-
-    @hybrid_dense_gin_barrier.setter
-    def hybrid_dense_gin_barrier(self, val):
-        if self._readonly:
-            raise ValueError("This DevComm instance is read-only")
-        cdef GinBarrierHandle val_ = val
-        _cyb_memcpy(<void *>&(self._ptr[0].hybridDenseGinBarrier), <void *>(val_._get_ptr()), sizeof(ncclGinBarrierHandle_t) * 1)
-
-    @property
-    def lsa_multimem(self):
-        """MultimemHandle: """
-        return MultimemHandle.from_ptr(
-            <intptr_t>&(self._ptr[0].lsaMultimem),
-            readonly=self._readonly,
-            owner=self,
-        )
-
-    @lsa_multimem.setter
-    def lsa_multimem(self, val):
-        if self._readonly:
-            raise ValueError("This DevComm instance is read-only")
-        cdef MultimemHandle val_ = val
-        _cyb_memcpy(<void *>&(self._ptr[0].lsaMultimem), <void *>(val_._get_ptr()), sizeof(ncclMultimemHandle_t) * 1)
-
-    @property
-    def lsa_barrier(self):
-        """LsaBarrierHandle: """
-        return LsaBarrierHandle.from_ptr(
-            <intptr_t>&(self._ptr[0].lsaBarrier),
-            readonly=self._readonly,
-            owner=self,
-        )
-
-    @lsa_barrier.setter
-    def lsa_barrier(self, val):
-        if self._readonly:
-            raise ValueError("This DevComm instance is read-only")
-        cdef LsaBarrierHandle val_ = val
-        _cyb_memcpy(<void *>&(self._ptr[0].lsaBarrier), <void *>(val_._get_ptr()), sizeof(ncclLsaBarrierHandle_t) * 1)
-
-    @property
-    def rail_gin_barrier(self):
-        """GinBarrierHandle: """
-        return GinBarrierHandle.from_ptr(
-            <intptr_t>&(self._ptr[0].railGinBarrier),
-            readonly=self._readonly,
-            owner=self,
-        )
-
-    @rail_gin_barrier.setter
-    def rail_gin_barrier(self, val):
-        if self._readonly:
-            raise ValueError("This DevComm instance is read-only")
-        cdef GinBarrierHandle val_ = val
-        _cyb_memcpy(<void *>&(self._ptr[0].railGinBarrier), <void *>(val_._get_ptr()), sizeof(ncclGinBarrierHandle_t) * 1)
-
-    @property
-    def hybrid_lsa_barrier(self):
-        """LsaBarrierHandle: """
-        return LsaBarrierHandle.from_ptr(
-            <intptr_t>&(self._ptr[0].hybridLsaBarrier),
-            readonly=self._readonly,
-            owner=self,
-        )
-
-    @hybrid_lsa_barrier.setter
-    def hybrid_lsa_barrier(self, val):
-        if self._readonly:
-            raise ValueError("This DevComm instance is read-only")
-        cdef LsaBarrierHandle val_ = val
-        _cyb_memcpy(<void *>&(self._ptr[0].hybridLsaBarrier), <void *>(val_._get_ptr()), sizeof(ncclLsaBarrierHandle_t) * 1)
-
-    @property
-    def hybrid_rail_gin_barrier(self):
-        """GinBarrierHandle: """
-        return GinBarrierHandle.from_ptr(
-            <intptr_t>&(self._ptr[0].hybridRailGinBarrier),
-            readonly=self._readonly,
-            owner=self,
-        )
-
-    @hybrid_rail_gin_barrier.setter
-    def hybrid_rail_gin_barrier(self, val):
-        if self._readonly:
-            raise ValueError("This DevComm instance is read-only")
-        cdef GinBarrierHandle val_ = val
-        _cyb_memcpy(<void *>&(self._ptr[0].hybridRailGinBarrier), <void *>(val_._get_ptr()), sizeof(ncclGinBarrierHandle_t) * 1)
-
-    @property
-    def world_gin_barrier(self):
-        """GinBarrierHandle: """
-        return GinBarrierHandle.from_ptr(
-            <intptr_t>&(self._ptr[0].worldGinBarrier),
-            readonly=self._readonly,
-            owner=self,
-        )
-
-    @world_gin_barrier.setter
-    def world_gin_barrier(self, val):
-        if self._readonly:
-            raise ValueError("This DevComm instance is read-only")
-        cdef GinBarrierHandle val_ = val
-        _cyb_memcpy(<void *>&(self._ptr[0].worldGinBarrier), <void *>(val_._get_ptr()), sizeof(ncclGinBarrierHandle_t) * 1)
-
-    @property
-    def cft_barrier(self):
-        """CftBarrierHandle: """
-        return CftBarrierHandle.from_ptr(
-            <intptr_t>&(self._ptr[0].cftBarrier),
-            readonly=self._readonly,
-            owner=self,
-        )
-
-    @cft_barrier.setter
-    def cft_barrier(self, val):
-        if self._readonly:
-            raise ValueError("This DevComm instance is read-only")
-        cdef CftBarrierHandle val_ = val
-        _cyb_memcpy(<void *>&(self._ptr[0].cftBarrier), <void *>(val_._get_ptr()), sizeof(ncclCftBarrierHandle_t) * 1)
-
-    @property
-    def cft_multimem_barrier(self):
-        """CftBarrierHandle: """
-        return CftBarrierHandle.from_ptr(
-            <intptr_t>&(self._ptr[0].cftMultimemBarrier),
-            readonly=self._readonly,
-            owner=self,
-        )
-
-    @cft_multimem_barrier.setter
-    def cft_multimem_barrier(self, val):
-        if self._readonly:
-            raise ValueError("This DevComm instance is read-only")
-        cdef CftBarrierHandle val_ = val
-        _cyb_memcpy(<void *>&(self._ptr[0].cftMultimemBarrier), <void *>(val_._get_ptr()), sizeof(ncclCftBarrierHandle_t) * 1)
-
-    @property
-    def magic(self):
-        """int: """
-        return self._ptr[0].magic
-
-    @magic.setter
-    def magic(self, val):
-        if self._readonly:
-            raise ValueError("This DevComm instance is read-only")
-        self._ptr[0].magic = val
-
-    @property
-    def version(self):
-        """int: """
-        return self._ptr[0].version
-
-    @version.setter
-    def version(self, val):
-        if self._readonly:
-            raise ValueError("This DevComm instance is read-only")
-        self._ptr[0].version = val
-
-    @property
-    def rank(self):
-        """int: """
-        return self._ptr[0].rank
-
-    @rank.setter
-    def rank(self, val):
-        if self._readonly:
-            raise ValueError("This DevComm instance is read-only")
-        self._ptr[0].rank = val
-
-    @property
-    def n_ranks(self):
-        """int: """
-        return self._ptr[0].nRanks
-
-    @n_ranks.setter
-    def n_ranks(self, val):
-        if self._readonly:
-            raise ValueError("This DevComm instance is read-only")
-        self._ptr[0].nRanks = val
-
-    @property
-    def n_ranks_rcp32(self):
-        """int: """
-        return self._ptr[0].nRanks_rcp32
-
-    @n_ranks_rcp32.setter
-    def n_ranks_rcp32(self, val):
-        if self._readonly:
-            raise ValueError("This DevComm instance is read-only")
-        self._ptr[0].nRanks_rcp32 = val
-
-    @property
-    def lsa_rank(self):
-        """int: """
-        return self._ptr[0].lsaRank
-
-    @lsa_rank.setter
-    def lsa_rank(self, val):
-        if self._readonly:
-            raise ValueError("This DevComm instance is read-only")
-        self._ptr[0].lsaRank = val
-
-    @property
-    def lsa_size(self):
-        """int: """
-        return self._ptr[0].lsaSize
-
-    @lsa_size.setter
-    def lsa_size(self, val):
-        if self._readonly:
-            raise ValueError("This DevComm instance is read-only")
-        self._ptr[0].lsaSize = val
-
-    @property
-    def lsa_size_rcp32(self):
-        """int: """
-        return self._ptr[0].lsaSize_rcp32
-
-    @lsa_size_rcp32.setter
-    def lsa_size_rcp32(self, val):
-        if self._readonly:
-            raise ValueError("This DevComm instance is read-only")
-        self._ptr[0].lsaSize_rcp32 = val
-
-    @property
-    def window_table(self):
-        """int: """
-        return <intptr_t>(self._ptr[0].windowTable)
-
-    @window_table.setter
-    def window_table(self, val):
-        if self._readonly:
-            raise ValueError("This DevComm instance is read-only")
-        self._ptr[0].windowTable = <ncclDevCommWindowTable_t><intptr_t>val
-
-    @property
-    def resource_window(self):
-        """int: """
-        return <intptr_t>(self._ptr[0].resourceWindow)
-
-    @resource_window.setter
-    def resource_window(self, val):
-        if self._readonly:
-            raise ValueError("This DevComm instance is read-only")
-        self._ptr[0].resourceWindow = <ncclWindow_t><intptr_t>val
-
-    @property
-    def gin_connection_count(self):
-        """int: """
-        return self._ptr[0].ginConnectionCount
-
-    @gin_connection_count.setter
-    def gin_connection_count(self, val):
-        if self._readonly:
-            raise ValueError("This DevComm instance is read-only")
-        self._ptr[0].ginConnectionCount = val
-
-    @property
-    def backend_index(self):
-        """int: """
-        return self._ptr[0].backendIndex
-
-    @backend_index.setter
-    def backend_index(self, val):
-        if self._readonly:
-            raise ValueError("This DevComm instance is read-only")
-        self._ptr[0].backendIndex = val
-
-    @property
-    def gin_net_device_types(self):
-        """~_numpy.uint8: (array of length 4)."""
-        cdef _cyb_view.array arr = _cyb_view.array(shape=(4,), itemsize=sizeof(uint8_t), format="B", mode="c", allocate_buffer=False)
-        arr.data = <char *>(&(self._ptr[0].ginNetDeviceTypes))
-        return _numpy.asarray(arr)
-
-    @gin_net_device_types.setter
-    def gin_net_device_types(self, val):
-        if self._readonly:
-            raise ValueError("This DevComm instance is read-only")
-        if len(val) != 4:
-            raise ValueError(f"Expected length { 4 } for field gin_net_device_types, got {len(val)}")
-        cdef _cyb_view.array arr = _cyb_view.array(shape=(4,), itemsize=sizeof(uint8_t), format="B", mode="c")
-        arr[:] = _numpy.asarray(val, dtype=_numpy.uint8)
-        _cyb_memcpy(<void *>(&(self._ptr[0].ginNetDeviceTypes)), <void *>(arr.data), sizeof(uint8_t) * len(val))
-
-    @property
-    def gin_handles(self):
-        """~_numpy.int64: (array of length 4)."""
-        cdef _cyb_view.array arr = _cyb_view.array(shape=(4,), itemsize=sizeof(intptr_t), format="q", mode="c", allocate_buffer=False)
-        arr.data = <char *>(&(self._ptr[0].ginHandles))
-        return _numpy.asarray(arr)
-
-    @gin_handles.setter
-    def gin_handles(self, val):
-        if self._readonly:
-            raise ValueError("This DevComm instance is read-only")
-        if len(val) != 4:
-            raise ValueError(f"Expected length { 4 } for field gin_handles, got {len(val)}")
-        cdef _cyb_view.array arr = _cyb_view.array(shape=(4,), itemsize=sizeof(intptr_t), format="q", mode="c")
-        arr[:] = _numpy.asarray(val, dtype=_numpy.intp)
-        _cyb_memcpy(<void *>(&(self._ptr[0].ginHandles)), <void *>(arr.data), sizeof(intptr_t) * len(val))
-
-    @property
-    def gin_signal_count(self):
-        """int: """
-        return self._ptr[0].ginSignalCount
-
-    @gin_signal_count.setter
-    def gin_signal_count(self, val):
-        if self._readonly:
-            raise ValueError("This DevComm instance is read-only")
-        self._ptr[0].ginSignalCount = val
-
-    @property
-    def gin_counter_count(self):
-        """int: """
-        return self._ptr[0].ginCounterCount
-
-    @gin_counter_count.setter
-    def gin_counter_count(self, val):
-        if self._readonly:
-            raise ValueError("This DevComm instance is read-only")
-        self._ptr[0].ginCounterCount = val
-
-    @property
-    def gin_signal_shadows(self):
-        """int: """
-        return <intptr_t>(self._ptr[0].ginSignalShadows)
-
-    @gin_signal_shadows.setter
-    def gin_signal_shadows(self, val):
-        if self._readonly:
-            raise ValueError("This DevComm instance is read-only")
-        self._ptr[0].ginSignalShadows = <uint64_t*><intptr_t>val
-
-    @property
-    def gin_context_count(self):
-        """int: """
-        return self._ptr[0].ginContextCount
-
-    @gin_context_count.setter
-    def gin_context_count(self, val):
-        if self._readonly:
-            raise ValueError("This DevComm instance is read-only")
-        self._ptr[0].ginContextCount = val
-
-    @property
-    def gin_connection_stride(self):
-        """int: """
-        return self._ptr[0].ginConnectionStride
-
-    @gin_connection_stride.setter
-    def gin_connection_stride(self, val):
-        if self._readonly:
-            raise ValueError("This DevComm instance is read-only")
-        self._ptr[0].ginConnectionStride = val
-
-    @property
-    def gin_context_stride(self):
-        """int: """
-        return self._ptr[0].ginContextStride
-
-    @gin_context_stride.setter
-    def gin_context_stride(self, val):
-        if self._readonly:
-            raise ValueError("This DevComm instance is read-only")
-        self._ptr[0].ginContextStride = val
-
-    @property
-    def gin_strong_legacy_signals(self):
-        """: """
-        return <bint>(self._ptr[0].ginStrongLegacySignals)
-
-    @gin_strong_legacy_signals.setter
-    def gin_strong_legacy_signals(self, val):
-        if self._readonly:
-            raise ValueError("This DevComm instance is read-only")
-        self._ptr[0].ginStrongLegacySignals = <_cyb_bool><bint>val
-
-    @property
-    def gin_small_signals_required(self):
-        """: """
-        return <bint>(self._ptr[0].ginSmallSignalsRequired)
-
-    @gin_small_signals_required.setter
-    def gin_small_signals_required(self, val):
-        if self._readonly:
-            raise ValueError("This DevComm instance is read-only")
-        self._ptr[0].ginSmallSignalsRequired = <_cyb_bool><bint>val
-
-    @property
-    def abort_flag(self):
-        """int: """
-        return <intptr_t>(self._ptr[0].abortFlag)
-
-    @abort_flag.setter
-    def abort_flag(self, val):
-        if self._readonly:
-            raise ValueError("This DevComm instance is read-only")
-        self._ptr[0].abortFlag = <uint32_t*><intptr_t>val
-
-    @property
-    def gin_connection_stride_rcp32(self):
-        """int: """
-        return self._ptr[0].ginConnectionStride_rcp32
-
-    @gin_connection_stride_rcp32.setter
-    def gin_connection_stride_rcp32(self, val):
-        if self._readonly:
-            raise ValueError("This DevComm instance is read-only")
-        self._ptr[0].ginConnectionStride_rcp32 = val
-
-    @property
-    def cft_rank(self):
-        """int: """
-        return self._ptr[0].cftRank
-
-    @cft_rank.setter
-    def cft_rank(self, val):
-        if self._readonly:
-            raise ValueError("This DevComm instance is read-only")
-        self._ptr[0].cftRank = val
-
-    @property
-    def cft_size(self):
-        """int: """
-        return self._ptr[0].cftSize
-
-    @cft_size.setter
-    def cft_size(self, val):
-        if self._readonly:
-            raise ValueError("This DevComm instance is read-only")
-        self._ptr[0].cftSize = val
-
-    @property
-    def cft_multimem_rank(self):
-        """int: """
-        return self._ptr[0].cftMultimemRank
-
-    @cft_multimem_rank.setter
-    def cft_multimem_rank(self, val):
-        if self._readonly:
-            raise ValueError("This DevComm instance is read-only")
-        self._ptr[0].cftMultimemRank = val
-
-    @property
-    def cft_multimem_size(self):
-        """int: """
-        return self._ptr[0].cftMultimemSize
-
-    @cft_multimem_size.setter
-    def cft_multimem_size(self, val):
-        if self._readonly:
-            raise ValueError("This DevComm instance is read-only")
-        self._ptr[0].cftMultimemSize = val
-
-    @property
-    def cft_multimem_size_rcp32(self):
-        """int: """
-        return self._ptr[0].cftMultimemSize_rcp32
-
-    @cft_multimem_size_rcp32.setter
-    def cft_multimem_size_rcp32(self, val):
-        if self._readonly:
-            raise ValueError("This DevComm instance is read-only")
-        self._ptr[0].cftMultimemSize_rcp32 = val
-
-    @property
-    def uc_le_id(self):
-        """int: """
-        return <uint32_t>(self._ptr[0].ucLeId)
-
-    @uc_le_id.setter
-    def uc_le_id(self, val):
-        if self._readonly:
-            raise ValueError("This DevComm instance is read-only")
-        self._ptr[0].ucLeId = <ncclCftLeId><uint32_t>val
-
-    @property
-    def mc_le_id(self):
-        """int: """
-        return <uint32_t>(self._ptr[0].mcLeId)
-
-    @mc_le_id.setter
-    def mc_le_id(self, val):
-        if self._readonly:
-            raise ValueError("This DevComm instance is read-only")
-        self._ptr[0].mcLeId = <ncclCftLeId><uint32_t>val
-
-    @staticmethod
-    def from_buffer(buffer):
-        """Create an DevComm instance with the memory from the given buffer."""
-        return _cyb_from_buffer(buffer, sizeof(ncclDevComm_t), DevComm)
-
-    @staticmethod
-    def from_data(data):
-        """Create an DevComm instance wrapping the given NumPy array.
-
-        Args:
-            data (_numpy.ndarray): a single-element array of dtype `dev_comm_dtype` holding the data.
-        """
-        return _cyb_from_data(data, "dev_comm_dtype", dev_comm_dtype, DevComm)
-
-    @staticmethod
-    def from_ptr(intptr_t ptr, bint readonly=False, object owner=None):
-        """Create an DevComm instance wrapping the given pointer.
-
-        Args:
-            ptr (intptr_t): pointer address as Python :class:`int` to the data.
-            owner (object): The Python object that owns the pointer. If not provided, data will be copied.
-            readonly (bool): whether the data is read-only (to the user). default is `False`.
-        """
-        if ptr == 0:
-            raise ValueError("ptr must not be null (0)")
-        cdef DevComm obj = DevComm.__new__(DevComm)
-        if owner is None:
-            _cyb_memcpy(<void*>&obj._data, <void*>ptr, sizeof(ncclDevComm_t))
-            obj._ptr = &obj._data
-            obj._owner = None
-        else:
-            obj._ptr = <ncclDevComm_t *>ptr
-            obj._owner = owner
-        obj._readonly = readonly
-        return obj
-
-
 cdef _get_team_requirements_dtype_offsets():
     cdef ncclTeamRequirements_t pod
     return _numpy.dtype({
@@ -5028,6 +4361,673 @@ cdef class DevCommRequirements:
             obj._owner = None
         else:
             obj._ptr = <ncclDevCommRequirements_t *>ptr
+            obj._owner = owner
+        obj._readonly = readonly
+        return obj
+
+
+cdef _get_dev_comm_dtype_offsets():
+    cdef ncclDevComm_t pod
+    return _numpy.dtype({
+        'names': ['magic', 'version', 'rank', 'n_ranks', 'n_ranks_rcp32', 'lsa_rank', 'lsa_size', 'lsa_size_rcp32', 'window_table', 'resource_window', 'resource_window_inlined', 'hybrid_dense_gin_barrier', 'lsa_multimem', 'lsa_barrier', 'rail_gin_barrier', 'gin_connection_count', 'backend_index', 'gin_net_device_types', 'gin_handles', 'gin_signal_count', 'gin_counter_count', 'gin_signal_shadows', 'gin_context_count', 'gin_connection_stride', 'gin_context_stride', 'gin_strong_legacy_signals', 'abort_flag', 'hybrid_lsa_barrier', 'hybrid_rail_gin_barrier', 'world_gin_barrier', 'gin_connection_stride_rcp32', 'cft_rank', 'cft_size', 'cft_multimem_rank', 'cft_multimem_size', 'cft_multimem_size_rcp32', 'uc_le_id', 'mc_le_id', 'cft_barrier', 'cft_multimem_barrier', 'async_error'],
+        'formats': [_numpy.uint32, _numpy.uint32, _numpy.int32, _numpy.int32, _numpy.uint32, _numpy.int32, _numpy.int32, _numpy.uint32, _numpy.intp, _numpy.intp, resource_window_vidmem_dtype, gin_barrier_handle_dtype, multimem_handle_dtype, lsa_barrier_handle_dtype, gin_barrier_handle_dtype, _numpy.uint8, _numpy.uint8, (_numpy.uint8, 4), (_numpy.int64, 4), _numpy.int32, _numpy.int32, _numpy.intp, _numpy.uint32, _numpy.int32, _numpy.int32, _numpy.bool_, _numpy.intp, lsa_barrier_handle_dtype, gin_barrier_handle_dtype, gin_barrier_handle_dtype, _numpy.uint32, _numpy.int32, _numpy.int32, _numpy.int32, _numpy.int32, _numpy.uint32, _numpy.uint32, _numpy.uint32, cft_barrier_handle_dtype, cft_barrier_handle_dtype, _numpy.intp],
+        'offsets': [
+            (<intptr_t>&(pod.magic)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.version)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.rank)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.nRanks)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.nRanks_rcp32)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.lsaRank)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.lsaSize)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.lsaSize_rcp32)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.windowTable)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.resourceWindow)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.resourceWindow_inlined)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.hybridDenseGinBarrier)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.lsaMultimem)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.lsaBarrier)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.railGinBarrier)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.ginConnectionCount)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.backendIndex)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.ginNetDeviceTypes)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.ginHandles)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.ginSignalCount)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.ginCounterCount)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.ginSignalShadows)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.ginContextCount)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.ginConnectionStride)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.ginContextStride)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.ginStrongLegacySignals)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.abortFlag)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.hybridLsaBarrier)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.hybridRailGinBarrier)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.worldGinBarrier)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.ginConnectionStride_rcp32)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.cftRank)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.cftSize)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.cftMultimemRank)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.cftMultimemSize)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.cftMultimemSize_rcp32)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.ucLeId)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.mcLeId)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.cftBarrier)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.cftMultimemBarrier)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.asyncError)) - (<intptr_t>&pod),
+        ],
+        'itemsize': sizeof(ncclDevComm_t),
+    })
+
+dev_comm_dtype = _get_dev_comm_dtype_offsets()
+
+cdef class DevComm:
+    """Empty-initialize an instance of `ncclDevComm_t`.
+
+
+    .. seealso:: `ncclDevComm_t`
+    """
+    cdef:
+        ncclDevComm_t _data
+        ncclDevComm_t *_ptr
+        object _owner
+        bint _readonly
+
+    def __init__(self):
+        self._ptr = &self._data
+        self._owner = None
+        self._readonly = False
+
+    def __repr__(self):
+        return f"<{__name__}.DevComm object at {hex(id(self))}>"
+
+    @property
+    def ptr(self):
+        """Get the pointer address to the data as Python :class:`int`."""
+        return <intptr_t>(self._ptr)
+
+    cdef intptr_t _get_ptr(self):
+        return <intptr_t>(self._ptr)
+
+    def __int__(self):
+        return <intptr_t>(self._ptr)
+
+    def __eq__(self, other):
+        cdef DevComm other_
+        if not isinstance(other, DevComm):
+            return False
+        other_ = other
+        return (_cyb_memcmp(<void *><intptr_t>(self._ptr), <void *><intptr_t>(other_._ptr), sizeof(ncclDevComm_t)) == 0)
+
+    def __getbuffer__(self, _cyb_cpython.Py_buffer *buffer, int flags):
+        _cyb___getbuffer(self, buffer, <void *>self._ptr, sizeof(ncclDevComm_t), self._readonly)
+
+    def __releasebuffer__(self, Py_buffer *buffer):
+        pass
+
+    def __setitem__(self, key, val):
+        cdef _cyb_Py_buffer view
+        if key == 0:
+            if self._readonly:
+                raise ValueError("This DevComm instance is read-only")
+            _cyb_PyObject_GetBuffer(val, &view, _cyb_PyBUF_SIMPLE)
+            try:
+                if <size_t>view.len < sizeof(ncclDevComm_t):
+                    raise ValueError(
+                        "source buffer too small: expected at least %d bytes, got %d" % (sizeof(ncclDevComm_t), view.len)
+                    )
+                _cyb_memmove(<void*>&self._data, view.buf, sizeof(ncclDevComm_t))
+                self._ptr = &self._data
+                self._owner = None
+                self._readonly = view.readonly != 0
+            finally:
+                _cyb_PyBuffer_Release(&view)
+        else:
+            setattr(self, key, val)
+
+    @property
+    def resource_window_inlined(self):
+        """ResourceWindowVidmem: """
+        return ResourceWindowVidmem.from_ptr(
+            <intptr_t>&(self._ptr[0].resourceWindow_inlined),
+            readonly=self._readonly,
+            owner=self,
+        )
+
+    @resource_window_inlined.setter
+    def resource_window_inlined(self, val):
+        if self._readonly:
+            raise ValueError("This DevComm instance is read-only")
+        cdef ResourceWindowVidmem val_ = val
+        _cyb_memcpy(<void *>&(self._ptr[0].resourceWindow_inlined), <void *>(val_._get_ptr()), sizeof(ncclResourceWindow_vidmem_t) * 1)
+
+    @property
+    def hybrid_dense_gin_barrier(self):
+        """GinBarrierHandle: """
+        return GinBarrierHandle.from_ptr(
+            <intptr_t>&(self._ptr[0].hybridDenseGinBarrier),
+            readonly=self._readonly,
+            owner=self,
+        )
+
+    @hybrid_dense_gin_barrier.setter
+    def hybrid_dense_gin_barrier(self, val):
+        if self._readonly:
+            raise ValueError("This DevComm instance is read-only")
+        cdef GinBarrierHandle val_ = val
+        _cyb_memcpy(<void *>&(self._ptr[0].hybridDenseGinBarrier), <void *>(val_._get_ptr()), sizeof(ncclGinBarrierHandle_t) * 1)
+
+    @property
+    def lsa_multimem(self):
+        """MultimemHandle: """
+        return MultimemHandle.from_ptr(
+            <intptr_t>&(self._ptr[0].lsaMultimem),
+            readonly=self._readonly,
+            owner=self,
+        )
+
+    @lsa_multimem.setter
+    def lsa_multimem(self, val):
+        if self._readonly:
+            raise ValueError("This DevComm instance is read-only")
+        cdef MultimemHandle val_ = val
+        _cyb_memcpy(<void *>&(self._ptr[0].lsaMultimem), <void *>(val_._get_ptr()), sizeof(ncclMultimemHandle_t) * 1)
+
+    @property
+    def lsa_barrier(self):
+        """LsaBarrierHandle: """
+        return LsaBarrierHandle.from_ptr(
+            <intptr_t>&(self._ptr[0].lsaBarrier),
+            readonly=self._readonly,
+            owner=self,
+        )
+
+    @lsa_barrier.setter
+    def lsa_barrier(self, val):
+        if self._readonly:
+            raise ValueError("This DevComm instance is read-only")
+        cdef LsaBarrierHandle val_ = val
+        _cyb_memcpy(<void *>&(self._ptr[0].lsaBarrier), <void *>(val_._get_ptr()), sizeof(ncclLsaBarrierHandle_t) * 1)
+
+    @property
+    def rail_gin_barrier(self):
+        """GinBarrierHandle: """
+        return GinBarrierHandle.from_ptr(
+            <intptr_t>&(self._ptr[0].railGinBarrier),
+            readonly=self._readonly,
+            owner=self,
+        )
+
+    @rail_gin_barrier.setter
+    def rail_gin_barrier(self, val):
+        if self._readonly:
+            raise ValueError("This DevComm instance is read-only")
+        cdef GinBarrierHandle val_ = val
+        _cyb_memcpy(<void *>&(self._ptr[0].railGinBarrier), <void *>(val_._get_ptr()), sizeof(ncclGinBarrierHandle_t) * 1)
+
+    @property
+    def hybrid_lsa_barrier(self):
+        """LsaBarrierHandle: """
+        return LsaBarrierHandle.from_ptr(
+            <intptr_t>&(self._ptr[0].hybridLsaBarrier),
+            readonly=self._readonly,
+            owner=self,
+        )
+
+    @hybrid_lsa_barrier.setter
+    def hybrid_lsa_barrier(self, val):
+        if self._readonly:
+            raise ValueError("This DevComm instance is read-only")
+        cdef LsaBarrierHandle val_ = val
+        _cyb_memcpy(<void *>&(self._ptr[0].hybridLsaBarrier), <void *>(val_._get_ptr()), sizeof(ncclLsaBarrierHandle_t) * 1)
+
+    @property
+    def hybrid_rail_gin_barrier(self):
+        """GinBarrierHandle: """
+        return GinBarrierHandle.from_ptr(
+            <intptr_t>&(self._ptr[0].hybridRailGinBarrier),
+            readonly=self._readonly,
+            owner=self,
+        )
+
+    @hybrid_rail_gin_barrier.setter
+    def hybrid_rail_gin_barrier(self, val):
+        if self._readonly:
+            raise ValueError("This DevComm instance is read-only")
+        cdef GinBarrierHandle val_ = val
+        _cyb_memcpy(<void *>&(self._ptr[0].hybridRailGinBarrier), <void *>(val_._get_ptr()), sizeof(ncclGinBarrierHandle_t) * 1)
+
+    @property
+    def world_gin_barrier(self):
+        """GinBarrierHandle: """
+        return GinBarrierHandle.from_ptr(
+            <intptr_t>&(self._ptr[0].worldGinBarrier),
+            readonly=self._readonly,
+            owner=self,
+        )
+
+    @world_gin_barrier.setter
+    def world_gin_barrier(self, val):
+        if self._readonly:
+            raise ValueError("This DevComm instance is read-only")
+        cdef GinBarrierHandle val_ = val
+        _cyb_memcpy(<void *>&(self._ptr[0].worldGinBarrier), <void *>(val_._get_ptr()), sizeof(ncclGinBarrierHandle_t) * 1)
+
+    @property
+    def cft_barrier(self):
+        """CftBarrierHandle: """
+        return CftBarrierHandle.from_ptr(
+            <intptr_t>&(self._ptr[0].cftBarrier),
+            readonly=self._readonly,
+            owner=self,
+        )
+
+    @cft_barrier.setter
+    def cft_barrier(self, val):
+        if self._readonly:
+            raise ValueError("This DevComm instance is read-only")
+        cdef CftBarrierHandle val_ = val
+        _cyb_memcpy(<void *>&(self._ptr[0].cftBarrier), <void *>(val_._get_ptr()), sizeof(ncclCftBarrierHandle_t) * 1)
+
+    @property
+    def cft_multimem_barrier(self):
+        """CftBarrierHandle: """
+        return CftBarrierHandle.from_ptr(
+            <intptr_t>&(self._ptr[0].cftMultimemBarrier),
+            readonly=self._readonly,
+            owner=self,
+        )
+
+    @cft_multimem_barrier.setter
+    def cft_multimem_barrier(self, val):
+        if self._readonly:
+            raise ValueError("This DevComm instance is read-only")
+        cdef CftBarrierHandle val_ = val
+        _cyb_memcpy(<void *>&(self._ptr[0].cftMultimemBarrier), <void *>(val_._get_ptr()), sizeof(ncclCftBarrierHandle_t) * 1)
+
+    @property
+    def magic(self):
+        """int: """
+        return self._ptr[0].magic
+
+    @magic.setter
+    def magic(self, val):
+        if self._readonly:
+            raise ValueError("This DevComm instance is read-only")
+        self._ptr[0].magic = val
+
+    @property
+    def version(self):
+        """int: """
+        return self._ptr[0].version
+
+    @version.setter
+    def version(self, val):
+        if self._readonly:
+            raise ValueError("This DevComm instance is read-only")
+        self._ptr[0].version = val
+
+    @property
+    def rank(self):
+        """int: """
+        return self._ptr[0].rank
+
+    @rank.setter
+    def rank(self, val):
+        if self._readonly:
+            raise ValueError("This DevComm instance is read-only")
+        self._ptr[0].rank = val
+
+    @property
+    def n_ranks(self):
+        """int: """
+        return self._ptr[0].nRanks
+
+    @n_ranks.setter
+    def n_ranks(self, val):
+        if self._readonly:
+            raise ValueError("This DevComm instance is read-only")
+        self._ptr[0].nRanks = val
+
+    @property
+    def n_ranks_rcp32(self):
+        """int: """
+        return self._ptr[0].nRanks_rcp32
+
+    @n_ranks_rcp32.setter
+    def n_ranks_rcp32(self, val):
+        if self._readonly:
+            raise ValueError("This DevComm instance is read-only")
+        self._ptr[0].nRanks_rcp32 = val
+
+    @property
+    def lsa_rank(self):
+        """int: """
+        return self._ptr[0].lsaRank
+
+    @lsa_rank.setter
+    def lsa_rank(self, val):
+        if self._readonly:
+            raise ValueError("This DevComm instance is read-only")
+        self._ptr[0].lsaRank = val
+
+    @property
+    def lsa_size(self):
+        """int: """
+        return self._ptr[0].lsaSize
+
+    @lsa_size.setter
+    def lsa_size(self, val):
+        if self._readonly:
+            raise ValueError("This DevComm instance is read-only")
+        self._ptr[0].lsaSize = val
+
+    @property
+    def lsa_size_rcp32(self):
+        """int: """
+        return self._ptr[0].lsaSize_rcp32
+
+    @lsa_size_rcp32.setter
+    def lsa_size_rcp32(self, val):
+        if self._readonly:
+            raise ValueError("This DevComm instance is read-only")
+        self._ptr[0].lsaSize_rcp32 = val
+
+    @property
+    def window_table(self):
+        """int: """
+        return <intptr_t>(self._ptr[0].windowTable)
+
+    @window_table.setter
+    def window_table(self, val):
+        if self._readonly:
+            raise ValueError("This DevComm instance is read-only")
+        self._ptr[0].windowTable = <ncclDevCommWindowTable_t><intptr_t>val
+
+    @property
+    def resource_window(self):
+        """int: """
+        return <intptr_t>(self._ptr[0].resourceWindow)
+
+    @resource_window.setter
+    def resource_window(self, val):
+        if self._readonly:
+            raise ValueError("This DevComm instance is read-only")
+        self._ptr[0].resourceWindow = <ncclWindow_t><intptr_t>val
+
+    @property
+    def gin_connection_count(self):
+        """int: """
+        return self._ptr[0].ginConnectionCount
+
+    @gin_connection_count.setter
+    def gin_connection_count(self, val):
+        if self._readonly:
+            raise ValueError("This DevComm instance is read-only")
+        self._ptr[0].ginConnectionCount = val
+
+    @property
+    def backend_index(self):
+        """int: """
+        return self._ptr[0].backendIndex
+
+    @backend_index.setter
+    def backend_index(self, val):
+        if self._readonly:
+            raise ValueError("This DevComm instance is read-only")
+        self._ptr[0].backendIndex = val
+
+    @property
+    def gin_net_device_types(self):
+        """~_numpy.uint8: (array of length 4)."""
+        cdef _cyb_view.array arr = _cyb_view.array(shape=(4,), itemsize=sizeof(uint8_t), format="B", mode="c", allocate_buffer=False)
+        arr.data = <char *>(&(self._ptr[0].ginNetDeviceTypes))
+        return _numpy.asarray(arr)
+
+    @gin_net_device_types.setter
+    def gin_net_device_types(self, val):
+        if self._readonly:
+            raise ValueError("This DevComm instance is read-only")
+        if len(val) != 4:
+            raise ValueError(f"Expected length { 4 } for field gin_net_device_types, got {len(val)}")
+        cdef _cyb_view.array arr = _cyb_view.array(shape=(4,), itemsize=sizeof(uint8_t), format="B", mode="c")
+        arr[:] = _numpy.asarray(val, dtype=_numpy.uint8)
+        _cyb_memcpy(<void *>(&(self._ptr[0].ginNetDeviceTypes)), <void *>(arr.data), sizeof(uint8_t) * len(val))
+
+    @property
+    def gin_handles(self):
+        """~_numpy.int64: (array of length 4)."""
+        cdef _cyb_view.array arr = _cyb_view.array(shape=(4,), itemsize=sizeof(intptr_t), format="q", mode="c", allocate_buffer=False)
+        arr.data = <char *>(&(self._ptr[0].ginHandles))
+        return _numpy.asarray(arr)
+
+    @gin_handles.setter
+    def gin_handles(self, val):
+        if self._readonly:
+            raise ValueError("This DevComm instance is read-only")
+        if len(val) != 4:
+            raise ValueError(f"Expected length { 4 } for field gin_handles, got {len(val)}")
+        cdef _cyb_view.array arr = _cyb_view.array(shape=(4,), itemsize=sizeof(intptr_t), format="q", mode="c")
+        arr[:] = _numpy.asarray(val, dtype=_numpy.intp)
+        _cyb_memcpy(<void *>(&(self._ptr[0].ginHandles)), <void *>(arr.data), sizeof(intptr_t) * len(val))
+
+    @property
+    def gin_signal_count(self):
+        """int: """
+        return self._ptr[0].ginSignalCount
+
+    @gin_signal_count.setter
+    def gin_signal_count(self, val):
+        if self._readonly:
+            raise ValueError("This DevComm instance is read-only")
+        self._ptr[0].ginSignalCount = val
+
+    @property
+    def gin_counter_count(self):
+        """int: """
+        return self._ptr[0].ginCounterCount
+
+    @gin_counter_count.setter
+    def gin_counter_count(self, val):
+        if self._readonly:
+            raise ValueError("This DevComm instance is read-only")
+        self._ptr[0].ginCounterCount = val
+
+    @property
+    def gin_signal_shadows(self):
+        """int: """
+        return <intptr_t>(self._ptr[0].ginSignalShadows)
+
+    @gin_signal_shadows.setter
+    def gin_signal_shadows(self, val):
+        if self._readonly:
+            raise ValueError("This DevComm instance is read-only")
+        self._ptr[0].ginSignalShadows = <uint64_t*><intptr_t>val
+
+    @property
+    def gin_context_count(self):
+        """int: """
+        return self._ptr[0].ginContextCount
+
+    @gin_context_count.setter
+    def gin_context_count(self, val):
+        if self._readonly:
+            raise ValueError("This DevComm instance is read-only")
+        self._ptr[0].ginContextCount = val
+
+    @property
+    def gin_connection_stride(self):
+        """int: """
+        return self._ptr[0].ginConnectionStride
+
+    @gin_connection_stride.setter
+    def gin_connection_stride(self, val):
+        if self._readonly:
+            raise ValueError("This DevComm instance is read-only")
+        self._ptr[0].ginConnectionStride = val
+
+    @property
+    def gin_context_stride(self):
+        """int: """
+        return self._ptr[0].ginContextStride
+
+    @gin_context_stride.setter
+    def gin_context_stride(self, val):
+        if self._readonly:
+            raise ValueError("This DevComm instance is read-only")
+        self._ptr[0].ginContextStride = val
+
+    @property
+    def gin_strong_legacy_signals(self):
+        """: """
+        return <bint>(self._ptr[0].ginStrongLegacySignals)
+
+    @gin_strong_legacy_signals.setter
+    def gin_strong_legacy_signals(self, val):
+        if self._readonly:
+            raise ValueError("This DevComm instance is read-only")
+        self._ptr[0].ginStrongLegacySignals = <_cyb_bool><bint>val
+
+    @property
+    def abort_flag(self):
+        """int: """
+        return <intptr_t>(self._ptr[0].abortFlag)
+
+    @abort_flag.setter
+    def abort_flag(self, val):
+        if self._readonly:
+            raise ValueError("This DevComm instance is read-only")
+        self._ptr[0].abortFlag = <uint32_t*><intptr_t>val
+
+    @property
+    def gin_connection_stride_rcp32(self):
+        """int: """
+        return self._ptr[0].ginConnectionStride_rcp32
+
+    @gin_connection_stride_rcp32.setter
+    def gin_connection_stride_rcp32(self, val):
+        if self._readonly:
+            raise ValueError("This DevComm instance is read-only")
+        self._ptr[0].ginConnectionStride_rcp32 = val
+
+    @property
+    def cft_rank(self):
+        """int: """
+        return self._ptr[0].cftRank
+
+    @cft_rank.setter
+    def cft_rank(self, val):
+        if self._readonly:
+            raise ValueError("This DevComm instance is read-only")
+        self._ptr[0].cftRank = val
+
+    @property
+    def cft_size(self):
+        """int: """
+        return self._ptr[0].cftSize
+
+    @cft_size.setter
+    def cft_size(self, val):
+        if self._readonly:
+            raise ValueError("This DevComm instance is read-only")
+        self._ptr[0].cftSize = val
+
+    @property
+    def cft_multimem_rank(self):
+        """int: """
+        return self._ptr[0].cftMultimemRank
+
+    @cft_multimem_rank.setter
+    def cft_multimem_rank(self, val):
+        if self._readonly:
+            raise ValueError("This DevComm instance is read-only")
+        self._ptr[0].cftMultimemRank = val
+
+    @property
+    def cft_multimem_size(self):
+        """int: """
+        return self._ptr[0].cftMultimemSize
+
+    @cft_multimem_size.setter
+    def cft_multimem_size(self, val):
+        if self._readonly:
+            raise ValueError("This DevComm instance is read-only")
+        self._ptr[0].cftMultimemSize = val
+
+    @property
+    def cft_multimem_size_rcp32(self):
+        """int: """
+        return self._ptr[0].cftMultimemSize_rcp32
+
+    @cft_multimem_size_rcp32.setter
+    def cft_multimem_size_rcp32(self, val):
+        if self._readonly:
+            raise ValueError("This DevComm instance is read-only")
+        self._ptr[0].cftMultimemSize_rcp32 = val
+
+    @property
+    def uc_le_id(self):
+        """int: """
+        return <uint32_t>(self._ptr[0].ucLeId)
+
+    @uc_le_id.setter
+    def uc_le_id(self, val):
+        if self._readonly:
+            raise ValueError("This DevComm instance is read-only")
+        self._ptr[0].ucLeId = <ncclCftLeId><uint32_t>val
+
+    @property
+    def mc_le_id(self):
+        """int: """
+        return <uint32_t>(self._ptr[0].mcLeId)
+
+    @mc_le_id.setter
+    def mc_le_id(self, val):
+        if self._readonly:
+            raise ValueError("This DevComm instance is read-only")
+        self._ptr[0].mcLeId = <ncclCftLeId><uint32_t>val
+
+    @property
+    def async_error(self):
+        """int: """
+        return <intptr_t>(self._ptr[0].asyncError)
+
+    @async_error.setter
+    def async_error(self, val):
+        if self._readonly:
+            raise ValueError("This DevComm instance is read-only")
+        self._ptr[0].asyncError = <ncclDevAsyncError*><intptr_t>val
+
+    @staticmethod
+    def from_buffer(buffer):
+        """Create an DevComm instance with the memory from the given buffer."""
+        return _cyb_from_buffer(buffer, sizeof(ncclDevComm_t), DevComm)
+
+    @staticmethod
+    def from_data(data):
+        """Create an DevComm instance wrapping the given NumPy array.
+
+        Args:
+            data (_numpy.ndarray): a single-element array of dtype `dev_comm_dtype` holding the data.
+        """
+        return _cyb_from_data(data, "dev_comm_dtype", dev_comm_dtype, DevComm)
+
+    @staticmethod
+    def from_ptr(intptr_t ptr, bint readonly=False, object owner=None):
+        """Create an DevComm instance wrapping the given pointer.
+
+        Args:
+            ptr (intptr_t): pointer address as Python :class:`int` to the data.
+            owner (object): The Python object that owns the pointer. If not provided, data will be copied.
+            readonly (bool): whether the data is read-only (to the user). default is `False`.
+        """
+        if ptr == 0:
+            raise ValueError("ptr must not be null (0)")
+        cdef DevComm obj = DevComm.__new__(DevComm)
+        if owner is None:
+            _cyb_memcpy(<void*>&obj._data, <void*>ptr, sizeof(ncclDevComm_t))
+            obj._ptr = &obj._data
+            obj._owner = None
+        else:
+            obj._ptr = <ncclDevComm_t *>ptr
             obj._owner = owner
         obj._readonly = readonly
         return obj

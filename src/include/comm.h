@@ -995,10 +995,10 @@ inline ncclResult_t ncclCommPollCallbacks(struct ncclComm* comm, bool waitSome) 
 }
 
 inline int ncclCommNMaxChannels(struct ncclComm* comm, int isCollNet, int isNvls) {
-  if (isCollNet && isNvls) return std::min(comm->nChannels, comm->nvlsChannels);
-  if (isCollNet /* &&!isNvls */) return comm->nChannels;
-  if (/* !isCollNet&& */ isNvls) return comm->nvlsChannels;
-  return comm->nChannels; /* !isCollNet && !isNvls */
+  if (isNvls) {
+    return isCollNet ? std::min(comm->nChannels, comm->nvlsChannels) : comm->nvlsChannels;
+  }
+  return comm->nChannels; // CollNet-only and plain both use nChannels
 }
 
 inline ncclResult_t ncclCommPollEventCallbacks(struct ncclComm* comm, bool waitSome) {

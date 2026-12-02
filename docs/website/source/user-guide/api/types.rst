@@ -571,8 +571,9 @@ ncclCollConfig_t
   (OR), and ``^`` (NOT); parentheses are not supported. For example,
   ``tree,ring`` permits either family, ``ring + ^RING_LL128`` permits Ring except
   LL128, and ``^symk`` excludes symmetric kernels. For AllGather, ``CE``
-  permits UC or MC Copy Engine selection, ``CE_UC`` and ``CE_MC`` restrict it
-  to one method, and ``^CE`` excludes Copy Engine methods. These filters retain
+  permits all eligible Copy Engine methods. ``CE_UC`` and ``CE_MC`` select local
+  methods. ``CE_HIER`` permits Direct, Pipe, and Ring hierarchical methods.
+  ``^CE`` excludes all Copy Engine methods. These filters retain
   the existing hardware, registration, and CUDA API eligibility requirements.
 
   The selectable built-in names and the collectives for which they are valid are:
@@ -586,7 +587,8 @@ ncclCollConfig_t
     ``COLLNET_DIRECT_SIMPLE``, ``NVLS_SIMPLE``, ``PAT_SIMPLE``, ``SYMK_LL``,
     ``SYMK_LLMC``, ``SYMK_TmaST``, ``SYMK_ST``, ``SYMK_TmaSTMC``,
     ``SYMK_STMC``, ``SYMK_RailRing_LsaSTMC``, ``SYMK_RailA2A_Cft``,
-    ``CE_UC``, and ``CE_MC``.
+    ``CE_UC``, ``CE_MC``,
+    ``CE_HIER_DIRECT``, ``CE_HIER_PIPE``, and ``CE_HIER_RING``.
   * ReduceScatter: ``RING_LL``, ``RING_LL128``, ``RING_SIMPLE``,
     ``COLLNET_DIRECT_SIMPLE``, ``NVLS_SIMPLE``, ``PAT_SIMPLE``, ``SYMK_LL``,
     ``SYMK_TmaLD``, ``SYMK_LD``, ``SYMK_LDMC``, ``SYMK_RailA2A_LsaLD``, and

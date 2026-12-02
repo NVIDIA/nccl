@@ -12,6 +12,7 @@
 #include "nccl_common.h"
 #include "bitops.h"
 #include "profiler_event.h"
+#include <cstddef>
 
 // Memory operations per rank for different synchronization protocols
 #define NCCL_CE_SYNC_OPS_PER_RANK_MC 2
@@ -22,7 +23,16 @@ enum ncclCeMethodId {
   ncclCeMethodId_AllGather_UC,
   ncclCeMethodId_AllGather_MC,
   ncclCeMethodId_Coll_P2P_UC,
-  ncclCeMethodId_Count // Number of concrete methods; also means no CE method in tuning results.
+  ncclCeMethodId_AllGather_HierDirect,
+  ncclCeMethodId_AllGather_HierPipe,
+  ncclCeMethodId_AllGather_HierRing,
+  ncclCeMethodId_Count
+};
+
+struct ncclHierCeChunkConfig {
+  size_t count;   // Uniform chunks before geometric splitting.
+  int tailSplits; // Extra levels in the final Pipe context wave.
+  size_t roundChunks;
 };
 
 struct ncclCeColl {
@@ -42,9 +52,15 @@ struct ncclCeInitTask {
   struct ncclComm* comm;
 };
 
+struct ncclHierCeCopyModes {
+  bool selfMc;
+  bool remoteMc;
+};
+
 struct alignas(16) ncclCeCollArgs {
   ncclFunc_t func;
   int method; // Selected CE method; Auto defers legacy UC/MC selection.
+  ncclHierCeCopyModes hierCeCopy;
   int rootRank;
   ncclDataType_t datatype;
   size_t nElts;
@@ -109,6 +125,10 @@ ncclResult_t scheduleCeCollTaskToPlan(struct ncclComm* comm, struct ncclKernelPl
 
 ncclResult_t ncclCeAllGather(struct ncclComm* comm, struct ncclCeCollArgs* args, cudaStream_t stream);
 
+int ncclHierCeAllGatherNumCtx(struct ncclComm* comm, size_t perRankBytes, bool captured, ncclCeMethodId method);
+
+ncclHierCeChunkConfig ncclHierCeAllGatherChunkConfig(size_t perRankBytes, int numCtx, ncclCeMethodId method);
+
 ncclResult_t ncclCeAllGatherUseMulticast(struct ncclComm* comm, size_t perRankBytes, int captured, int inPlace,
                                          bool* multicast);
 
@@ -117,8 +137,6 @@ ncclResult_t ncclCeScatter(struct ncclComm* comm, struct ncclCeCollArgs* args, c
 ncclResult_t ncclCeGather(struct ncclComm* comm, struct ncclCeCollArgs* args, cudaStream_t stream);
 
 ncclResult_t ncclCeAlltoAll(struct ncclComm* comm, struct ncclCeCollArgs* args, cudaStream_t stream);
-
-ncclResult_t ncclHierCeAllGather(struct ncclComm* comm, struct ncclKernelPlan* plan, cudaStream_t stream);
 
 ncclResult_t ncclHierCeAlltoAll(struct ncclComm* comm, struct ncclKernelPlan* plan, cudaStream_t stream);
 #endif /* NCCL_CE_COLL_H_ */

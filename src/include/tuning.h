@@ -70,7 +70,8 @@ static_assert(NCCL_TUNING_COUNT <= ncclTuningMask::Len, "Tuning masks cannot rep
    /*.nWarps =*/NCCL_TUNING_ENTRY_INIT_VALUE, \
    /*.minChunkPayloadBytes =*/NCCL_TUNING_ENTRY_INIT_VALUE, \
    /*.chunkSizeBytes =*/0, \
-   /*.forced =*/0}
+   /*.forced =*/0, \
+   /*.hierCeCopy =*/(ncclHierCeCopyModes{/*.selfMc =*/false, /*.remoteMc =*/false})}
 
 struct ncclTuningResult_t {
   int id;
@@ -87,6 +88,7 @@ struct ncclTuningResult_t {
   int minChunkPayloadBytes;
   int chunkSizeBytes; // Per-operation symmetric GIN payload chunk; 0 when unused.
   int forced;
+  ncclHierCeCopyModes hierCeCopy;
 };
 
 struct ncclTuningInput_t {

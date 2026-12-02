@@ -9,9 +9,15 @@
 #include "tuning.h"
 #include "cost_model.h"
 #include "platforms/platforms.h"
+#include "platforms/blackwell.h"
 #include "comm.h"
 #include "cudawrap.h"
 #include <stdarg.h>
+
+const ncclHierCeCalibration& ncclTuningHierCeCalibrationForComm(const struct ncclComm* /*comm*/) {
+  // Use the Blackwell fit as the default until another platform supplies a calibration.
+  return ncclBlackwellHierCeCalibration;
+}
 
 // Parse a map of prefixes to a list of elements. The first prefix is
 // optional and, if not present, the list of elements will be applied
@@ -311,6 +317,9 @@ Enable order: Broadcast, Reduce, AllGather, ReduceScatter, AllReduce, AlltoAll
   {nullptr, ncclTuningCeModelSim, nullptr, {0, 0, 1, 0, 0}, {}}, // CE AllGather Unicast
   {nullptr, ncclTuningCeModelSim, nullptr, {0, 0, 1, 0, 0}, {}}, // CE AllGather Multicast
   {nullptr, nullptr, nullptr, {0}, {}},             // CE Coll P2P Unicast
+  {nullptr, ncclTuningCeModelSim, nullptr, {0, 0, 1, 0, 0}, {}}, // CE AllGather Hierarchical Direct
+  {nullptr, ncclTuningCeModelSim, nullptr, {0, 0, 1, 0, 0}, {}}, // CE AllGather Hierarchical Pipe
+  {nullptr, ncclTuningCeModelSim, nullptr, {0, 0, 1, 0, 0}, {}}, // CE AllGather Hierarchical Ring
 };
 static_assert(sizeof(modelMap) / sizeof(modelMap[0]) == NCCL_TUNING_COUNT,
               "The model table must cover every tuning entry");

@@ -10,8 +10,9 @@
 #include "ce_allgather_schedule.h"
 #include "tuning.h"
 #include "cost_model.h"
-#include "cudawrap.h"
 #include <cstring>
+#include <cmath>
+#include <algorithm>
 
 // Fallback: latency floor plus transfer time for architectures/APIs without a detailed fit.
 // Blackwell uses the B200 floors until its detailed model is enabled.
@@ -188,27 +189,168 @@ static double ncclCeAllGatherTimeUs(struct ncclComm* comm, size_t perRankBytes, 
          (inPlace ? 0 : perRankBytes / (1000 * algo.selfBandwidthGBps));
 }
 
+int64_t ncclParamCeBatchCaptureEnable();
+
+static ncclHierCeEstimate ncclHierCeAllGatherEstimate(struct ncclComm* comm, ncclCeMethodId method, size_t bytes,
+                                                      bool inPlace, bool captured) {
+  bool batch = ncclCeMemcpyBatchSupported(comm->minDriverVersion, captured, /*legacyStream=*/false) &&
+               (!captured || ncclParamCeBatchCaptureEnable());
+  int ctx = ncclHierCeAllGatherNumCtx(comm, bytes, captured, method);
+  ncclHierCeModelInput input = {ncclTuningHierCeCalibrationForComm(comm),
+                                comm->nNodes,
+                                comm->maxLocalRanks,
+                                bytes,
+                                ctx,
+                                ncclHierCeAllGatherChunkConfig(bytes, ctx, method),
+                                ncclTuningGetGinBw(comm) / 1.e9,
+                                ncclTuningGetLsaBw(comm) / 1.e9,
+                                captured,
+                                inPlace,
+                                batch,
+                                comm->symkState.hasLsaMultimem};
+  ncclHierCeEstimate estimate = ncclTuningHierCeModelTime(input, method);
+  if (comm->rank == 0) {
+    TRACE(NCCL_TUNING,
+          "Hierarchical CE model: rail %d %.2f us, ctx %d batch %d self %s remote %s, "
+          "net %.2f local %.2f GB/s, nodes %d ranks/node %d",
+          method - ncclCeMethodId_AllGather_HierDirect, estimate.timeUs, ctx, batch, estimate.copy.selfMc ? "MC" : "UC",
+          estimate.copy.remoteMc ? "MC" : "UC", input.netBw, input.nvlinkBw, input.nNodes, input.localRanks);
+  }
+  return estimate;
+}
+
 ncclResult_t ncclTuningCeModelSim(struct ncclTuningInput_t* const input, struct ncclTuningResult_t* const result,
                                   struct ncclTuningModelState* /*internal*/) {
+  struct ncclComm* comm = input->comm;
   int method = result->id - NCCL_TUNING_CE_METHOD_ID_OFFSET;
-  bool multicast = method == ncclCeMethodId_AllGather_MC;
-  if ((method != ncclCeMethodId_AllGather_UC && method != ncclCeMethodId_AllGather_MC) ||
-      (multicast && !input->comm->symkState.hasLsaMultimem)) {
-    result->valid = 0;
-    return ncclSuccess;
-  }
-  int driverVersion;
-  NCCLCHECK(ncclCudaDriverVersion(&driverVersion));
-  size_t bytes = input->count * ncclTypeSize(input->datatype);
-  const ncclCeAllGatherConstants* constants = ncclCeAllGatherConstantsForComm(input->comm);
-  // Use a detailed fit when available; UC additionally needs the fitted batch API.
-  if (constants && (multicast || ncclCeMemcpyBatchSupported(driverVersion, input->captured, false))) {
-    result->timeUs = ncclCeAllGatherTimeUs(input->comm, bytes, input->captured, input->inPlace, method, *constants);
-  } else {
-    // Keep functional UC available on older CUDA versions using the fallback estimate.
-    result->timeUs = ncclCeAllGatherFallbackTimeUs(input->comm, multicast, input->comm->devrState.lsaTeamSize, bytes,
-                                                   input->captured, input->inPlace, driverVersion);
+  result->valid = 0;
+  result->timeUs = NCCL_TUNING_IGNORE;
+  if (input->func != ncclFuncAllGather) return ncclSuccess;
+
+  // A local fanout is a complete collective only when LSA spans the communicator.
+  bool local = ncclDevrIsOneLsaTeam(comm);
+  switch (method) {
+  case ncclCeMethodId_AllGather_UC:
+  case ncclCeMethodId_AllGather_MC:
+    {
+      bool multicast = method == ncclCeMethodId_AllGather_MC;
+      if (!local || (multicast && !comm->symkState.hasLsaMultimem)) return ncclSuccess;
+      const int driverVersion = comm->minDriverVersion;
+      size_t bytes = input->count * ncclTypeSize(input->datatype);
+      const ncclCeAllGatherConstants* constants = ncclCeAllGatherConstantsForComm(comm);
+      // The detailed UC fit assumes batched copies.
+      if (constants && (multicast || ncclCeMemcpyBatchSupported(driverVersion, input->captured, false))) {
+        result->timeUs = ncclCeAllGatherTimeUs(comm, bytes, input->captured, input->inPlace, method, *constants);
+      } else {
+        result->timeUs = ncclCeAllGatherFallbackTimeUs(comm, multicast, comm->devrState.lsaTeamSize, bytes,
+                                                       input->captured, input->inPlace, driverVersion);
+      }
+      break;
+    }
+  case ncclCeMethodId_AllGather_HierDirect:
+  case ncclCeMethodId_AllGather_HierPipe:
+  case ncclCeMethodId_AllGather_HierRing:
+    {
+      if (local || comm->nNodes < 2 || comm->rmaState.rmaProxyState.numIntCtx < 1) return ncclSuccess;
+      auto estimate =
+        ncclHierCeAllGatherEstimate(comm, (ncclCeMethodId)method, input->nBytes, input->inPlace, input->captured);
+      result->timeUs = estimate.timeUs;
+      result->hierCeCopy = estimate.copy;
+      break;
+    }
   }
   result->selectionTimeUs = result->timeUs;
+  result->valid = std::isfinite(result->timeUs) && result->timeUs > 0;
   return ncclSuccess;
+}
+
+struct ncclHierCeFanout {
+  double bytes;
+  size_t chunks;
+  size_t batches;
+};
+
+struct ncclHierCeWork {
+  double netBytes = 0;
+  double startupNetBytes = 0;
+  bool selfInStartup = false;
+  ncclHierCeFanout remoteBody = {};
+  ncclHierCeFanout remoteTail = {};
+  double extraBatches = 0;
+  double netBwRatio = 1;
+  size_t extraTailCopies = 0;
+};
+
+static double ncclHierCeLocalTime(const ncclHierCeModelInput& in, ncclHierCeFanout work, bool mc, bool inPlace) {
+  if (!work.chunks) return 0;
+  double payloadUs = in.calibration.payloadScale * work.bytes / (1000 * in.nvlinkBw);
+  if (mc) return in.localRanks * payloadUs;
+  int peers = in.localRanks - 1;
+  if (peers == 0 && inPlace) return 0;
+  double submissions = in.batch ? work.batches : work.chunks * (peers - int(inPlace));
+  double chunkUs = std::min(in.calibration.chunkScale * payloadUs / work.chunks, in.calibration.maxChunkUs);
+  double chunks = in.batch ? work.chunks : submissions;
+  return peers * payloadUs + in.calibration.submitUs * submissions + chunkUs * chunks;
+}
+
+// ==================== Common time model ====================
+static ncclHierCeEstimate ncclHierCeEstimateTime(const ncclHierCeModelInput& in, const ncclHierCeWork& work,
+                                                 const ncclHierCeTimeParams& p) {
+  double netBw = 1000 * in.netBw * work.netBwRatio / (1 + in.calibration.ctxPenalty / in.numCtx);
+  double overhead =
+    p.base + p.perBatch * work.extraBatches + p.perTailCopy * work.extraTailCopies + p.perNode * (in.nNodes - 2);
+  ncclHierCeEstimate best = {INFINITY, {}};
+  for (int selfMc = in.multicast; selfMc >= 0; --selfMc) {
+    double self = ncclHierCeLocalTime(in, {double(in.perRankBytes), 1, 1}, selfMc, in.inPlace);
+    for (int remoteMc = in.multicast; remoteMc >= 0; --remoteMc) {
+      double pipelineStartupUs = work.startupNetBytes / netBw + (work.selfInStartup ? self : 0);
+      double localBody = ncclHierCeLocalTime(in, work.remoteBody, remoteMc, true) + (work.selfInStartup ? 0 : self);
+      double tail = ncclHierCeLocalTime(in, work.remoteTail, remoteMc, true);
+      double timeUs = overhead + pipelineStartupUs + std::max(work.netBytes / netBw, localBody) + tail;
+      if (timeUs < best.timeUs) best = {timeUs, {bool(selfMc), bool(remoteMc)}};
+    }
+  }
+  return best;
+}
+
+ncclHierCeEstimate ncclTuningHierCeModelTime(const ncclHierCeModelInput& in, ncclCeMethodId method) {
+  const ncclHierCeTimeParams& p = in.calibration.overhead[in.captured][method - ncclCeMethodId_AllGather_HierDirect];
+  size_t peers = in.nNodes - 1, m = in.chunks.count, ctx = in.numCtx;
+  double b = in.perRankBytes;
+  ncclHierCeWork work;
+  work.netBytes = peers * b;
+
+  if (method == ncclCeMethodId_AllGather_HierDirect) {
+    // ==================== Direct ====================
+    size_t wave = 1 + (m - 1) % ctx;
+    size_t tail = (peers - 1) * m + wave, body = m - wave;
+    work.remoteTail = {(peers - 1) * b + wave * (b / m), tail, tail};
+    work.remoteBody = {body * (b / m), body, body};
+    work.extraBatches = DIVUP(peers * (m - 1), ctx);
+  } else if (method == ncclCeMethodId_AllGather_HierPipe) {
+    // ==================== Pipe ====================
+    size_t wave = 1 + (m - 1) % ctx;
+    double chunk = b / m;
+    int splits = in.chunks.tailSplits;
+    chunk = std::ldexp(chunk, -splits);
+    work.extraTailCopies = ctx * splits;
+    work.remoteTail = {wave * chunk, wave, 1};
+    work.remoteBody = {peers * b - work.remoteTail.bytes, peers * m + work.extraTailCopies - wave,
+                       peers * DIVUP(m, ctx) + splits - 1};
+    work.extraBatches = peers * ((in.captured ? m : DIVUP(m, ctx)) - 1);
+    double neighbors = peers - 1;
+    constexpr double desynchronizedBwRatio = 0.5;
+    double pressure = in.calibration.pipeIncast * neighbors * neighbors * neighbors / ctx;
+    work.netBwRatio = desynchronizedBwRatio + (1 - desynchronizedBwRatio) / (1 + pressure);
+  } else {
+    // ==================== Ring ====================
+    work.selfInStartup = true;
+    work.startupNetBytes = b;
+    work.netBytes = (peers - 1) * b;
+    size_t chunks = in.chunks.roundChunks;
+    work.remoteBody = {work.netBytes, (peers - 1) * chunks, peers - 1};
+    work.remoteTail = {b, chunks, 1};
+    work.extraBatches = peers * (DIVUP(m, ctx) - 1);
+  }
+  return ncclHierCeEstimateTime(in, work, p);
 }

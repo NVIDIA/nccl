@@ -52,4 +52,20 @@ inline struct ncclCeMcCopyPlan ncclCeAllGatherMcCopyPlan(const struct ncclComm* 
   return {perRankBytes, start, 1 + size_t(start != 0)};
 }
 
+void ncclLogHierCeAllGatherLaunch(const ncclComm* comm, const ncclCeCollArgs* args, bool captured);
+
+struct ncclCeSchedStreamPlan;
+// Stream-plan overloads in ce_sched.cc attach captured descriptors to the graph's reclaim token.
+ncclResult_t ncclRailSync(struct ncclComm* comm, struct ncclRmaProxyCtx* rmaProxyCtx,
+                          struct ncclCeSchedStreamPlan* streamPlan, int ctx, cudaStream_t stream);
+ncclResult_t ncclRmaProxyPutGroupBuildDesc(struct ncclComm* comm, struct ncclRmaProxyCtx* rmaProxyCtx,
+                                           struct ncclCeSchedStreamPlan* streamPlan, int nOps,
+                                           struct ncclRmaPutSignalOp** ops, int ctx, struct ncclRmaProxyDesc* desc);
+ncclResult_t ncclProxyBuildWaitPeersRing(struct ncclComm* comm, struct ncclRmaProxyCtx* rmaProxyCtx,
+                                         struct ncclCeSchedStreamPlan* streamPlan, int npeers, const int* peersIn,
+                                         const int* nsignalsIn, struct ncclRmaProxyDesc** waitDescOut);
+
+ncclResult_t ncclHierCeAllGatherPipe(ncclComm* comm, ncclCeCollArgs* args, cudaStream_t stream,
+                                     ncclCeSchedStreamPlan* plan, bool captured);
+
 #endif // NCCL_CE_ALLGATHER_SCHEDULE_H_

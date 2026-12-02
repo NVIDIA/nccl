@@ -113,6 +113,48 @@ ncclResult_t ncclTuningPipelineNvlsTreeModelInit(struct ncclComm* comm, int id, 
 ncclResult_t ncclTuningPipelineModelSim(struct ncclTuningInput_t* const inputs, struct ncclTuningResult_t* const tuning,
                                         struct ncclTuningModelState* internal);
 
+// Hierarchical CE model
+struct ncclHierCeTimeParams {
+  double base;
+  double perNode;
+  double perBatch;
+  double perTailCopy;
+};
+
+struct ncclHierCeCalibration {
+  ncclHierCeTimeParams overhead[2][3]; // [capture][Direct, Pipe, Ring], in microseconds
+  double payloadScale;
+  double chunkScale;
+  double maxChunkUs;
+  double submitUs;
+  double ctxPenalty;
+  double pipeIncast;
+};
+
+const ncclHierCeCalibration& ncclTuningHierCeCalibrationForComm(const struct ncclComm* comm);
+
+struct ncclHierCeModelInput {
+  const ncclHierCeCalibration& calibration;
+  int nNodes;
+  int localRanks;
+  size_t perRankBytes;
+  int numCtx;
+  ncclHierCeChunkConfig chunks;
+  double netBw;     // GB/s per rail, shared by contexts and ring directions
+  double nvlinkBw;  // GB/s per GPU, before the local-rank fanout factor
+  bool captured;
+  bool inPlace = false;
+  bool batch = true;
+  bool multicast = true;
+};
+
+struct ncclHierCeEstimate {
+  double timeUs;
+  ncclHierCeCopyModes copy;
+};
+
+ncclHierCeEstimate ncclTuningHierCeModelTime(const ncclHierCeModelInput& input, ncclCeMethodId method);
+
 // Tuning general
 int ncclTuningGetNsteps(int coll, int nRanks);
 int ncclTuningGetCompCapIndex(struct ncclComm* comm);

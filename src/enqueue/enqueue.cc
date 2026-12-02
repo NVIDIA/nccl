@@ -2888,7 +2888,8 @@ static ncclResult_t collTaskAppend(struct ncclComm* comm, struct ncclInfo* info,
 }
 
 static ncclResult_t ceCollTaskAppend(struct ncclComm* comm, struct ncclInfo* info, struct ncclDevrWindow* sendWin,
-                                     struct ncclDevrWindow* recvWin, struct ncclDevRedOpFull opDev, int method) {
+                                     struct ncclDevrWindow* recvWin, struct ncclDevRedOpFull opDev,
+                                     const ncclTuningResult_t& tuning) {
   ncclResult_t ret = ncclSuccess;
   struct ncclKernelPlanner* planner = &comm->planner;
   struct ncclCeInitTask* ceTask = nullptr;
@@ -2948,7 +2949,8 @@ static ncclResult_t ceCollTaskAppend(struct ncclComm* comm, struct ncclInfo* inf
   t->apiEventHandle = ncclProfilerApiState.collApiEventHandle;
   t->sendWin = sendWin;
   t->recvWin = recvWin;
-  t->ceMethodId = method;
+  t->ceMethodId = tuning.ceMethodId;
+  t->hierCeCopy = tuning.hierCeCopy;
 
   ncclIntruQueueEnqueue(&planner->collCeTaskQueue, t);
   ncclProfilerStopCollApiEvent();
@@ -3464,10 +3466,8 @@ static bool ncclInfoHasLaunchCompletionEvent(const struct ncclInfo* info) {
 // Legacy enqueue chooses CE before task sorting; later SM scheduling can still batch the remaining tasks.
 static ncclResult_t legacyAllGatherCeMethod(struct ncclComm* comm, struct ncclInfo* info, struct ncclDevRedOpFull opDev,
                                             struct ncclDevrWindow* sendWin, struct ncclDevrWindow* recvWin,
-                                            ncclSymRegType_t winRegType, bool captured, int* method) {
-  *method = ncclCeMethodId_Count;
+                                            ncclSymRegType_t winRegType, bool captured, ncclTuningResult_t* result) {
   struct ncclTuningInput_t input = {};
-  struct ncclTuningResult_t result = NCCL_TUNING_RESULT_INIT;
   struct ncclTaskColl task = {};
   task.func = info->coll;
   task.opHost = info->op;
@@ -3502,9 +3502,7 @@ static ncclResult_t legacyAllGatherCeMethod(struct ncclComm* comm, struct ncclIn
   input.nvlsSupport = ncclNvlsTransportEnabled(comm);
   NCCLCHECK(ncclGetCollNetSupport(comm, &task, &input.collNetSupport));
   NCCLCHECK(ncclGetRegBuff(comm, &task, &input.regBuff));
-  NCCLCHECK(ncclTuningCompute(&input, &result));
-  *method = result.ceMethodId;
-  return ncclSuccess;
+  return ncclTuningCompute(&input, result);
 }
 
 static void ncclRecordCollConfigLaunchCompletionEvent(struct ncclComm* comm) {
@@ -3582,19 +3580,21 @@ static ncclResult_t taskAppend(struct ncclComm* comm, struct ncclInfo* info) {
       bool envOverridden = ncclGetEnvCtaPolicy() != NCCL_CONFIG_UNDEF_INT;
       info->collConfig.CTAPolicy = ncclCollConfigResolveCTAPolicy(perCall, comm->config.CTAPolicy, envOverridden);
       // Use the same selector for default and ZERO AllGather so both honor per-call algorithm masks.
-      int ceMethod = ncclCeMethodId_Count;
-      if (ceAvailable && info->coll == ncclFuncAllGather &&
+      ncclTuningResult_t ceTuning = NCCL_TUNING_RESULT_INIT;
+      bool tuneHierAg = hierCeAvailable && ((info->collConfig.CTAPolicy & NCCL_CTA_POLICY_ZERO) || algMask);
+      if ((ceAvailable || tuneHierAg) && info->coll == ncclFuncAllGather &&
           !comm->tuningContext.forced[ncclTuningFuncIndex(info->coll)]) {
         struct ncclCudaGraph graph;
         NCCLCHECK(ncclCudaGetCapturingGraph(&graph, info->stream, comm->config.graphUsageMode));
         NCCLCHECK(legacyAllGatherCeMethod(comm, info, opDev, sendWin, recvWin, winRegType, ncclCudaGraphValid(graph),
-                                          &ceMethod));
+                                          &ceTuning));
       }
-      if (ceMethod != ncclCeMethodId_Count) {
-        NCCLCHECK(ceCollTaskAppend(comm, info, sendWin, recvWin, opDev, ceMethod));
-      } else if ((info->collConfig.CTAPolicy & NCCL_CTA_POLICY_ZERO) &&
-                 ((ceAvailable && info->coll != ncclFuncAllGather) || (!ceAvailable && hierCeAvailable))) {
-        NCCLCHECK(ceCollTaskAppend(comm, info, sendWin, recvWin, opDev, ncclCeMethodId_Auto));
+      if (ceTuning.ceMethodId != ncclCeMethodId_Count) {
+        NCCLCHECK(ceCollTaskAppend(comm, info, sendWin, recvWin, opDev, ceTuning));
+      } else if (info->coll != ncclFuncAllGather && (info->collConfig.CTAPolicy & NCCL_CTA_POLICY_ZERO) &&
+                 (ceAvailable || hierCeAvailable)) {
+        ceTuning.ceMethodId = ncclCeMethodId_Auto;
+        NCCLCHECK(ceCollTaskAppend(comm, info, sendWin, recvWin, opDev, ceTuning));
       }
       // Append kernel-based collective
       else {

@@ -241,6 +241,7 @@ struct ncclTaskColl {
   struct ncclDevrWindow* sendWin;
   struct ncclDevrWindow* recvWin;
   int ceMethodId; // Selected CE method; Auto defers legacy UC/MC selection.
+  ncclHierCeCopyModes hierCeCopy;
   ncclSymRegType_t winRegType;
   void* sendMhandle;
   void* recvMhandle;

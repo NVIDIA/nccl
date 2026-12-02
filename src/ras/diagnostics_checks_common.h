@@ -14,6 +14,14 @@
 
 typedef ncclResult_t (*rasDiagnosticsFillLocalDataFn)(const struct rasDiagnosticsCommSnapshot* comm, void* checkData);
 
+// What a check's local data depends on: a collection emits one record per rank of each communicator of the process, one
+// per GPU or one per process, whatever communicators the GPU or process is in.
+enum rasDiagnosticsScope {
+  RAS_DIAG_SCOPE_COMM = 0,
+  RAS_DIAG_SCOPE_DEVICE,
+  RAS_DIAG_SCOPE_PROCESS,
+};
+
 // Severity tags, space-padded so message text aligns across severities.
 #define RAS_DIAG_TAG_OK "[OK]   "
 #define RAS_DIAG_TAG_INFO "[INFO] "
@@ -30,7 +38,8 @@ ncclResult_t rasDiagnosticsCollectCommSnapshots(const struct rasDiagnosticsConte
 void rasDiagnosticsFreeCommSnapshots(struct rasDiagnosticsCommSnapshot* snapshots, int nSnapshots);
 ncclResult_t rasDiagnosticsCollectLocalRecords(const struct rasDiagnosticsContext* ctx, size_t checkDataSize,
                                                rasDiagnosticsFillLocalDataFn fillCheckData,
-                                               struct rasDiagnosticsLocalData* data);
+                                               struct rasDiagnosticsLocalData* data,
+                                               rasDiagnosticsScope scope = RAS_DIAG_SCOPE_COMM);
 const struct rasDiagnosticsRankHeader* rasDiagnosticsRankHeaderFromRecord(const char* record);
 int rasDiagnosticsRankHeaderCompare(const void* p1, const void* p2);
 void rasDiagnosticsFormatRankSet(char* buf, size_t bufLen, const int* ranks, int nStored, int nTotal);

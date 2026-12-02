@@ -65,7 +65,9 @@ struct rasDiagnosticsCheck {
   rasDiagnosticsSummarizeFn summarize;
 };
 
-// First field of every per-check record. A check payload is a flat array of fixed-size records.
+// First field of every per-check record. A check payload is a flat array of fixed-size records. In a record of a check
+// about GPUs or processes (rasDiagnosticsScope), commId.hostHash and commId.pidHash identify the host and the GPU (by
+// bus id) or the process instead of the communicator; the rest gives the rank the record is named by.
 struct rasDiagnosticsRankHeader {
   struct rasCommId commId;
   int commRank;

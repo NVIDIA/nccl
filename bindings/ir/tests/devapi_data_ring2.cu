@@ -78,7 +78,7 @@ int main(int argc, char** argv) {
 
   for (int kernelNum=0; kernelNum < 100; kernelNum++) {
     void* args[] = {&dcomm, &hBuf, &kernelNum};
-    CU_CHECK(cuLaunchKernel(kernel, BlockPerRank, 1, 1, 512, 1, 1, 0, stream, args, NULL));
+    CU_CHECK(cuLaunchKernel(kernel, BlockPerRank, 1, 1, 256, 1, 1, 0, stream, args, NULL));
   }
   CU_CHECK(cuStreamSynchronize(stream));
 

@@ -10,15 +10,15 @@
 #		2. Add a host program devapi_<name>.cu in bindings/ir/tests. With -DUSE_IR it loads devapi_<name>_ir.cubin; with -DUSE_LTO_IR it loads devapi_<name>.ltoir.
 #		3. Add <name> to TESTS
 #
-# 	To run all tests:
+# 	To build all tests:
 #   	make src.build ir.build NCCL_EMIT_LLVM_IR=1 NCCL_EMIT_LTO_IR=1   	once, from the repo root to build libnccl_device.bc and libnccl_device.ltoir
 #   	make -C bindings/ir/tests            							build devapi_<name>_ir and devapi_<name>_ltoir executable for each name
-#   	make -C bindings/ir/tests run        							mpirun -np 2 each of those programs
+#       Use llvm_ir / ltoir to build one format.
 #
 # 	On sm_100+ GPUs (e.g. GB200), build the library and the tests for sm_100. The cft test also needs
 # 	CUDA 13.3+ and LLVM 23, because its inline PTX needs PTX ISA 9.3 (ptx93):
 #   	make src.build ir.build NCCL_EMIT_LLVM_IR=1 NCCL_EMIT_LTO_IR=1 IR_ARCH=sm_100
-#   	make -C bindings/ir/tests ARCH=sm_100 run
+#   	make -C bindings/ir/tests ARCH=sm_100
 # 	Without CFT support, the cft test prints SKIP. With a library built without IR_ARCH=sm_100, it fails.
 
 TESTS := barrier barrier_lsa cft data_ring data_ring2 reduce_copy signal_ring
@@ -48,15 +48,11 @@ HOST_LIBS := -L$(BUILDDIR)/lib -lnccl $(NVLDFLAGS) -L$(MPI_HOME)/lib -lmpi -lcud
 # ---- actual make commands
 
 # For every test, we want to build $(DST)/devapi_<name>_ir and $(DST)/devapi_<name>_ltoir
-all: $(foreach test,$(TESTS),$(DST)/devapi_$(test)_ir $(DST)/devapi_$(test)_ltoir)
+all: llvm_ir ltoir
 
-# Each devapi_* test is executed with `mpirun -np 2`
-run: all
-	@set -e; for name in $(TESTS); do \
-	  echo "=== $$name"; \
-	  mpirun -np 2 $(DST)/devapi_$${name}_ir; \
-	  mpirun -np 2 $(DST)/devapi_$${name}_ltoir; \
-	done
+llvm_ir: $(TESTS:%=$(DST)/devapi_%_ir)
+
+ltoir: $(TESTS:%=$(DST)/devapi_%_ltoir)
 
 clean:
 	rm -rf $(DST)
@@ -96,4 +92,4 @@ $(DST)/devapi_%_ir: devapi_%.cu $(HDRS) $(DST)/devapi_%_ir.cubin
 $(DST)/devapi_%_ltoir: devapi_%.cu $(HDRS) $(DST)/devapi_%.ltoir $(DST)/libnccl_device.ltoir
 	$(NVCC) $(NVCUFLAGS) $(HOST_INC) -DUSE_LTO_IR -DLTO_IR_ARCH=\"$(ARCH)\" $< -o $@ $(HOST_LIBS) -lnvJitLink
 
-.PHONY: all run clean
+.PHONY: all llvm_ir ltoir clean

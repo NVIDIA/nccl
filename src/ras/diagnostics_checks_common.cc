@@ -77,8 +77,16 @@ size_t rasDiagnosticsLocalRecordStride(size_t checkDataSize) {
 }
 
 static ncclResult_t rasDiagnosticsFillLocalRecord(char* record, const struct rasDiagnosticsCommSnapshot* snapshot,
-                                                  rasDiagnosticsFillLocalDataFn fillCheckData) {
-  memcpy(record, &snapshot->rank, sizeof(snapshot->rank));
+                                                  rasDiagnosticsFillLocalDataFn fillCheckData,
+                                                  rasDiagnosticsScope scope) {
+  struct rasDiagnosticsRankHeader header = snapshot->rank;
+
+  // The host and the GPU or process in place of the communicator's, so that each of its communicators gives the same.
+  if (scope != RAS_DIAG_SCOPE_COMM) {
+    header.commId.hostHash = getHostHash();
+    header.commId.pidHash = scope == RAS_DIAG_SCOPE_DEVICE ? (uint64_t)snapshot->busId : getPidHash();
+  }
+  memcpy(record, &header, sizeof(header));
 
   NCCLCHECK(fillCheckData(snapshot, record + sizeof(struct rasDiagnosticsRankHeader)));
   return ncclSuccess;
@@ -144,14 +152,39 @@ void rasDiagnosticsFreeCommSnapshots(struct rasDiagnosticsCommSnapshot* snapshot
   free(snapshots);
 }
 
+// A GPU or process is named by its rank in the first of its communicators in this order: the largest (normally the one
+// over the whole job, whose ranks users know), then by hash and rank, whatever order they were created in.
+static int rasDiagnosticsRankHintOrder(const struct rasDiagnosticsRankHeader* a,
+                                       const struct rasDiagnosticsRankHeader* b) {
+  if (a->commNRanks != b->commNRanks) return a->commNRanks > b->commNRanks ? -1 : 1;
+  if (a->commId.commHash != b->commId.commHash) return a->commId.commHash < b->commId.commHash ? -1 : 1;
+  if (a->commRank != b->commRank) return a->commRank < b->commRank ? -1 : 1;
+  if (a->commId.hostHash != b->commId.hostHash) return a->commId.hostHash < b->commId.hostHash ? -1 : 1;
+  return a->commId.pidHash < b->commId.pidHash ? -1 : (a->commId.pidHash > b->commId.pidHash ? 1 : 0);
+}
+
+// Snapshots taken without net devices own no memory, so they can be copied over each other.
+static int rasDiagnosticsReduceSnapshots(struct rasDiagnosticsCommSnapshot* snapshots, int nSnapshots,
+                                         rasDiagnosticsScope scope) {
+  int nKept = 0;
+
+  for (int i = 0; i < nSnapshots; i++) {
+    int k = 0;
+    while (k < nKept && scope == RAS_DIAG_SCOPE_DEVICE && snapshots[k].busId != snapshots[i].busId) k++;
+    if (k == nKept) snapshots[nKept++] = snapshots[i];
+    else if (rasDiagnosticsRankHintOrder(&snapshots[i].rank, &snapshots[k].rank) < 0) snapshots[k] = snapshots[i];
+  }
+  return nKept;
+}
+
 ncclResult_t rasDiagnosticsCollectLocalRecords(const struct rasDiagnosticsContext* ctx, size_t checkDataSize,
                                                rasDiagnosticsFillLocalDataFn fillCheckData,
-                                               struct rasDiagnosticsLocalData* data) {
+                                               struct rasDiagnosticsLocalData* data, rasDiagnosticsScope scope) {
   ncclResult_t ret = ncclSuccess;
   struct rasDiagnosticsCommSnapshot* snapshotData = nullptr;
   ncclUniquePtr<char> records;
   size_t recordStride;
-  int nRecords = 0;
+  int nSnapshots = 0, nRecords;
   size_t nBytes;
 
   if (data == nullptr) {
@@ -175,8 +208,9 @@ ncclResult_t rasDiagnosticsCollectLocalRecords(const struct rasDiagnosticsContex
     return ncclInternalError;
   }
 
-  NCCLCHECK(rasDiagnosticsCollectCommSnapshots(ctx, /*collectNetDevices=*/false, &snapshotData, &nRecords));
-  if (nRecords == 0) return ncclSuccess;
+  NCCLCHECK(rasDiagnosticsCollectCommSnapshots(ctx, /*collectNetDevices=*/false, &snapshotData, &nSnapshots));
+  if (nSnapshots == 0) return ncclSuccess;
+  nRecords = scope == RAS_DIAG_SCOPE_COMM ? nSnapshots : rasDiagnosticsReduceSnapshots(snapshotData, nSnapshots, scope);
   if ((size_t)nRecords > (size_t)INT_MAX / recordStride) {
     WARN("RAS diagnostics check local data too large");
     ret = ncclInternalError;
@@ -189,7 +223,7 @@ ncclResult_t rasDiagnosticsCollectLocalRecords(const struct rasDiagnosticsContex
   // Check-specific probes consume snapshots after releasing ncclCommsMutex.
   for (int recordIdx = 0; recordIdx < nRecords; recordIdx++) {
     NCCLCHECKGOTO(rasDiagnosticsFillLocalRecord(records.get() + recordIdx * recordStride, snapshotData + recordIdx,
-                                                fillCheckData),
+                                                fillCheckData, scope),
                   ret, exit);
   }
 
@@ -198,7 +232,7 @@ ncclResult_t rasDiagnosticsCollectLocalRecords(const struct rasDiagnosticsContex
   data->recordStride = (int)recordStride;
   data->nRecords = nRecords;
 exit:
-  rasDiagnosticsFreeCommSnapshots(snapshotData, nRecords);
+  rasDiagnosticsFreeCommSnapshots(snapshotData, nSnapshots);
   return ret;
 }
 

@@ -154,8 +154,7 @@ void rasDiagnosticsFreeCommSnapshots(struct rasDiagnosticsCommSnapshot* snapshot
 
 // A GPU or process is named by its rank in the first of its communicators in this order: the largest (normally the one
 // over the whole job, whose ranks users know), then by hash and rank, whatever order they were created in.
-static int rasDiagnosticsRankHintOrder(const struct rasDiagnosticsRankHeader* a,
-                                       const struct rasDiagnosticsRankHeader* b) {
+int rasDiagnosticsRankHintOrder(const struct rasDiagnosticsRankHeader* a, const struct rasDiagnosticsRankHeader* b) {
   if (a->commNRanks != b->commNRanks) return a->commNRanks > b->commNRanks ? -1 : 1;
   if (a->commId.commHash != b->commId.commHash) return a->commId.commHash < b->commId.commHash ? -1 : 1;
   if (a->commRank != b->commRank) return a->commRank < b->commRank ? -1 : 1;

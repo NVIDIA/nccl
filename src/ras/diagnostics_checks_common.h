@@ -42,6 +42,7 @@ ncclResult_t rasDiagnosticsCollectLocalRecords(const struct rasDiagnosticsContex
                                                rasDiagnosticsScope scope = RAS_DIAG_SCOPE_COMM);
 const struct rasDiagnosticsRankHeader* rasDiagnosticsRankHeaderFromRecord(const char* record);
 int rasDiagnosticsRankHeaderCompare(const void* p1, const void* p2);
+int rasDiagnosticsRankHintOrder(const struct rasDiagnosticsRankHeader* a, const struct rasDiagnosticsRankHeader* b);
 void rasDiagnosticsFormatRankSet(char* buf, size_t bufLen, const int* ranks, int nStored, int nTotal);
 ncclResult_t __attribute__((format(printf, 3, 4))) rasDiagnosticsReport(const struct rasDiagnosticsReporter* reporter,
                                                                         const char* tag, const char* fmt, ...);

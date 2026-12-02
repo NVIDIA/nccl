@@ -2627,7 +2627,6 @@ class Communicator:
         self._check_valid("create_pre_mul_sum")
 
         # Determine residence and prepare scalar pointer
-        scalar_array = None  # Will hold host scalar to prevent GC
         residence: _nccl_bindings.ScalarResidence
 
         if isinstance(scalar, (int, float)):
@@ -2689,11 +2688,6 @@ class Communicator:
 
         # Create the custom reduction operator
         resource = CustomRedOp(self._comm, scalar_ptr, datatype, residence)
-
-        # Keep scalar_array alive by storing in resource to prevent premature GC
-        # (only needed for host scalars; device buffers are managed by user)
-        if scalar_array is not None:
-            resource._scalar_array = scalar_array
 
         self._resources.append(resource)
         return resource

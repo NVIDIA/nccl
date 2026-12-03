@@ -91,8 +91,7 @@ NCCL_DEVICE_INLINE void ncclFlowLL128LoadDataBegin(uint64_t (&data)[NCCL_LL128_S
       int const ix = g * 32 - 4 * (g / 2) + lane - (g % 2) * (lane / 8);
       int const eltOffset = ix * EltPer128;
       int const remaining = nElts - eltOffset;
-      if ((!flagThread || g % 2 == 0) && remaining >= EltPer128 && sizeof(T) < 4) {
-        // Kernels of larger elements keep the element-wise loads below.
+      if ((!flagThread || g % 2 == 0) && remaining >= EltPer128) {
         ncclFlowLL128LoadMisaligned128(src + eltOffset, data[2 * g], data[2 * g + 1], misalign16);
       } else if ((!flagThread || g % 2 == 0) && remaining > 0) {
         data[2 * g] = ncclFlowLL128LoadDataWord(src + eltOffset, remaining, misalign4);

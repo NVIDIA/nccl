@@ -1892,7 +1892,7 @@ ncclResult_t ncclDevrCommCreateInternal(struct ncclComm* comm, struct ncclDevCom
   outDevComm->lsaRank = devr->lsaTeamSelf;
   outDevComm->lsaSize = devr->lsaTeamSize;
   outDevComm->lsaSize_rcp32 = idivRcp32(devr->lsaTeamSize);
-  if (isInternal) outDevComm->abortFlag = comm->abortFlagDev;
+  outDevComm->abortFlag = comm->abortFlagDev;
 
   // needBarrier is ignored, the bootstrapBarrier below will barrier regardless
   NCCLCHECKGOTO(symTeamObtain(comm, lsa, reqs->lsaMultimem, /*counted=*/false, /*uc=*/false, /*mc=*/false, &tmLsa,

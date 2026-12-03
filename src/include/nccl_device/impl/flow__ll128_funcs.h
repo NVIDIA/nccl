@@ -143,8 +143,9 @@ NCCL_DEVICE_INLINE void ncclFlowLL128LoadWire(uint64_t (&data)[NCCL_LL128_SHMEM_
     needReload = false;
     NVCC_PRAGMA_UNROLL_AUTO
     for (int u = 0; u < NCCL_LL128_SHMEM_ELEMS_PER_THREAD; u += 2) {
-      needReload |= flagThread && data[u + 1] != flag;
+      needReload |= data[u + 1] != flag;
     }
+    needReload &= flagThread;
     if (nccl::utility::testAbort(abortFlag, spins)) needReload = false;
   } while (__any_sync(0xffffffffu, needReload));
 

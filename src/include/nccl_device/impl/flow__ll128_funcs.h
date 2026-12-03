@@ -40,6 +40,29 @@ NCCL_DEVICE_INLINE uint64_t ncclFlowLL128LoadDataWord(T* src, int nElts, int mis
   return loader.finish();
 }
 
+// Load 16 bytes from a source that is not 16-byte aligned as the two aligned 128-bit words that hold them. Both
+// words hold at least one of the 16 bytes, so neither load leaves the pages of the source buffer.
+NCCL_DEVICE_INLINE void ncclFlowLL128LoadMisaligned128(void const* src, uint64_t& lo, uint64_t& hi, int misalign16) {
+  uint64_t const* base = (uint64_t const*)((char const*)src - misalign16);
+  uint64_t w0, w1, w2, w3;
+  ncclFlowLL128Load128(base, w0, w1);
+  ncclFlowLL128Load128(base + 2, w2, w3);
+  int shift = 8 * misalign16;
+  if (shift >= 64) {
+    w0 = w1;
+    w1 = w2;
+    w2 = w3;
+    shift -= 64;
+  }
+  if (shift != 0) {
+    lo = (w0 >> shift) | (w1 << (64 - shift));
+    hi = (w1 >> shift) | (w2 << (64 - shift));
+  } else {
+    lo = w0;
+    hi = w1;
+  }
+}
+
 template <typename T>
 NCCL_DEVICE_INLINE void ncclFlowLL128LoadDataBegin(uint64_t (&data)[NCCL_LL128_SHMEM_ELEMS_PER_THREAD], T* src,
                                                    int nElts, int lane, bool flagThread, int misalign16,
@@ -68,7 +91,10 @@ NCCL_DEVICE_INLINE void ncclFlowLL128LoadDataBegin(uint64_t (&data)[NCCL_LL128_S
       int const ix = g * 32 - 4 * (g / 2) + lane - (g % 2) * (lane / 8);
       int const eltOffset = ix * EltPer128;
       int const remaining = nElts - eltOffset;
-      if ((!flagThread || g % 2 == 0) && remaining > 0) {
+      if ((!flagThread || g % 2 == 0) && remaining >= EltPer128 && sizeof(T) < 4) {
+        // Kernels of larger elements keep the element-wise loads below.
+        ncclFlowLL128LoadMisaligned128(src + eltOffset, data[2 * g], data[2 * g + 1], misalign16);
+      } else if ((!flagThread || g % 2 == 0) && remaining > 0) {
         data[2 * g] = ncclFlowLL128LoadDataWord(src + eltOffset, remaining, misalign4);
         data[2 * g + 1] = remaining > EltPerWord ?
                             ncclFlowLL128LoadDataWord(src + eltOffset + EltPerWord, remaining - EltPerWord, misalign4) :

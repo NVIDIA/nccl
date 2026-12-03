@@ -383,8 +383,7 @@ struct gdaki_context {
    * object outlives every GIN QP since a Q counter set cannot be deallocated while a QP still references it. */
   struct mlx5dv_devx_obj* ginQCounter;
   uint32_t ginCounterSetId;
-  /* With NCCL_GIN_GDAKI_Q_COUNTER=2, ginCounterSetId is the kernel's set of this verbs QP; ginQCounter stays NULL.
-   * The QP outlives every GIN QP since, in rdma counter auto mode, the kernel frees that set with its last QP. */
+  /* With NCCL_GIN_GDAKI_Q_COUNTER=2, ginCounterSetId is this verbs QP's kernel set; ginQCounter stays NULL. */
   struct ibv_qp* ginBorrowQp;
   struct ibv_cq* ginBorrowCq;
 
@@ -451,11 +450,30 @@ static void gdakiQCounterCreate(struct gdaki_context* ctx, struct ibv_context* c
        ctx->port_num, ctx->ginCounterSetId);
 }
 
-// The kernel programs the counter set of the port into a verbs QP when the QP moves to INIT.
-static ncclResult_t gdakiQCounterBorrowQuery(struct gdaki_context* ctx, struct ibv_context* context, struct ibv_pd* pd,
-                                             uint32_t* counterSetId) {
-  NCCLCHECK(wrap_ibv_create_cq(&ctx->ginBorrowCq, context, 1, nullptr, nullptr, 0));
+static ncclResult_t gdakiQCounterBorrowRelease(struct gdaki_context* ctx) {
+  if (ctx->ginBorrowQp) {
+    NCCLCHECK(wrap_ibv_destroy_qp(ctx->ginBorrowQp));
+    ctx->ginBorrowQp = nullptr;
+  }
+  if (ctx->ginBorrowCq) {
+    NCCLCHECK(wrap_ibv_destroy_cq(ctx->ginBorrowCq));
+    ctx->ginBorrowCq = nullptr;
+  }
+  return ncclSuccess;
+}
+
+// Borrows the counter set that the kernel programs into a verbs QP when the QP moves to INIT. The QP is kept until the
+// GIN QPs are destroyed, since in rdma counter auto mode the kernel frees the set with its last verbs QP. Best-effort:
+// on failure GIN QPs stay on the device default counter set. The kernel owns the set, so NCCL neither queries nor
+// frees it.
+static void gdakiQCounterBorrow(struct gdaki_context* ctx, struct ibv_context* context, struct ibv_pd* pd) {
+  ncclResult_t ret = ncclSuccess;
   struct ibv_qp_init_attr initAttr = {};
+  struct ibv_qp_attr attr = {};
+  uint32_t in[MLX5_ST_SZ_DW(query_qp_in)] = {};
+  uint32_t out[MLX5_ST_SZ_DW(query_qp_out)] = {};
+
+  NCCLCHECKGOTO(wrap_ibv_create_cq(&ctx->ginBorrowCq, context, 1, nullptr, nullptr, 0), ret, fail);
   initAttr.send_cq = ctx->ginBorrowCq;
   initAttr.recv_cq = ctx->ginBorrowCq;
   initAttr.qp_type = IBV_QPT_RC;
@@ -463,46 +481,28 @@ static ncclResult_t gdakiQCounterBorrowQuery(struct gdaki_context* ctx, struct i
   initAttr.cap.max_recv_wr = 1;
   initAttr.cap.max_send_sge = 1;
   initAttr.cap.max_recv_sge = 1;
-  NCCLCHECK(wrap_ibv_create_qp(&ctx->ginBorrowQp, pd, &initAttr));
+  NCCLCHECKGOTO(wrap_ibv_create_qp(&ctx->ginBorrowQp, pd, &initAttr), ret, fail);
 
-  struct ibv_qp_attr attr = {};
   attr.qp_state = IBV_QPS_INIT;
   attr.pkey_index = ctx->pkey_index;
   attr.port_num = ctx->port_num;
-  NCCLCHECK(wrap_ibv_modify_qp(ctx->ginBorrowQp, &attr,
-                               IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS));
+  NCCLCHECKGOTO(wrap_ibv_modify_qp(ctx->ginBorrowQp, &attr,
+                                   IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS),
+                ret, fail);
 
-  uint32_t in[MLX5_ST_SZ_DW(query_qp_in)] = {};
-  uint32_t out[MLX5_ST_SZ_DW(query_qp_out)] = {};
   DEVX_SET(query_qp_in, in, opcode, MLX5_CMD_OP_QUERY_QP);
   DEVX_SET(query_qp_in, in, qpn, ctx->ginBorrowQp->qp_num);
-  NCCLCHECK(wrap_mlx5dv_devx_qp_query(ctx->ginBorrowQp, in, sizeof(in), out, sizeof(out)));
-  *counterSetId = DEVX_GET(query_qp_out, out, qpc.counter_set_id);
-  return ncclSuccess;
-}
+  NCCLCHECKGOTO(wrap_mlx5dv_devx_qp_query(ctx->ginBorrowQp, in, sizeof(in), out, sizeof(out)), ret, fail);
+  ctx->ginCounterSetId = DEVX_GET(query_qp_out, out, qpc.counter_set_id);
+  if (ctx->ginCounterSetId == 0) goto fail;
 
-static void gdakiQCounterBorrowRelease(struct gdaki_context* ctx) {
-  if (ctx->ginBorrowQp) wrap_ibv_destroy_qp(ctx->ginBorrowQp);
-  if (ctx->ginBorrowCq) wrap_ibv_destroy_cq(ctx->ginBorrowCq);
-  ctx->ginBorrowQp = nullptr;
-  ctx->ginBorrowCq = nullptr;
-}
-
-// Best-effort: on failure GIN QPs stay on the device default counter set. The kernel owns the borrowed set, so NCCL
-// neither queries nor frees it.
-static void gdakiQCounterBorrow(struct gdaki_context* ctx, struct ibv_context* context, struct ibv_pd* pd) {
-  uint32_t counterSetId = 0;
-  if (gdakiQCounterBorrowQuery(ctx, context, pd, &counterSetId) != ncclSuccess || counterSetId == 0) {
-    INFO(NCCL_NET,
-         "[%d] GIN GDAKI could not borrow the kernel's counter set (counterSetId=%u); GIN QPs will use the default "
-         "counter set",
-         ctx->rank, counterSetId);
-    gdakiQCounterBorrowRelease(ctx);
-    return;
-  }
-  ctx->ginCounterSetId = counterSetId;
   INFO(NCCL_NET, "GIN GDAKI counter set: rank=%d dev=%s port=%u counterSetId=%u (the kernel's, shared with verbs QPs)",
        ctx->rank, ctx->ib_dev_name, ctx->port_num, ctx->ginCounterSetId);
+  return;
+fail:
+  INFO(NCCL_NET, "[%d] GIN GDAKI could not borrow the kernel's counter set; GIN QPs will use the default counter set",
+       ctx->rank);
+  gdakiQCounterBorrowRelease(ctx);
 }
 
 // Returns the totals of the GIN Q counter set as " counterSetTotals: name=value ...", or an empty string when GIN QPs
@@ -1630,7 +1630,7 @@ ncclResult_t ncclGinGdakiDestroyContext(void* ginCtx) {
   if (gdaki_ctx->companion_gqps) free(gdaki_ctx->companion_gqps);
 
   if (gdaki_ctx->ginQCounter) wrap_mlx5dv_devx_obj_destroy(gdaki_ctx->ginQCounter);
-  gdakiQCounterBorrowRelease(gdaki_ctx);
+  NCCLCHECK(gdakiQCounterBorrowRelease(gdaki_ctx));
 
   if (gdaki_ctx->counters_table) {
     NCCLCHECK(gdaki_ctx->counters_table->deregister_mr());

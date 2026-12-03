@@ -237,24 +237,11 @@ ncclResult_t ncclSymkGinModel(struct ncclTuningInput_t* input, struct ncclTuning
       applySmPenalty = false;
     }
     break;
-  case ncclSymkKernelId_AlltoAll_Generic:
+  case ncclSymkKernelId_AlltoAll_RailDirect_Cft_Simple:
     {
-      // AlltoAll_Generic is opt-in. Report it unavailable unless forced.
-      if (!ncclSymkAlltoAllGenericForced(comm)) break;
-      // The model's nBytes is already the payload per peer pair (the general models see nBytes * nRanks).
+      // sym_model.cc only lets this kernel get here on a communicator with GIN.
       size_t perPeerBytes = nBytes;
-      bool hierarchical;
-      if (!ncclSymkA2AResolveMode(comm, &hierarchical)) break;
       int const domainRanks = (int)ncclTeamCft(comm).nRanks;
-      // CTA count by the work of an SM: the NVLink path by the bytes this rank sends, the hierarchical path by GIN messages.
-      if (!hierarchical) {
-        // The CFT team is the communicator: every peer is reached by CFT and GIN is not used.
-        *nBlocks = (int)divUp(nBytes * comm->nRanks, ncclSymkA2ANvlWorkPerCtaBytes);
-        *nBlocks = std::max(nMinBlocks, std::min(nMaxBlocks, *nBlocks));
-        // Only the CTA count is modeled. sym_model.cc sets the times.
-        applySmPenalty = false;
-        break;
-      }
       // One packed message carries domainRanks slices and must fit in half the outbox with 16B-aligned slices,
       // otherwise the kernel cannot size its chunks.
       uint32_t outboxLog2 = symk->kcomm.ginOutbox.size_log2;

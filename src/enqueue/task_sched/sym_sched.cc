@@ -229,7 +229,7 @@ static ncclResult_t symSchedEnqueueKernelTask(struct ncclComm* comm, struct nccl
   struct ncclRawTaskColl* raw = &taskInfo->raw->coll;
   struct ncclDevRedOpFull opDev = symSchedSymkOpDev(comm, taskInfo);
   struct ncclSymSchedKernelTaskGroupKey key = {};
-  key.kernelIndex = ncclSymkGetKernelIndex(comm, (ncclSymkKernelId)symKernelId, opDev.op, raw->datatype);
+  key.kernelIndex = ncclSymkGetKernelIndex((ncclSymkKernelId)symKernelId, opDev.op, raw->datatype);
   // LL and CFT kernels do not support grouping, so each task gets its own group.
   bool isUngroupedKernel = ((1ull << symKernelId) & (ncclSymkLLKernelMask() | ncclSymkCftKernelMask())) != 0;
   // A task with per-call CTA bounds, algorithm selection, launch-completion event or a non-default
@@ -352,7 +352,7 @@ static ncclResult_t symSchedBuildKernelPlan(struct ncclComm* comm, struct ncclSy
   }
 
   {
-    int kernelIndex = ncclSymkGetKernelIndex(comm, kernelId, headOpDev.op, datatype);
+    int kernelIndex = ncclSymkGetKernelIndex(kernelId, headOpDev.op, datatype);
     int maxDynamicSmem = ncclSymkKernelMaxDynamicSmem[kernelIndex];
     kernelPlan->threadPerBlock = maxnWarps * WARP_SIZE;
     kernelPlan->kernelFn = (profileKernelChEnabled && ncclSymkKernelListProfile[kernelIndex] != nullptr) ?

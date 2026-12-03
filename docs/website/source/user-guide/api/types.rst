@@ -594,6 +594,7 @@ ncclCollConfig_t
     ``SYMK_TmaLD``, ``SYMK_LD``, ``SYMK_LDMC``, ``SYMK_RailA2A_LsaLD``, and
     ``SYMK_RailA2A_LsaLDMC``.
   * Broadcast and Reduce: ``RING_LL``, ``RING_LL128``, and ``RING_SIMPLE``.
+  * AllToAll: ``SYMK_Flat_Cft_Simple`` and ``SYMK_RailDirect_Cft_Simple``.
 
   The ``SYMK_*`` names refer to symmetric-memory kernels built on the NCCL
   Device API. ``LL`` is a low-latency protocol that tags data with an inline
@@ -619,10 +620,20 @@ ncclCollConfig_t
   receive payload rounded up to the next 256-byte boundary. The kernel uses this
   reserved space for completion counters.
 
-  Algorithm names are implementation details and may evolve. AllToAll,
-  Gather, and Scatter lower to point-to-point sends and receives and expose
-  no selectable names. Copy Engine selection names currently apply to
-  AllGather only.
+  ``SYMK_Flat_Cft_Simple`` and ``SYMK_RailDirect_Cft_Simple`` are the AllToAll
+  kernels. They move data with CFT inside an NVLink domain. ``Flat`` applies
+  when the CFT team is the whole communicator. ``RailDirect`` applies when the
+  communicator spans several NVLink domains, and uses GIN between them.
+  Only the one that matches the communicator can run.
+
+  Both require CFT-capable devices, CUDA 13.3 or later, 16-byte-aligned buffer
+  addresses, and a per-peer byte count that is a multiple of 16. ``Flat``
+  requires a symmetrically registered receive buffer. ``RailDirect``
+  requires both the send and receive buffers to be symmetrically registered.
+
+  Algorithm names are implementation details and may evolve. Gather and
+  Scatter lower to point-to-point sends and receives and expose no selectable
+  names. Copy Engine selection names currently apply to AllGather only.
 
  .. c:member:: int forceAlgSelection
 

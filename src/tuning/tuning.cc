@@ -289,12 +289,17 @@ static ncclResult_t tuningComputeForMask(struct ncclTuningInput_t* const input,
         bestTuning.valid = 1;
         *result = bestTuning;
         goto exit;
-      } else if (!(input->func == ncclFuncAlltoAll && ncclSymkAlltoAllForced(input->comm))) {
-        *result = NCCL_TUNING_RESULT_INIT;
-        result->valid = 0;
-        goto exit;
+      } else {
+        // AlltoAll symmetric kernels are opt-in either through collconfig or NCCL_SYM_KERNEL
+        bool alltoallValid =
+          ncclSymkAlltoAllForced(input->comm) || (input->algSelection & NCCL_TUNING_MASK_SYM_KERNELS) != 0;
+
+        if (input->func != ncclFuncAlltoAll || !alltoallValid) {
+          *result = NCCL_TUNING_RESULT_INIT;
+          result->valid = 0;
+          goto exit;
+        }
       }
-      // a2a symmetric kernel path
     }
 
     NCCLCHECKGOTO(ncclTuningComputeAllTunings(input, &tunings), ret, exit);
@@ -500,6 +505,8 @@ ncclResult_t ncclTuningCompute(struct ncclTuningInput_t* const input, struct ncc
 
   struct ncclTuningInput_t automatic = *input;
   automatic.forceAlgSelection = 0;
+  // AlltoAll needs algSelection to be set to 0 in the second pass. Other collectives do not read this at all.
+  automatic.algSelection = 0;
   ncclResult_t ret = tuningComputeForMask(&automatic, result);
   input->tunerOobAllowed = automatic.tunerOobAllowed;
   NCCLCHECK(ret);

@@ -166,6 +166,10 @@ ncclResult_t ncclTuningSymkModelSim(struct ncclTuningInput_t* const inputs, stru
   tuning->maxChannels = 0;
   if (ncclSymkGinKernelMask() >> tuning->symKernelId & 1) {
     NCCLCHECK(ncclSymkGinModel(inputs, tuning));
+    // AlltoAll_Generic has no calibrated timing model: the model above only sized the launch.
+    if (tuning->symKernelId == ncclSymkKernelId_AlltoAll_Generic && tuning->nChannels > 0) {
+      tuning->timeUs = tuning->selectionTimeUs = disableTime / 2;
+    }
   } else {
     NCCLCHECK(ncclSymkLsaModel(inputs, (enum ncclSymkKernelId)tuning->symKernelId, inputs->nBytes, &tuning->timeUs,
                                &tuning->selectionTimeUs, &tuning->nChannels, &tuning->maxChannels));

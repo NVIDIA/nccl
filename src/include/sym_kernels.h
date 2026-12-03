@@ -323,6 +323,8 @@ enum ncclSymkA2AVariant : int {
 };
 
 constexpr size_t ncclSymkA2ANvlWorkPerCtaBytes = 512 << 10;
+// Default for NCCL_SYM_A2A_GIN_CHUNK_SIZE: the largest GIN message sent to one peer.
+constexpr size_t ncclSymkA2AGinDefaultChunkBytes = 256 << 10;
 
 // Shared memory of AlltoAll_Generic (dynamic): one issuing thread per CTA splits it in G slots, one chunk per peer (G =
 // NCCL_SYM_A2A_PEERS_PER_ISSUE, by default the largest power of two of peers whose slices fit); the hierarchical path gives

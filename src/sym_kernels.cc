@@ -546,7 +546,6 @@ size_t ncclSymkGinChunkBytes(ncclFunc_t func, bool* forced) {
 // NCCL_SYM_A2A_GIN_CHUNK_SIZE: the most bytes of one GIN message per rail peer of hier (one chunk of each of the D slices of
 // the domain), also the unit of work per CTA when NCCL_SYM_CTAS is unset (gin.cc). Unset: 256 KiB. 0: no cap beyond half
 // the rail GIN outbox.
-static constexpr size_t ncclSymkA2AGinDefaultChunkBytes = 256 << 10;
 size_t ncclSymkA2AGinChunkBytes() {
   int64_t param = ncclParamSymA2AGinChunkSize();
   if (param < 0) param = (int64_t)ncclSymkA2AGinDefaultChunkBytes;

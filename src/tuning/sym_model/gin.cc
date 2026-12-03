@@ -248,32 +248,27 @@ ncclResult_t ncclSymkGinModel(struct ncclTuningInput_t* input, struct ncclTuning
       int const domainRanks = (int)ncclTeamCft(comm).nRanks;
       // CTA count by the work of an SM: the NVLink path by the bytes this rank sends, the hierarchical path by GIN messages.
       if (!hierarchical) {
-        // The CFT team is the communicator: every peer is reached by CFT and GIN is not used. Rough peak-bandwidth model.
-        double domainBytes = double(perPeerBytes) * (domainRanks - 1);
-        *timeUs = (/*usec/sec=*/1.e6) * (domainBytes / lsaBw);
+        // The CFT team is the communicator: every peer is reached by CFT and GIN is not used.
         *nBlocks = (int)divUp(nBytes * comm->nRanks, ncclSymkA2ANvlWorkPerCtaBytes);
         *nBlocks = std::max(nMinBlocks, std::min(nMaxBlocks, *nBlocks));
+        // Only the CTA count is modeled. sym_model.cc sets the times.
+        applySmPenalty = false;
         break;
       }
-      int const railRanks = comm->nRanks / domainRanks;
       // One packed message carries domainRanks slices and must fit in half the outbox with 16B-aligned slices,
       // otherwise the kernel cannot size its chunks.
       uint32_t outboxLog2 = symk->kcomm.ginOutbox.size_log2;
       if (outboxLog2 < 1 || (size_t(1) << (outboxLog2 - 1)) < size_t(domainRanks) * 16) break;
       nMaxBlocks = std::min(nMaxBlocks, symk->maxGinInboxBlocks);
-      // One CTA per GIN message of NCCL_SYM_A2A_GIN_CHUNK_SIZE (domainRanks slices), or per ReduceScatter_RailA2A chunk
-      // size when that is 0.
+      // One CTA per GIN message of NCCL_SYM_A2A_GIN_CHUNK_SIZE (domainRanks slices). 0 means no cap, which the estimate
+      // sizes like the default.
       size_t const a2aChunk = ncclSymkA2AGinChunkBytes();
-      *nBlocks = a2aChunk != 0 ? (int)divUp(perPeerBytes * domainRanks, a2aChunk) :
-                                 (int)divUp(perPeerBytes, ncclSymkGinChunkBytes(ncclFuncReduceScatter, nullptr));
+      size_t const messageBytes = a2aChunk != 0 ? a2aChunk : ncclSymkA2AGinDefaultChunkBytes;
+      *nBlocks = (int)divUp(perPeerBytes * domainRanks, messageBytes);
       *nBlocks = std::max(nMinBlocks, std::min(nMaxBlocks, *nBlocks));
       *nBlocks = std::min(*nBlocks, symk->maxGinInboxBlocks);
-      // Rough model: GIN carries (railRanks-1) packed messages of domainRanks slices per rank; the NVLink domain carries
-      // domainRanks pulls of every message plus domainRanks same-domain slices.
-      double ginBytes = double(perPeerBytes) * domainRanks * (railRanks - 1);
-      double domainBytes = double(perPeerBytes) * domainRanks * (2 * railRanks - 1);
-      double time = std::max(ginBytes / ginBw, domainBytes / lsaBw) + ginLat;
-      *timeUs = (/*usec/sec=*/1.e6) * time;
+      // Only the CTA count is modeled. sym_model.cc sets the times.
+      applySmPenalty = false;
     }
     break;
   case ncclSymkKernelId_AllGather_RailRing_LsaSTMC:

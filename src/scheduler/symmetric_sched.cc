@@ -12,6 +12,7 @@
 #include "nccl.h"
 #include "scheduler.h"
 #include "tuning.h"
+#include "tuning/cost_model.h"
 #include "enqueue.h"
 #include "config/algorithm_registry.h"
 #include "profiler.h"
@@ -118,6 +119,8 @@ ncclResult_t ncclMakeSymmetricTaskList(struct ncclComm* comm, struct ncclTaskCol
     // Env (NCCL_ALGO/PROTO/SYM_KERNEL) is a global override that wins over per-call
     // algSelection for any function it forced.
     ncclTuningMask effAlgMask = symTaskHasForcedTuning(comm, task->func) ? 0 : task->algMask;
+    // Selecting a legacy Ring or Tree kernel also selects the GenK kernel that takes its place.
+    effAlgMask |= ncclTuningGenkSelection(comm, task->func, effAlgMask);
     bool cfgAllowsSymk = (effAlgMask == 0) || ((effAlgMask & NCCL_TUNING_MASK_SYM_KERNELS) != 0);
 
     if (symAvailable && cfgAllowsSymk) {
@@ -192,6 +195,8 @@ ncclResult_t ncclMakeSymmetricTaskList(struct ncclComm* comm, struct ncclTaskCol
       // Env (NCCL_ALGO/PROTO/SYM_KERNEL) is a global override that wins over per-call
       // algSelection for any function it forced.
       ncclTuningMask effAlgMask = symTaskHasForcedTuning(comm, headTask->func) ? 0 : headTask->algMask;
+      // Selecting a legacy Ring or Tree kernel also selects the GenK kernel that takes its place.
+      effAlgMask |= ncclTuningGenkSelection(comm, headTask->func, effAlgMask);
       if (effAlgMask != 0) {
         ncclTuningMask symkMask = effAlgMask & NCCL_TUNING_MASK_SYM_KERNELS;
         if (symkMask != 0) input.tuningMask &= symkMask;
@@ -232,6 +237,13 @@ ncclResult_t ncclMakeSymmetricTaskList(struct ncclComm* comm, struct ncclTaskCol
       NCCLCHECK(ncclGetRegBuff(comm, headTask, &input.regBuff));
       struct ncclTuningResult_t bestTuning = NCCL_TUNING_RESULT_INIT;
       NOWARN(ncclTuningCompute(&input, &bestTuning), NCCL_TUNING);
+      // A GenK kernel takes the place of a legacy Ring or Tree kernel, so it runs only where no general algorithm is
+      // cheaper, as on the new enqueue path: tune again with them.
+      if (bestTuning.symKernelId != ncclSymkKernelId_Count &&
+          ((1ull << bestTuning.symKernelId) & ncclGenkKernelMask())) {
+        input.tuningMask |= (effAlgMask != 0 ? effAlgMask : NCCL_TUNING_MASK_ALL) & NCCL_TUNING_MASK_GENERAL_KERNELS;
+        NCCLCHECK(ncclTuningCompute(&input, &bestTuning));
+      }
       kernelId = (ncclSymkKernelId)bestTuning.symKernelId;
       nChannels = bestTuning.nChannels;
       nWarps = bestTuning.nWarps;

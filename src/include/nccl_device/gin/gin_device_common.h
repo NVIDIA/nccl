@@ -86,6 +86,7 @@ struct ncclGinCtx {
   void* handle;
   int contextId;
   uint8_t resourceSharingMode;
+  uint32_t* abortFlag;
 };
 
 template <unsigned backendMask>

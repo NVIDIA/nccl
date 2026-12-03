@@ -10,9 +10,10 @@
  * remote read. So a signal is the immediate of a Write-with-Immediate, which
  * consumes a receive WQE of the target; a counter is advanced locally by
  * draining the send CQ; only INDEXED signals are representable; and Get is a
- * Receiver-Driven Write (RDW) served by the data owner's device code, only
- * while it runs a kernel that drives GIN progress (any signal/counter read or
- * wait, flush, or wait on a request).
+ * Receiver-Driven Write (RDW) served by the data owner's device code while it
+ * runs a kernel that drives GIN progress (any signal/counter read or wait,
+ * flush, or wait on a request), and otherwise by the owner's plugin from the
+ * CPU once a request has waited past a threshold.
  *
  * The receive queues are managed by the CPU: the host plugin drains them into
  * per-context signal maps, and device code posts Write-with-Immediates with

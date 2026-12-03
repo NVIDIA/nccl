@@ -615,6 +615,22 @@ static ncclResult_t gdakiGetPathMtu(enum ibv_mtu local_active_mtu, enum ibv_mtu 
   return ncclSuccess;
 }
 
+// The counter set ID reaches the NIC only with RST2INIT, which leaves the QP in RESET if it fails. Best-effort: if the
+// NIC rejects the set, this and the remaining GIN QPs go on the device default counter set. QPs attached earlier keep
+// it, and it stays allocated or borrowed until teardown.
+static doca_error_t gdakiQpToInit(struct gdaki_context* ctx, doca_verbs_qp_t* qp, doca_verbs_qp_attr_t* attr,
+                                  int attrMask) {
+  doca_error_t err = doca_verbs_qp_modify(qp, attr, attrMask);
+  if (err == DOCA_SUCCESS || ctx->ginCounterSetId == 0) return err;
+  INFO(NCCL_NET,
+       "[%d] GIN GDAKI could not attach a QP to counter_set_id=%u (err=%d); remaining GIN QPs will use the default "
+       "counter set",
+       ctx->rank, ctx->ginCounterSetId, err);
+  ctx->ginCounterSetId = 0;
+  err = doca_verbs_qp_attr_set_counter_set_id(attr, 0);
+  return err == DOCA_SUCCESS ? doca_verbs_qp_modify(qp, attr, attrMask) : err;
+}
+
 static ncclResult_t gdakiConnectQp(struct gdaki_context* ctx, struct doca_gpu_verbs_qp_hl* gqp,
                                    struct gdaki_exch_info* exch_info, uint8_t lagTxPortAffinity = 0) {
   ncclResult_t status = ncclSuccess;
@@ -696,7 +712,7 @@ static ncclResult_t gdakiConnectQp(struct gdaki_context* ctx, struct doca_gpu_ve
     attrMask |= DOCA_VERBS_QP_ATTR_LAG_TX_PORT_AFFINITY;
   }
 
-  DOCACHECKGOTO(doca_verbs_qp_modify(gqp->qp, verbs_qp_attr, attrMask), status, destroy_verbs_qp_attr);
+  DOCACHECKGOTO(gdakiQpToInit(ctx, gqp->qp, verbs_qp_attr, attrMask), status, destroy_verbs_qp_attr);
 
   DOCACHECKGOTO(doca_verbs_qp_attr_set_max_dest_rd_atomic(verbs_qp_attr, max_dest_rd_atomic), status,
                 destroy_verbs_qp_attr);

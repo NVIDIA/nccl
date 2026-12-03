@@ -192,6 +192,16 @@ Stop polling if the query fails or reports a terminal error; see :c:func:`ncclCo
 
 After revoke completes, the communicator is quiesced and safe for destroy, split, and shrink. Launching new collectives on a revoked communicator returns :c:enumerator:`ncclInvalidUsage <ncclResult_t.ncclInvalidUsage>`. Calling :c:func:`ncclCommFinalize` after revoke is not supported. Resource sharing via *splitShare*/*shrinkShare* is disabled when the parent communicator is revoked.
 
+Revoke also signals the abort to device kernels that use a device communicator
+created from *comm* (see :c:func:`ncclDevCommCreate`). From that point, the
+waiting primitives of the Device API, such as barriers and counter or signal
+waits, may return without having completed. A kernel that continues after such a
+call may operate on incomplete or inconsistent data, so its results must be
+discarded. The signal stays set after revoke completes, so that kernels running
+on any stream observe it; applications should wait for such kernels to finish
+(for example with ``cudaStreamSynchronize``) before calling
+:c:func:`ncclCommShrink` or :c:func:`ncclCommAbort` on the revoked communicator.
+
 ncclCommFinalize
 ----------------
 
@@ -230,6 +240,11 @@ ncclCommAbort
 :c:func:`ncclCommAbort` frees resources that are allocated to a communicator object *comm* and aborts any uncompleted
 operations before destroying the communicator. All active ranks are required to call this function in order to
 abort the NCCL communicator successfully. For more use cases, please check :ref:`ft`.
+
+Aborting a communicator also signals the abort to device kernels that use a device communicator created from *comm*
+(see :c:func:`ncclDevCommCreate`). The waiting primitives of the Device API, such as barriers and counter or signal waits,
+may then return without having completed. A kernel that continues after such a call may operate on incomplete or
+inconsistent data, so its results must be discarded.
 
 ncclCommGetAsyncError
 ---------------------

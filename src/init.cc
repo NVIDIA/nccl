@@ -3144,8 +3144,15 @@ ncclResult_t ncclCommInitAll(ncclComm_t* comms, int ndev, const int* devlist) {
   for (int i = 0; i < ndev; i++) {
     // Ignore return codes .. we need to call ncclGroupEnd to clean up anyway
     int dev = devlist ? devlist[i] : i;
-    CUDACHECKGOTO(cudaSetDevice(dev), ret, fail);
+    CUDACHECKGOTO(cudaSetDevice(dev), ret, groupEnd);
     ncclCommInitRankDev(comms + i, ndev, 1, &uniqueId, i, dev, &config, __func__);
+  }
+groupEnd:
+  (void)ncclGroupErrCheck(ret);
+  if (ret != ncclSuccess) {
+    // Close the group but keep our own error: inside a user group the group end returns success.
+    (void)ncclGroupEndInternal();
+    goto fail;
   }
   NCCLCHECKGOTO(ncclGroupEndInternal(), ret, fail);
 
@@ -3178,13 +3185,14 @@ ncclResult_t ncclCommInitRankConfig(ncclComm_t* newcomm, int nranks, ncclUniqueI
   ncclConfig_t internalConfig = NCCL_CONFIG_INITIALIZER;
   ncclConfig_t* internalConfigPtr = NULL;
 
+  // No stale handle when the call fails before the communicator is created.
+  if (newcomm) *newcomm = NULL;
   NCCLCHECK(ncclInitEnv());
   NVTX3_RANGE(NcclNvtxParamsCommInitRankConfig);
 
-  NCCLCHECK(ncclGroupStartInternal());
-
   (void)ncclCudaLibraryInit();
   CUDACHECK(cudaGetDevice(&cudaDev));
+  NCCLCHECK(ncclGroupStartInternal());
 
   if (config == NULL) internalConfigPtr = &internalConfig;
   else internalConfigPtr = config;
@@ -3211,6 +3219,8 @@ NCCL_API(ncclResult_t, ncclCommInitRankScalable, ncclComm_t* newcomm, int nranks
          ncclUniqueId* commId, ncclConfig_t* config);
 ncclResult_t ncclCommInitRankScalable(ncclComm_t* newcomm, int nranks, int myrank, int nId, ncclUniqueId* commId,
                                       ncclConfig_t* config) {
+  // No stale handle when the call fails before the communicator is created.
+  if (newcomm) *newcomm = NULL;
   NCCLCHECK(ncclInitEnv());
   NVTX3_RANGE(NcclNvtxParamsCommInitRankScalable);
 
@@ -3218,10 +3228,9 @@ ncclResult_t ncclCommInitRankScalable(ncclComm_t* newcomm, int nranks, int myran
   ncclResult_t ret = ncclSuccess;
   ncclConfig_t internalConfig = NCCL_CONFIG_INITIALIZER;
   ncclConfig_t* internalConfigPtr = NULL;
-  NCCLCHECK(ncclGroupStartInternal());
-
   (void)ncclCudaLibraryInit();
   CUDACHECK(cudaGetDevice(&cudaDev));
+  NCCLCHECK(ncclGroupStartInternal());
 
   if (config == NULL) internalConfigPtr = &internalConfig;
   else internalConfigPtr = config;
@@ -3364,7 +3373,8 @@ ncclResult_t ncclCommFinalize(ncclComm_t comm) {
   comm->finalizeCalled = true;
 
 exit:
-  ncclGroupErrCheck(ret);
+  // ncclInvalidArgument applies to this call only: an enclosing group keeps its state.
+  if (ret != ncclInvalidArgument) ncclGroupErrCheck(ret);
   NCCLCHECK(ncclGroupEndInternal());
   if (comm) {
     if (!comm->config.blocking && ret == ncclSuccess) {
@@ -3473,12 +3483,13 @@ ncclResult_t ncclCommDestroy(ncclComm_t comm) {
   // Try and prevent a double free of the comm struct (user error)
   if (comm->rank == -1 || comm->nRanks == -1 || comm->cudaDev == -1 || comm->busId == -1) {
     WARN("comm %p has already been destroyed", comm);
-    return ncclInvalidArgument;
+    res = ncclInvalidArgument;
+    goto fail;
   }
 
   comm->destroyFlag = 1;
   /* init thread must be joined before we destroy the comm. */
-  NCCLCHECK(ncclCommEnsureReady(comm));
+  NCCLCHECKGOTO(ncclCommEnsureReady(comm), res, fail);
   NEW_NOTHROW_GOTO(job, ncclCommFinalizeAsyncJob, res, fail);
   job->comm = comm;
   if (ncclParamEnqueueRearchEnable()) {
@@ -3490,7 +3501,8 @@ ncclResult_t ncclCommDestroy(ncclComm_t comm) {
   }
 
 exit:
-  ncclGroupErrCheck(res);
+  // ncclInvalidArgument applies to this call only: an enclosing group keeps its state.
+  if (res != ncclInvalidArgument) ncclGroupErrCheck(res);
   NCCLCHECK(ncclGroupEndInternal());
   return res;
 fail:

@@ -22,20 +22,28 @@ NCCL_DEVICE_INLINE void ncclFlowLL128Store128(uint64_t* dst, uint64_t lo, uint64
 }
 
 template <typename T>
-NCCL_DEVICE_INLINE uint64_t ncclFlowLL128LoadDataWord(T* src, int nElts) {
+NCCL_DEVICE_INLINE uint64_t ncclFlowLL128LoadDataWord(T* src, int nElts, int misalign4) {
   if (nElts <= 0) return 0;
   constexpr int EltPerWord = sizeof(uint64_t) / sizeof(T);
+  if (sizeof(T) < 4 && misalign4 == 0) {
+    // This may over-read at the end of the source buffer, but we don't cross the alignment boundary, hence we also
+    // stay within the same page -- no fault possible.
+    uint64_t word = ncclFlowLLLoadData((uint32_t*)src);
+    if (nElts * sizeof(T) > 4) word |= (uint64_t)ncclFlowLLLoadData((uint32_t*)src + 1) << 32;
+    return word;
+  }
+  // The loader is told to assume misalignment instead of being passed misalign4. With both of its arms compiled
+  // in, ptxas keeps a 16-bit copy of every data register for the element-wise store of ncclFlowLL128StoreData and
+  // computes the copies on the aligned path as well, which slows AllGather_Ring_LL128 down on aligned buffers.
   ncclFlowLLDataLoader<T> loader;
-  // Passing a dynamically calculated misalignment value was found to be detrimental to the overall performance of
-  // AllGather_Ring_LL128, even if that value happened to be 0.  It turns out to be better for the code generator
-  // in this case to assume misalignment (a value of 1) than to have to generate both branches.
   loader.begin(src, nElts < EltPerWord ? nElts : EltPerWord, /*misalign4=*/(sizeof(T) < 4) ? 1 : 0);
   return loader.finish();
 }
 
 template <typename T>
 NCCL_DEVICE_INLINE void ncclFlowLL128LoadDataBegin(uint64_t (&data)[NCCL_LL128_SHMEM_ELEMS_PER_THREAD], T* src,
-                                                   int nElts, int lane, bool flagThread, int misalign16) {
+                                                   int nElts, int lane, bool flagThread, int misalign16,
+                                                   int misalign4) {
   constexpr int EltPerWord = sizeof(uint64_t) / sizeof(T);
   constexpr int EltPer128 = 2 * EltPerWord;
   if (misalign16 == 0) {
@@ -61,9 +69,10 @@ NCCL_DEVICE_INLINE void ncclFlowLL128LoadDataBegin(uint64_t (&data)[NCCL_LL128_S
       int const eltOffset = ix * EltPer128;
       int const remaining = nElts - eltOffset;
       if ((!flagThread || g % 2 == 0) && remaining > 0) {
-        data[2 * g] = ncclFlowLL128LoadDataWord(src + eltOffset, remaining);
-        data[2 * g + 1] =
-          remaining > EltPerWord ? ncclFlowLL128LoadDataWord(src + eltOffset + EltPerWord, remaining - EltPerWord) : 0;
+        data[2 * g] = ncclFlowLL128LoadDataWord(src + eltOffset, remaining, misalign4);
+        data[2 * g + 1] = remaining > EltPerWord ?
+                            ncclFlowLL128LoadDataWord(src + eltOffset + EltPerWord, remaining - EltPerWord, misalign4) :
+                            0;
       } else {
         // These stores should not be necessary for correctness but they help keep warps converged.
         data[2 * g] = 0;
@@ -79,6 +88,45 @@ NCCL_DEVICE_INLINE void ncclFlowLL128LoadDataFinish(uint64_t (&data)[NCCL_LL128_
   for (int g = 1; g < NCCL_LL128_SHMEM_ELEMS_PER_THREAD / 2; g += 2) {
     if (flagThread) data[2 * g] = data[2 * g - 1];
   }
+}
+
+// Store the low sizeof(Piece) bytes of the 16-byte value {lo, hi} at p and drop them from the value, for a piece of
+// less than 8 bytes. Last is set for the pieces after the 16-byte boundary, where what is left of the value is in
+// lo alone.
+template <typename Piece, bool Last>
+NCCL_DEVICE_INLINE void ncclFlowLL128StorePiece(char*& p, uint64_t& lo, uint64_t& hi) {
+  static_assert(sizeof(Piece) < sizeof(uint64_t), "an 8-byte piece is stored with ncclFlowLL128StorePiece64");
+  *(Piece*)p = (Piece)lo;
+  p += sizeof(Piece);
+  if NCCL_IF_CONSTEXPR (Last) {
+    lo >>= 8 * sizeof(Piece);
+  } else {
+    lo = (lo >> (8 * sizeof(Piece))) | (hi << (64 - 8 * sizeof(Piece)));
+    hi >>= 8 * sizeof(Piece);
+  }
+}
+
+// The same for the 8-byte piece, which leaves the high word of the value.
+NCCL_DEVICE_INLINE void ncclFlowLL128StorePiece64(char*& p, uint64_t& lo, uint64_t hi) {
+  *(uint64_t*)p = lo;
+  p += sizeof(uint64_t);
+  lo = hi;
+}
+
+// Store 16 bytes to a destination that is not 16-byte aligned as the fewest naturally aligned stores: pieces of 1,
+// 2, 4 and 8 bytes up to the next 16-byte boundary, then pieces of 8, 4, 2 and 1 bytes after it (at most five total).
+// misalign16 must be a multiple of the element size, so that no piece is smaller than an element.
+NCCL_DEVICE_INLINE void ncclFlowLL128StoreMisaligned128(void* dst, uint64_t lo, uint64_t hi, int misalign16) {
+  char* p = (char*)dst;
+  int const head = 16 - misalign16;
+  if (head & 1) ncclFlowLL128StorePiece<uint8_t, false>(p, lo, hi);
+  if (head & 2) ncclFlowLL128StorePiece<uint16_t, false>(p, lo, hi);
+  if (head & 4) ncclFlowLL128StorePiece<uint32_t, false>(p, lo, hi);
+  if (head & 8) ncclFlowLL128StorePiece64(p, lo, hi);
+  if (misalign16 & 8) ncclFlowLL128StorePiece64(p, lo, hi);
+  if (misalign16 & 4) ncclFlowLL128StorePiece<uint32_t, true>(p, lo, hi);
+  if (misalign16 & 2) ncclFlowLL128StorePiece<uint16_t, true>(p, lo, hi);
+  if (misalign16 & 1) ncclFlowLL128StorePiece<uint8_t, true>(p, lo, hi);
 }
 
 template <typename T>
@@ -106,9 +154,14 @@ NCCL_DEVICE_INLINE void ncclFlowLL128StoreData(T* dst, uint64_t (&data)[NCCL_LL1
       int const ix = g * 32 - 4 * (g / 2) + lane - (g % 2) * (lane / 8);
       int const eltOffset = ix * EltPer128;
       int const remaining = nElts - eltOffset;
+      bool const fullWord = remaining >= EltPer128;
       if (!flagThread || g % 2 == 0) {
-        if (remaining >= EltPer128 && misalign16 == 0) {
+        if (fullWord && misalign16 == 0) {
           ncclFlowLL128Store128((uint64_t*)(dst + eltOffset), data[2 * g], data[2 * g + 1]);
+        } else if (fullWord && sizeof(T) < 4 && misalign4 != 0) {
+          // A 4-byte aligned destination is faster with the four 32-bit stores below than with three pieces. Larger
+          // elements are always 4-byte aligned; the size test keeps this arm out of their kernels.
+          ncclFlowLL128StoreMisaligned128(dst + eltOffset, data[2 * g], data[2 * g + 1], misalign16);
         } else {
           int const loElts = remaining < EltPerWord ? remaining : EltPerWord;
           int const hiRemaining = remaining - EltPerWord;
@@ -223,9 +276,10 @@ NCCL_DEVICE_INLINE void ncclFlowBase<Backend, SlicesPerChunk, MaxPeers>::process
       for (int peer = 0; peer < chunkRecvPeers; peer++) recvBuf[peer] = shmem.recvBuf[peer];
     }
 
-    int srcMisalign16 = 0, dstMisalign16 = 0, dstMisalign4 = 0;
+    int srcMisalign16 = 0, srcMisalign4 = 0, dstMisalign16 = 0, dstMisalign4 = 0;
     if (nSrc != 0) {
       srcMisalign16 = reinterpret_cast<uintptr_t>(srcLambda(0)) % 16;
+      if NCCL_IF_CONSTEXPR (sizeof(T) <= 4) srcMisalign4 = srcMisalign16 % 4;
     }
     if (nDst != 0) {
       dstMisalign16 = reinterpret_cast<uintptr_t>(dstLambda(0)) % 16;
@@ -251,7 +305,7 @@ NCCL_DEVICE_INLINE void ncclFlowBase<Backend, SlicesPerChunk, MaxPeers>::process
       uint64_t peerData[NCCL_LL128_SHMEM_ELEMS_PER_THREAD];
       bool dataValid = nSrc != 0;
       if (dataValid) {
-        ncclFlowLL128LoadDataBegin(data, src, sliceElts, lane, flagThread, srcMisalign16);
+        ncclFlowLL128LoadDataBegin(data, src, sliceElts, lane, flagThread, srcMisalign16, srcMisalign4);
         src += eltIncrement;
       }
 

@@ -23,8 +23,11 @@
  * Get: the requester writes a request descriptor into the data owner's
  * request ring with a Write-with-Immediate that adds 1 to the owner's request
  * counter for it; the owner's device progress serves it with RDMA Writes back
- * to the requester followed by a Write-with-Immediate that adds 1 to the
- * requester's OK or error response counter.
+ * to the requester followed by a Write-with-Immediate to the requester's OK
+ * or error response id, carrying the request's sequence number. When the
+ * owner's GPU leaves requests unserved, the owner's plugin serves them from the
+ * CPU (ncclGinMrcGPUContext::rdw_serve arbitrates); the requester's plugin
+ * counts responses in request order.
  *
  * Device code comes from the open-source DOCA GPUNetIO headers NCCL bundles
  * and installs for the GDAKI backend (or from DOCA_HOME when set).
@@ -104,22 +107,8 @@ NCCL_DEVICE_INLINE static uint32_t addOneImm(uint32_t signalId) {
 /* ── RDW (Receiver-Driven Write) get protocol ────────────────────── */
 
 static constexpr uint32_t kRdwDescBytes = NCCL_GIN_MRC_RDW_DESC_BYTES;
-static constexpr uint32_t kRdwMaxSubs = 4;
-static constexpr uint32_t kRdwMaxSubBytes = 8u << 20;
-
-struct ncclGinMrcGetSub {
-  uint32_t src_lo, src_hi; // offset in the server's window (zero-based MR)
-  uint32_t dst_lo, dst_hi; // offset in the requester's window (zero-based MR)
-  uint32_t len;
-  uint32_t src_key; // big-endian server rkey, translated to an lkey through the server's MR table
-  uint32_t dst_key; // big-endian requester rkey
-};
-struct ncclGinMrcGetDesc {
-  uint32_t tag;  // request id + 1, so a stale or overwritten slot is detectable
-  uint32_t nsub; // 1..kRdwMaxSubs
-  uint32_t reserved[2];
-  struct ncclGinMrcGetSub sub[kRdwMaxSubs];
-};
+static constexpr uint32_t kRdwMaxSubs = NCCL_GIN_MRC_RDW_MAX_SUBS;
+static constexpr uint32_t kRdwMaxSubBytes = NCCL_GIN_MRC_RDW_MAX_SUB_BYTES;
 static_assert(sizeof(ncclGinMrcGetDesc) == kRdwDescBytes, "RDW descriptor must be 128 B");
 
 NCCL_DEVICE_INLINE static uint32_t rdwTag(uint64_t id) {
@@ -142,13 +131,16 @@ NCCL_DEVICE_INLINE static uint32_t rdwResponseId(ncclGinMrcGPUContext* mrc, int 
   return nccl::utility::loadConst(&mrc->rdw_signal_base) + (ok ? 1 : 2) * nRanks + server;
 }
 
-// Responses received from peer so far, and how many of them reported an error.
+// Responses received from peer so far, and how many of them reported an error. Read OK before
+// error: the host fences an error count ahead of any subsequent OK count, so observing an OK count
+// guarantees any accompanying error is observed too.
 NCCL_DEVICE_INLINE static uint64_t rdwCompleted(ncclGinCtx ctx, ncclGinMrcGPUContext* mrc, int peer,
                                                 uint64_t* errors = nullptr) {
   uint64_t* signals = nccl::utility::loadConst(&mrc->signals);
+  const uint64_t ok = loadSlot(signals + rdwResponseId(mrc, ctx.nRanks, peer, true));
   const uint64_t err = loadSlot(signals + rdwResponseId(mrc, ctx.nRanks, peer, false));
   if (errors) *errors = err;
-  return loadSlot(signals + rdwResponseId(mrc, ctx.nRanks, peer, true)) + err;
+  return ok + err;
 }
 
 /* ── Send path ────────────────────────────────────────────────────── */
@@ -330,10 +322,11 @@ NCCL_DEVICE_INLINE static bool rdwLookupSource(ncclGinMrcMrTable* table, uint32_
 }
 
 // Serve request number `id` from `requester`: copy the descriptor out of the request ring,
-// validate it, write each sub-request's data back, then answer with a Write-with-Immediate that
-// adds 1 to the requester's OK or error response counter for this rank. MRC places the earlier
+// validate it, write each sub-request's data back, then answer with a Write-with-Immediate to the
+// requester's OK or error response id carrying the request's sequence number. MRC places the earlier
 // Writes on this QP before the response completes, so the requester sees the data once its
-// response counter covers the request. Caller holds the requester's drain lock.
+// response counter covers the request. Caller owns serving for this requester (drain lock, or the
+// rdw_serve lock with the CPU fallback).
 template <enum doca_gpu_dev_verbs_resource_sharing_mode resource_sharing_mode>
 NCCL_DEVICE_INLINE static void rdwServe(ncclGinCtx ctx, ncclGinMrcGPUContext* mrc, doca_gpu_dev_verbs_qp* qp,
                                         int requester, uint64_t id) {
@@ -374,8 +367,10 @@ NCCL_DEVICE_INLINE static void rdwServe(ncclGinCtx ctx, ncclGinMrcGPUContext* mr
 
   // The response is a zero-length Write-with-Immediate: its immediate is all the requester needs.
   const doca_gpu_dev_verbs_addr none = {};
-  write<resource_sharing_mode>(qp, bareTarget(mrc, requester), none, 0, /*useImm=*/true,
-                               addOneImm(rdwResponseId(mrc, ctx.nRanks, ctx.rank, ok)));
+  write<resource_sharing_mode>(
+    qp, bareTarget(mrc, requester), none, 0, /*useImm=*/true,
+    NCCL_GIN_MRC_SIGNAL_IMM(rdwResponseId(mrc, ctx.nRanks, ctx.rank, ok), (uint32_t)id & NCCL_GIN_MRC_RDW_SEQ_MASK,
+                            false));
 }
 
 NCCL_DEVICE_INLINE static void rdwServeDispatch(ncclGinCtx ctx, ncclGinMrcGPUContext* mrc, doca_gpu_dev_verbs_qp* qp,
@@ -395,6 +390,26 @@ NCCL_DEVICE_INLINE static void rdwServeDispatch(ncclGinCtx ctx, ncclGinMrcGPUCon
 
 /* ── Device progress ──────────────────────────────────────────────── */
 
+// Serve the requests from `requester` that its counter announces and no one served yet, sharing
+// them with the plugin's CPU fallback through the requester's host-memory serve state: a try-lock,
+// so a GPU thread that finds the CPU serving moves on. `hint` is the GPU's view of served.
+NCCL_DEVICE_INLINE static void rdwServeShared(ncclGinCtx ctx, ncclGinMrcGPUContext* mrc, doca_gpu_dev_verbs_qp* qp,
+                                              ncclGinMrcRdwServe* s, uint64_t* hint, uint64_t* signals,
+                                              int requester) {
+  cuda::atomic_ref<int32_t, cuda::thread_scope_system> lock(s->lock);
+  int32_t unlocked = NCCL_GIN_MRC_RDW_SERVE_FREE;
+  if (!lock.compare_exchange_strong(unlocked, NCCL_GIN_MRC_RDW_SERVE_GPU, cuda::memory_order_acquire,
+                                    cuda::memory_order_relaxed))
+    return;
+  cuda::atomic_ref<uint64_t, cuda::thread_scope_system> served(s->served);
+  uint64_t id = served.load(cuda::memory_order_relaxed);
+  const uint64_t arrived = loadSlot(signals + rdwRequestId(mrc, requester));
+  for (; id < arrived; id++) rdwServeDispatch(ctx, mrc, qp, requester, id);
+  served.store(id, cuda::memory_order_relaxed);
+  cuda::atomic_ref<uint64_t, cuda::thread_scope_device>(*hint).store(id, cuda::memory_order_relaxed);
+  lock.store(NCCL_GIN_MRC_RDW_SERVE_FREE, cuda::memory_order_release);
+}
+
 // Signals need no device progress: the host plugin delivers them into the signal slots. What is
 // left is local work: advance counters by draining each peer's send CQ, and serve the RDW get
 // requests the peers' request counters announce. Non-blocking; called from the signal/counter
@@ -403,7 +418,8 @@ NCCL_DEVICE_INLINE static void rdwServeDispatch(ncclGinCtx ctx, ncclGinMrcGPUCon
 // Many CTAs share one GIN context, so this is called concurrently. Each peer's work runs under a
 // per-peer try-lock; a thread that fails to acquire skips that peer this round, and every waiter
 // keeps calling this from its spin loop, so nothing is missed and no thread starves. Peers with
-// nothing pending are skipped without taking the lock.
+// nothing pending are skipped without taking the lock. With the CPU fallback, RDW serving takes the
+// host-memory serve lock instead of the drain lock, which stays the counter drain's.
 NCCL_DEVICE_INLINE static void progress(ncclGinCtx ctx) {
   using nccl::utility::loadConst;
   ncclGinMrcGPUContext* mrc = getCtx(ctx);
@@ -411,6 +427,7 @@ NCCL_DEVICE_INLINE static void progress(ncclGinCtx ctx) {
   if (peers == nullptr) return;
   uint64_t* signals = loadConst(&mrc->signals);
   uint64_t* counterBuf = loadConst(&mrc->counters);
+  ncclGinMrcRdwServe* hostServe = loadConst(&mrc->rdw_serve);
   const bool rdwOn = loadConst(&mrc->rdw_window) != 0;
   for (int peer = 0; peer < ctx.nRanks; peer++) {
     ncclGinMrcPeerState* state = peers + peer;
@@ -422,13 +439,18 @@ NCCL_DEVICE_INLINE static void progress(ncclGinCtx ctx) {
                                 cuda::atomic_ref<unsigned int, cuda::thread_scope_device>(state->counter_pending)
                                     .load(cuda::memory_order_relaxed) != 0;
     if (!rdwPending && !counterPending) continue;
+    doca_gpu_dev_verbs_qp* qp = getQp(mrc, peer);
+
+    if (rdwPending && hostServe != nullptr) {
+      rdwServeShared(ctx, mrc, qp, hostServe + peer, &state->rdw_served, signals, peer);
+      if (!counterPending) continue;
+    }
 
     cuda::atomic_ref<int, cuda::thread_scope_device> drainLock(state->drain_lock);
     int unlocked = 0;
     if (!drainLock.compare_exchange_strong(unlocked, 1, cuda::memory_order_acquire, cuda::memory_order_relaxed))
       continue;
-    doca_gpu_dev_verbs_qp* qp = getQp(mrc, peer);
-    if (rdwPending) {
+    if (rdwPending && hostServe == nullptr) {
       // The counts read above may be stale: another thread may have served them since. Both only
       // grow, so re-read the request count under the lock and serve strictly below it.
       const uint64_t arrived = loadSlot(signals + rdwRequestId(mrc, peer));
@@ -595,9 +617,16 @@ NCCL_DEVICE_INLINE static void rdwPostGets(ncclGinCtx ctx, ncclGinMrcGPUContext*
   cuda::atomic_ref<uint64_t, cuda::thread_scope_device> issued(state->get_issued);
   uint64_t id = issued.load(cuda::memory_order_relaxed);
   size_t done = 0;
+  uint32_t steps = 0;
   while (done < bytes) {
     NVCC_PRAGMA_UNROLL_DISABLED
-    while (id - rdwCompleted(ctx, mrc, peer) >= window) progress(ctx);
+    while (id - rdwCompleted(ctx, mrc, peer) >= window) {
+      progress(ctx);
+      if (nccl::utility::testAbort(ctx.abortFlag, steps)) {
+        lock.store(0, cuda::memory_order_release);
+        return;
+      }
+    }
 
     const uint32_t slot = (uint32_t)id & (window - 1);
     ncclGinMrcGetDesc* desc = (ncclGinMrcGetDesc*)(region + rdwStagingOffset(ctx.nRanks, window, peer, slot));

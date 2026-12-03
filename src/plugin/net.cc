@@ -247,9 +247,8 @@ static ncclResult_t ncclNetPluginAssignToComm(struct ncclComm* comm, int pluginI
     comm->ncclNetVer = netPluginLibs[pluginIndex].ncclNetVer;
     comm->netPluginIndex = pluginIndex;
     ncclNetProperties_t props;
-    if (comm->ncclNet->getProperties(0, &props) == ncclSuccess) {
-      comm->netDeviceType = props.netDeviceType;
-    }
+    NCCLCHECK(comm->ncclNet->getProperties(0, &props));
+    comm->netDeviceType = props.netDeviceType;
     netPluginLibs[pluginIndex].ncclNetPluginRefCount++;
     *isAssigned = true;
     INFO(NCCL_INIT | NCCL_NET, "Assigned NET plugin %s to comm", netPluginLibs[pluginIndex].ncclNet->name);

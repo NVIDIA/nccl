@@ -59,6 +59,13 @@
 //   rdw_signal_base + 2*nRanks+p  RDW get responses from rank p (error)
 // with rdw_signal_base = nSignals. Every rank uses the same layout, so a sender addresses the
 // receiver's slot by id alone.
+//
+// An RDW response is not an add: its value field carries the low bits of the request id
+// (NCCL_GIN_MRC_RDW_SEQ_MASK). A request can be answered by the data owner's GPU on the context QP
+// or by its plugin's CPU fallback on another QP, so responses can arrive out of request order; the
+// plugin publishes the OK and error slots as counts of the requests answered in order, so the data
+// of every request a count covers has landed.
+#define NCCL_GIN_MRC_RDW_SEQ_MASK UINT32_C(0xff) // the get window is at most 256
 // The NIC writes no slot (a bare signal is a zero-length Write-with-Immediate), so the table has no
 // MR: it is written only by the signal map.
 #define NCCL_GIN_MRC_SIGNAL_TABLE_SIZE(nSignals, nRanks) ((nSignals) + 3 * (nRanks))
@@ -84,15 +91,45 @@ struct ncclGinMrcPeerState {
   int get_lock; // 0=free, 1=held
 
   // RDW get, server side: requests from this peer served so far. Requests are served in order, and
-  // the peer's request counter (signal rdw_signal_base + peer) says how many arrived.
+  // the peer's request counter (signal rdw_signal_base + peer) says how many arrived. With the CPU
+  // fallback (ncclGinMrcGPUContext::rdw_serve) the authoritative count is in rdw_serve, and this is
+  // the GPU's last view of it, which only gates the cheap pending check.
   uint64_t rdw_served;
+};
+
+// RDW get serve state of one (context, requester) pair, in host memory mapped to the GPU, shared by
+// device progress and the plugin's CPU fallback. Either side serves requests [served, arrived) in
+// order while holding the lock; the CPU only takes it for requests left unserved past a threshold.
+#define NCCL_GIN_MRC_RDW_SERVE_FREE 0
+#define NCCL_GIN_MRC_RDW_SERVE_GPU 1
+#define NCCL_GIN_MRC_RDW_SERVE_CPU 2
+struct ncclGinMrcRdwServe {
+  uint64_t served; // requests served, by either side
+  int32_t lock;    // NCCL_GIN_MRC_RDW_SERVE_*
+  uint32_t reserved[13];
 };
 
 // Registered windows of this rank, used by the RDW server to validate a get request's source
 // key and bounds and to translate the requester-supplied rkey into the local lkey.
 #define NCCL_GIN_MRC_MR_TABLE_CAPACITY 1024
-// RDW get wire constants shared with the host plugin (which sizes the RDW buffer).
+// RDW get wire constants shared with the host plugin (which sizes the RDW buffer and serves requests
+// from the CPU when the GPU does not).
 #define NCCL_GIN_MRC_RDW_DESC_BYTES 128 // request descriptor and request-ring slot size
+#define NCCL_GIN_MRC_RDW_MAX_SUBS 4
+#define NCCL_GIN_MRC_RDW_MAX_SUB_BYTES (UINT32_C(8) << 20)
+struct ncclGinMrcGetSub {
+  uint32_t src_lo, src_hi; // offset in the server's window (zero-based MR)
+  uint32_t dst_lo, dst_hi; // offset in the requester's window (zero-based MR)
+  uint32_t len;
+  uint32_t src_key; // big-endian server rkey, translated to an lkey through the server's MR table
+  uint32_t dst_key; // big-endian requester rkey
+};
+struct ncclGinMrcGetDesc {
+  uint32_t tag;  // request id + 1, so a stale or overwritten slot is detectable
+  uint32_t nsub; // 1..NCCL_GIN_MRC_RDW_MAX_SUBS
+  uint32_t reserved[2];
+  struct ncclGinMrcGetSub sub[NCCL_GIN_MRC_RDW_MAX_SUBS];
+};
 struct ncclGinMrcMrEntry {
   uint32_t rkey; // big-endian
   uint32_t lkey; // big-endian
@@ -137,6 +174,10 @@ struct ncclGinMrcGPUContext {
   uint64_t rdw_ctx_offset; // offset of this context's region within the (zero-based) RDW MR
   uint32_t rdw_lkey;       // big-endian
   uint32_t rdw_window;     // in-flight requests per peer (power of two)
+
+  // [nRanks] serve state per requester, in host memory, when the plugin serves stalled gets from the
+  // CPU (NCCL_GIN_MRC_GET_CPU_FALLBACK); nullptr when only device progress serves them.
+  struct ncclGinMrcRdwServe* rdw_serve;
 };
 
 struct ncclGinMrcMemHandle {

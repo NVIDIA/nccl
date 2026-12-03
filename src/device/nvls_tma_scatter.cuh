@@ -28,11 +28,14 @@ __host__ __device__ inline ncclNvlsTmaScatterSpan ncclNvlsTmaScatterSplit(uintpt
   return {prefix, bulk, bytes - prefix - bulk};
 }
 
-#if NCCL_NVLS_TMA_SCATTER_ARCH(__CUDA_ARCH__)
+// CCCL headers declare constants referenced by host registration.
+#if !defined(__CUDA_ARCH__) || NCCL_NVLS_TMA_SCATTER_ARCH(__CUDA_ARCH__)
 #include <cuda/barrier>
 #include <cuda/ptx>
 #include <cuda/std/utility>
+#endif
 
+#if NCCL_NVLS_TMA_SCATTER_ARCH(__CUDA_ARCH__)
 struct alignas(16) ncclNvlsTmaScatterHeader {
   cuda::barrier<cuda::thread_scope_block> bar;
   char padding[ncclNvlsTmaScatterHeaderBytes - sizeof(cuda::barrier<cuda::thread_scope_block>)];

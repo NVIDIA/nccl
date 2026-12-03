@@ -115,7 +115,6 @@ ncclResult_t ncclMakeSymmetricTaskList(struct ncclComm* comm, struct ncclTaskCol
     struct ncclTaskColl* next = task->next;
     ncclDevRedOp_t symkOp = symkRedOp(task->opHost, task->opDev.op);
     bool symAvailable = ncclSymkAvailable(comm, task->func, symkOp, task->datatype, task->count);
-    if (task->func == ncclFuncAlltoAll && !ncclSymkAlltoAllForced(comm)) symAvailable = false;
     // Env (NCCL_ALGO/PROTO/SYM_KERNEL) is a global override that wins over per-call
     // algSelection for any function it forced.
     ncclTuningMask effAlgMask = symTaskHasForcedTuning(comm, task->func) ? 0 : task->algMask;
@@ -190,7 +189,8 @@ ncclResult_t ncclMakeSymmetricTaskList(struct ncclComm* comm, struct ncclTaskCol
       input.comm = comm;
       // CFT uses its own teams; retain the legacy cross-clique restriction for other kernels.
       input.tuningMask = comm->p2pCrossClique ?
-                           ncclTuningMask(ncclSymkCftKernelMask()) << NCCL_TUNING_SYM_KERNEL_ID_OFFSET :
+                           ncclTuningMask(ncclSymkCftKernelMask() | (1ull << ncclSymkKernelId_AlltoAll_Flat_Cft_Simple))
+                             << NCCL_TUNING_SYM_KERNEL_ID_OFFSET :
                            NCCL_TUNING_MASK_SYM_KERNELS;
       // Env (NCCL_ALGO/PROTO/SYM_KERNEL) is a global override that wins over per-call
       // algSelection for any function it forced.
@@ -204,6 +204,8 @@ ncclResult_t ncclMakeSymmetricTaskList(struct ncclComm* comm, struct ncclTaskCol
       // A selection naming general kernels too must still reach the legacy fallback below,
       // so the symmetric-only hard error stays here rather than inside the tuner.
       input.forceAlgSelection = 0;
+      // The tuner reads this to see that AlltoAll symmetric kernels were requested.
+      input.algSelection = effAlgMask;
       input.func = headTask->func;
       input.redOp = headTask->opHost;
       input.devRedOp = symkOp;
@@ -336,7 +338,7 @@ static ncclResult_t ncclSymmetricTaskSchedulerImpl(
   ncclSymkKernelId kernelId = (ncclSymkKernelId)headTask->devFuncId;
   bool isAlltoAllLLKernel = kernelId == ncclSymkKernelId_AlltoAll_LL;
   int kernelIndex = Genk ? ncclGenkGetKernelIndex(kernelId, headTask->opDev.op, headTask->datatype) :
-                           ncclSymkGetKernelIndex(comm, kernelId, headTask->opDev.op, headTask->datatype);
+                           ncclSymkGetKernelIndex(kernelId, headTask->opDev.op, headTask->datatype);
   if (kernelIndex < 0) {
     WARN("No %s kernel %s for %s with red op %d datatype %d", Genk ? "Genk" : "Symk", kernelName, funcName,
          (int)headTask->opDev.op, (int)headTask->datatype);

@@ -84,9 +84,15 @@ ncclResult_t ncclTuningSymkModelSim(struct ncclTuningInput_t* const inputs, stru
 
   // NVLink: peers write into our receive window, so it must be in a window. Hierarchical: peers pull from our send window
   // and the rail peers put into our receive window, so both must be.
-  if (tuning->symKernelId == ncclSymkKernelId_AlltoAll_Generic) {
+  if (tuning_kmask & ncclSymkA2ACftKernelMask()) {
+    // Opt-in. Only selectable through collconfig or NCCL_SYM_KERNEL
+    ncclTuningMask const a2aCftBits = ncclTuningMask(ncclSymkA2ACftKernelMask()) << NCCL_TUNING_SYM_KERNEL_ID_OFFSET;
+    bool const requested =
+      tuning->forced ? ncclGetEnv("NCCL_SYM_KERNEL") != nullptr : (inputs->tuningMask & ~a2aCftBits) == 0;
     bool hierarchical = false;
-    bool valid = ncclSymkA2AResolveMode(inputs->comm, &hierarchical);
+    // The communicator runs one of the two: RailDirect across several NVLink domains, Flat otherwise.
+    bool valid = requested && ncclSymkA2AResolveMode(inputs->comm, &hierarchical) &&
+                 hierarchical == (tuning->symKernelId == ncclSymkKernelId_AlltoAll_RailDirect_Cft_Simple);
     if (valid) {
       bool const recvReg =
         inputs->winRegType == ncclSymSendRegRecvReg || inputs->winRegType == ncclSymSendNonregRecvReg;
@@ -160,14 +166,28 @@ ncclResult_t ncclTuningSymkModelSim(struct ncclTuningInput_t* const inputs, stru
     return ncclSuccess;
   }
 
+  if (tuning->symKernelId == ncclSymkKernelId_AlltoAll_Flat_Cft_Simple) {
+    // No calibrated timing model, so size the launch and rank it after every modeled kernel.
+    // The opt-in and window checks above are all it needs. One CTA per ncclSymkA2ANvlWorkPerCtaBytes that this rank sends
+    // (inputs->nBytes is the payload per peer), within the CTA bounds.
+    int nUserCTAs = ncclSymkModelCtasEnvOverride();
+    int maxBlocks = std::min(inputs->maxCTAs, ncclSymkMaxBlocks);
+    int minBlocks = std::min(inputs->minCTAs, maxBlocks);
+    int workBlocks = (int)divUp(inputs->nBytes * inputs->comm->nRanks, ncclSymkA2ANvlWorkPerCtaBytes);
+    tuning->nChannels = nUserCTAs > 0 ? nUserCTAs : std::max(minBlocks, std::min(maxBlocks, workBlocks));
+    tuning->nWarps = ncclSymkMaxThreads / WARP_SIZE;
+    tuning->timeUs = tuning->selectionTimeUs = disableTime / 2;
+    return ncclSuccess;
+  }
+
   tuning->timeUs = FLT_MAX;
   tuning->selectionTimeUs = FLT_MAX;
   tuning->nChannels = 0;
   tuning->maxChannels = 0;
-  if (ncclSymkGinKernelMask() >> tuning->symKernelId & 1) {
+  if (tuning_kmask & ncclSymkGinKernelMask()) {
     NCCLCHECK(ncclSymkGinModel(inputs, tuning));
-    // AlltoAll_Generic has no calibrated timing model: the model above only sized the launch.
-    if (tuning->symKernelId == ncclSymkKernelId_AlltoAll_Generic && tuning->nChannels > 0) {
+    // RailDirect has no calibrated timing model either: the model above only sized the launch.
+    if (tuning->symKernelId == ncclSymkKernelId_AlltoAll_RailDirect_Cft_Simple && tuning->nChannels > 0) {
       tuning->timeUs = tuning->selectionTimeUs = disableTime / 2;
     }
   } else {

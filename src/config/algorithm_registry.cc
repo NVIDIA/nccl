@@ -17,6 +17,7 @@
 #define F_RS (1u << ncclFuncReduceScatter)
 #define F_BC (1u << ncclFuncBroadcast)
 #define F_RD (1u << ncclFuncReduce)
+#define F_A2A (1u << ncclFuncAlltoAll)
 #define F_ALL (F_AR | F_AG | F_RS | F_BC | F_RD) // RING: all general collectives
 
 // Each row's mask bit IS its cost-model tuning id, so the mask lines up 1:1 with
@@ -25,7 +26,7 @@
 //   Symk       -> bit (NCCL_TUNING_SYM_KERNEL_ID_OFFSET + symKernelId), [21,39)
 //   Genk       -> bit (NCCL_TUNING_SYM_KERNEL_ID_OFFSET + symKernelId), [39,57)
 //   CE         -> bit (NCCL_TUNING_CE_METHOD_ID_OFFSET + ceMethodId)
-//   Additional Symk kernels use bits 57 and 58.
+//   Additional Symk kernels use bits 57 to 60 (AlltoAll_LL, AllGather_RailA2A_Cft, AlltoAll_RailDirect_Cft_Simple, AlltoAll_Flat_Cft_Simple).
 // Commented rows are algo/proto combinations that do not exist today; they mark where a
 // future kernel would slot into the tuning-id space.
 // IMPORTANT: this table must be consistent with the modelMap in src/tuning/cost_model.cc
@@ -100,6 +101,14 @@ static constexpr struct ncclAlgRegEntry algRegistry[] = {
   {"CE_HIER_DIRECT", ALGBIT(NCCL_TUNING_CE_METHOD_ID_OFFSET + ncclCeMethodId_AllGather_HierDirect), F_AG, -1, -1, -1},
   {"CE_HIER_PIPE", ALGBIT(NCCL_TUNING_CE_METHOD_ID_OFFSET + ncclCeMethodId_AllGather_HierPipe), F_AG, -1, -1, -1},
   {"CE_HIER_RING", ALGBIT(NCCL_TUNING_CE_METHOD_ID_OFFSET + ncclCeMethodId_AllGather_HierRing), F_AG, -1, -1, -1},
+  // CFT AlltoAll kernels, opt-in only: the cost model never ranks them first. RailDirect: CFT inside each NVLink domain,
+  // GIN across domains. Flat: CFT only, the CFT team is the whole communicator.
+  {"SYMK_RailDirect_Cft_Simple",
+   ALGBIT(NCCL_TUNING_SYM_KERNEL_ID_OFFSET + ncclSymkKernelId_AlltoAll_RailDirect_Cft_Simple), F_A2A, -1, -1,
+   ncclSymkKernelId_AlltoAll_RailDirect_Cft_Simple},
+  {"SYMK_Flat_Cft_Simple",
+   ALGBIT(NCCL_TUNING_SYM_KERNEL_ID_OFFSET + ncclSymkKernelId_AlltoAll_Flat_Cft_Simple), F_A2A, -1, -1,
+   ncclSymkKernelId_AlltoAll_Flat_Cft_Simple},
 };
 // clang-format on
 static constexpr int algRegistryCount = (int)(sizeof(algRegistry) / sizeof(algRegistry[0]));

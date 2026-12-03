@@ -3583,10 +3583,16 @@ static ncclResult_t taskAppend(struct ncclComm* comm, struct ncclInfo* info) {
         NCCLCHECK(legacyAllGatherCeMethod(comm, info, opDev, sendWin, recvWin, winRegType, ncclCudaGraphValid(graph),
                                           &ceTuning));
       }
+      // Opt-in: NCCL_SYM_KERNEL, or a per-call algSelection that holds a symmetric kernel.
+      bool const a2aEnvForced = ncclSymkAlltoAllForced(comm);
+      bool useSymmetricAlltoAll =
+        info->coll == ncclFuncAlltoAll && (a2aEnvForced || (algMask & NCCL_TUNING_MASK_SYM_KERNELS) != 0);
+      // A forced symmetric AlltoAll selection takes precedence over the ZERO CTA policy (CE).
+      bool const a2aSymForced = useSymmetricAlltoAll && (a2aEnvForced || info->collConfig.forceAlgSelection);
       if (ceTuning.ceMethodId != ncclCeMethodId_Count) {
         NCCLCHECK(ceCollTaskAppend(comm, info, sendWin, recvWin, opDev, ceTuning));
-      } else if (info->coll != ncclFuncAllGather && (info->collConfig.CTAPolicy & NCCL_CTA_POLICY_ZERO) &&
-                 (ceAvailable || hierCeAvailable)) {
+      } else if (info->coll != ncclFuncAllGather && !a2aSymForced &&
+                 (info->collConfig.CTAPolicy & NCCL_CTA_POLICY_ZERO) && (ceAvailable || hierCeAvailable)) {
         ceTuning.ceMethodId = ncclCeMethodId_Auto;
         NCCLCHECK(ceCollTaskAppend(comm, info, sendWin, recvWin, opDev, ceTuning));
       }
@@ -3603,10 +3609,37 @@ static ncclResult_t taskAppend(struct ncclComm* comm, struct ncclInfo* info) {
         // For cuda graph checking
         NCCLCHECK(ncclCudaGetCapturingGraph(&graph, info->stream, comm->config.graphUsageMode));
         captured = ncclCudaGraphValid(graph);
-        bool useSymmetricAlltoAll = info->coll == ncclFuncAlltoAll && ncclSymkAlltoAllForced(comm);
-        if (useSymmetricAlltoAll && !ncclSymkAvailable(comm, info->coll, opDev.op, info->datatype, info->count)) {
-          WARN("NCCL_SYM_KERNEL requests a symmetric AlltoAll kernel, but it is unavailable for this operation");
-          return ncclInvalidUsage;
+        if (useSymmetricAlltoAll) {
+          // A native AlltoAll task cannot be lowered to P2P once appended, so check here what the tuner will require
+          // (sym_model.cc): the selected kernel runs on this communicator, with these windows and alignment.
+          size_t const inputOff =
+            sendWin ? (uintptr_t)info->sendbuff - (uintptr_t)sendWin->userPtr : (uintptr_t)info->sendbuff;
+          size_t const outputOff =
+            recvWin ? (uintptr_t)info->recvbuff - (uintptr_t)recvWin->userPtr : (uintptr_t)info->recvbuff;
+          ncclSymkKernelMask availableMask = 0;
+          // The kernels count AlltoAll in bytes.
+          bool available =
+            ncclSymkAvailable(comm, info->coll, opDev.op, ncclInt8, info->count * ncclTypeSize(info->datatype),
+                              uint32_t(inputOff - outputOff) % 16 == 0, inputOff % 16 == 0, &availableMask);
+          if (available && !a2aEnvForced) {
+            available = ((ncclTuningMask(availableMask) << NCCL_TUNING_SYM_KERNEL_ID_OFFSET) & algMask &
+                         NCCL_TUNING_MASK_SYM_KERNELS) != 0;
+          }
+          if (available && (availableMask & ~ncclSymkA2ACftKernelMask()) == 0) {
+            // Only the CFT kernels can run: the receive window is required, and the send window too across domains.
+            bool const hierarchical = ((availableMask >> ncclSymkKernelId_AlltoAll_RailDirect_Cft_Simple) & 1) != 0;
+            bool const recvReg = winRegType == ncclSymSendRegRecvReg || winRegType == ncclSymSendNonregRecvReg;
+            bool const sendReg = winRegType == ncclSymSendRegRecvReg || winRegType == ncclSymSendRegRecvNonreg;
+            available = recvReg && (!hierarchical || sendReg) && !ncclDevrWindowHasSysmemSegment(sendWin) &&
+                        !ncclDevrWindowHasSysmemSegment(recvWin);
+          }
+          if (!available) {
+            if (a2aEnvForced || info->collConfig.forceAlgSelection) {
+              WARN("No symmetric alltoall kernel is available for this operation");
+              return a2aEnvForced ? ncclInvalidUsage : ncclInvalidArgument;
+            }
+            useSymmetricAlltoAll = false;
+          }
         }
         if (!useSymmetricAlltoAll &&
             (collAPI == ncclFuncAlltoAll || collAPI == ncclFuncGather || collAPI == ncclFuncScatter)) {

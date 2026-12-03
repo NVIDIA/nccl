@@ -3060,6 +3060,8 @@ ncclResult_t ncclCommInitRankConfig(ncclComm_t* newcomm, int nranks, ncclUniqueI
   ncclConfig_t internalConfig = NCCL_CONFIG_INITIALIZER;
   ncclConfig_t* internalConfigPtr = NULL;
 
+  // No stale handle when the call fails before the communicator is created.
+  if (newcomm) *newcomm = NULL;
   NCCLCHECK(ncclInitEnv());
   NVTX3_RANGE(NcclNvtxParamsCommInitRankConfig);
 
@@ -3092,6 +3094,8 @@ NCCL_API(ncclResult_t, ncclCommInitRankScalable, ncclComm_t* newcomm, int nranks
          ncclUniqueId* commId, ncclConfig_t* config);
 ncclResult_t ncclCommInitRankScalable(ncclComm_t* newcomm, int nranks, int myrank, int nId, ncclUniqueId* commId,
                                       ncclConfig_t* config) {
+  // No stale handle when the call fails before the communicator is created.
+  if (newcomm) *newcomm = NULL;
   NCCLCHECK(ncclInitEnv());
   NVTX3_RANGE(NcclNvtxParamsCommInitRankScalable);
 
@@ -3243,10 +3247,11 @@ ncclResult_t ncclCommFinalize(ncclComm_t comm) {
   }
 
 exit:
-  ncclGroupErrCheck(ret);
+  // ncclInvalidArgument applies to this call only: an enclosing group keeps its state.
+  if (ret != ncclInvalidArgument) ncclGroupErrCheck(ret);
   NCCLCHECK(ncclGroupEndInternal());
   if (comm) {
-    if (!comm->config.blocking) {
+    if (!comm->config.blocking && ret == ncclSuccess) {
       NCCLCHECK(ncclCommGetAsyncError(comm, &ret));
     }
     NVTX3_RANGE_ADD_PAYLOAD(CommFinalize, NcclNvtxParamsCommFinalizeSchema, NVTX3_PAYLOAD(comm->commHash));
@@ -3369,7 +3374,8 @@ ncclResult_t ncclCommDestroy(ncclComm_t comm) {
   }
 
 exit:
-  ncclGroupErrCheck(res);
+  // ncclInvalidArgument applies to this call only: an enclosing group keeps its state.
+  if (res != ncclInvalidArgument) ncclGroupErrCheck(res);
   NCCLCHECK(ncclGroupEndInternal());
   return res;
 fail:

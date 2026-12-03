@@ -3577,7 +3577,6 @@ static ncclResult_t commRevokeAsync(struct ncclAsyncJob* job_) {
       }
     }
   }
-  NCCLCHECKGOTO(setCommAbortFlags(comm, 0), res, exit);
 exit:
   (void)ncclCommSetAsyncError(comm, res);
   INFO(NCCL_DESTROY, "CommRevokeAsync END comm %p result %d", comm, res);
@@ -3844,8 +3843,8 @@ ncclResult_t ncclCommShrink(ncclComm_t comm, int* excludeRanksList, int excludeR
   if (shrinkFlags & NCCL_SHRINK_ABORT) {
     NCCLCHECKGOTO(setCommAbortFlags(comm, 1), res, exit);
     NCCLCHECKGOTO(ncclStrongStreamSynchronize(&comm->sharedRes->deviceStream), res, exit);
-    NCCLCHECKGOTO(setCommAbortFlags(comm, 0), res, exit);
   }
+  NCCLCHECKGOTO(setCommAbortFlags(comm, 0), res, exit);
   NCCLCHECKGOTO(ncclCommInitChildComm(comm, newcomm, /*isShrink=*/true, shrinkFlags, /*color=*/0, /*key=*/comm->rank,
                                       excludeRanksList, excludeRanksCount, config, __func__),
                 res, exit);
@@ -4063,6 +4062,8 @@ ncclResult_t ncclCommSplit(ncclComm_t comm, int color, int key, ncclComm_t* newc
 
   ncclResult_t res = ncclSuccess;
   NCCLCHECK(ncclGroupStartInternal());
+  NCCLCHECKGOTO(PtrCheck(comm, "ncclCommSplit", "comm"), res, exit);
+  NCCLCHECKGOTO(setCommAbortFlags(comm, 0), res, exit); /* allow split after revoke */
   NCCLCHECKGOTO(ncclCommInitChildComm(comm, newcomm, /*isShrink=*/false, /*shrink mode=*/NCCL_SHRINK_DEFAULT, color,
                                       key, NULL, 0, config, __func__),
                 res, exit);

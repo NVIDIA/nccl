@@ -16,7 +16,7 @@
 #       Use llvm_ir / ltoir to build one format.
 #
 # 	On sm_100+ GPUs (e.g. GB200), build the library and the tests for sm_100. The cft test also needs
-# 	CUDA 13.3+ and LLVM 23, because its inline PTX needs PTX ISA 9.3 (ptx93):
+# 	CUDA 13.3+ and LLVM 23:
 #   	make src.build ir.build NCCL_EMIT_LLVM_IR=1 NCCL_EMIT_LTO_IR=1 IR_ARCH=sm_100
 #   	make -C bindings/ir/tests ARCH=sm_100
 # 	Without CFT support, the cft test prints SKIP. With a library built without IR_ARCH=sm_100, it fails.
@@ -72,6 +72,11 @@ $(DST)/%_ir.cubin: %_ir.cu $(HDRS) $(BUILDDIR)/lib/libnccl_device.bc
 	$(LLVM_LINK) --only-needed $(DST)/$*_ir.bc $(BUILDDIR)/lib/libnccl_device.bc -o $(DST)/$*_ir.linked.bc
 	$(OPT) -passes='$(OPT_PASSES)' $(DST)/$*_ir.linked.bc -S -o $(DST)/$*_ir.ll
 	$(LLC) -O3 --disable-tail-calls -mcpu=$(ARCH) -mattr=$(PTX) $(DST)/$*_ir.ll -o $(DST)/$*_ir.ptx
+	# CUDA 13.5 CFT inline assembly needs PTX 9.5, while LLVM 23 emits at most 9.3.
+	@if [ "$*" = devapi_cft ] && grep -Fq 'fabric.submit.commit_group;' $(DST)/$*_ir.ptx; then \
+	  sed -E 's/^\.version ([0-8]\.[0-9]+|9\.[0-4])$$/.version 9.5/' $(DST)/$*_ir.ptx > $(DST)/$*_ir.ptx.tmp && \
+	    mv $(DST)/$*_ir.ptx.tmp $(DST)/$*_ir.ptx; \
+	fi
 	$(PTXAS) -c -arch=$(ARCH) $(DST)/$*_ir.ptx -o $(DST)/$*_ir.unlinked.cubin
 	$(NVLINK) -arch=$(ARCH) $(DST)/$*_ir.unlinked.cubin -o $@
 

@@ -374,6 +374,7 @@ static ncclResult_t commFree(ncclComm_t comm) {
 
   int sharedResRefCount = 0;
   if (comm->sharedRes) {
+    if (comm->sharedRes->owner == comm) comm->sharedRes->owner = nullptr;
     sharedResRefCount = ncclAtomicRefCountDecrement(&comm->sharedRes->refCount);
     if (sharedResRefCount == 0) {
       NCCLCHECK(ncclGinFinalize(comm));

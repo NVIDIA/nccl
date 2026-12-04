@@ -938,6 +938,9 @@ The ``NCCL_MULTI_RANK_GPU_ENABLE`` variable allows NCCL to run with multiple ran
 GPU device (or partition if MloPart is enabled).  Setting this variable does not in itself assign
 multiple ranks to a GPU. The application must still arrange for ranks to share a device.
 
+Under MPS NCCL will by default increase the CUDA kernel stack limit to match the largest kernel.
+See :ref:`NCCL_SET_STACK_SIZE` for details.
+
 Each rank sharing a GPU allocates its own set of channels and associated resources. It is the
 user's responsibility to ensure that there are enough resources (SM, memory, etc) on the device to
 accommodate the need of all the ranks. Failing to do so will result in a hang in NCCL.
@@ -1736,17 +1739,28 @@ Value accepted
 ^^^^^^^^^^^^^^
 0 or 1. Default value is 1 (enabled).
 
+.. _NCCL_SET_STACK_SIZE:
+
 NCCL_SET_STACK_SIZE
 -------------------
 (since 2.9)
 
-Set CUDA kernel stack size to the maximum stack size amongst all NCCL kernels.
-
-It may avoid a CUDA memory reconfiguration on load. Set to 1 if you experience hang due to CUDA memory reconfiguration.
+Control whether NCCL sets the CUDA kernel stack limit with
+``cudaDeviceSetLimit(cudaLimitStackSize, ...)`` to the largest stack size required by its kernels
+during communicator initialization. Doing so may avoid a later CUDA memory reconfiguration and an MPS hang.
+If a required CUDA query or limit change fails, communicator initialization fails. Set
+``NCCL_SET_STACK_SIZE=OFF`` to skip stack sizing. Under MPS, there is a possible hang without it.
 
 Value accepted
 ^^^^^^^^^^^^^^
-0 or 1. Default value is 0 (disabled).
+``OFF`` (``0``): Never change the CUDA kernel stack limit. (Kernel launch may still resize, if necessary.)
+
+``MAX`` (``1``): Set the limit to the maximum required by NCCL kernels.
+
+``AUTO`` (``2``, default): Raise the limit if needed when ranks in the communicator share a physical GPU under MPS.
+Automatic MPS detection requires a build with CUDA 12.3 or later.
+
+``RAISE`` (``3``): Raise the limit if needed, regardless of whether ranks share a GPU. Do not lower an existing limit.
 
 .. _NCCL_GRAPH_MIXING_SUPPORT:
 

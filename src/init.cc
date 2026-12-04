@@ -1193,8 +1193,27 @@ static void ncclCommSetDefaultAlgoMask(ncclComm_t comm) {
   }
 }
 
+enum ncclStackSizeMode {
+  ncclStackSizeModeOff = 0,
+  ncclStackSizeModeMax = 1,
+  ncclStackSizeModeAuto = 2,
+  ncclStackSizeModeRaise = 3
+};
+
+DEFINE_NCCL_PARAM(
+  ncclParamSetStackSize, int32_t, NCCL_SET_STACK_SIZE, ncclStackSizeModeAuto,
+  NCCL_PARAM_FLAG_PUBLISHED | NCCL_PARAM_FLAG_CACHED,
+  ncclParamCombo(
+    ncclParamBounded<int32_t>(ncclStackSizeModeOff, ncclStackSizeModeRaise),
+    makeOptions(
+      makeOption<int32_t>("OFF", ncclStackSizeModeOff, "Do nothing."),
+      makeOption<int32_t>("MAX", ncclStackSizeModeMax, "Set stack limit to largest kernel size."),
+      makeOption<int32_t>("AUTO", ncclStackSizeModeAuto, "If under MPS, raise stack limit to largest kernel."),
+      makeOption<int32_t>("RAISE", ncclStackSizeModeRaise, "Raise (do not lower) stack limit to largest kernel."))),
+  "Control CUDA kernel stack sizing during communicator initialization.");
+
 static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* parent,
-                                       uint64_t timers[TIMERS_INIT_COUNT]) {
+                                       uint64_t timers[TIMERS_INIT_COUNT], size_t maxLocalSizeBytes) {
   // We use 2 AllGathers
   // 1. { peerInfo, comm, compCap}
   // 2. { nChannels, graphInfo, topoRanks }
@@ -1255,6 +1274,7 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
   bool globalRmaPluginSupport = true;
   bool isOneLsaTeams = false;
   bool cuMemHostEnabled = true;
+  bool sharesPhysicalGpu = false;
 
   int localNetDeviceCount = 0;
   int localNetCountByBw = 0;
@@ -1329,8 +1349,10 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
     if (comm->peerInfo[i].mloPart != -1) comm->hasMloPart = true;
     for (int j = 0; j < i; j++) {
       // NVML device is agnostic to MloPart being used. With MloPart, each partition has a different GPU UUID.
-      comm->hasMultiRankNvml |= (comm->peerInfo[i].hostHash == comm->peerInfo[j].hostHash) &&
-                                (comm->peerInfo[i].nvmlDev == comm->peerInfo[j].nvmlDev);
+      bool samePhysicalGpu = (comm->peerInfo[i].hostHash == comm->peerInfo[j].hostHash) &&
+                             (comm->peerInfo[i].nvmlDev == comm->peerInfo[j].nvmlDev);
+      comm->hasMultiRankNvml |= samePhysicalGpu;
+      if (samePhysicalGpu && (i == rank || j == rank)) sharesPhysicalGpu = true;
       // A process holding several ranks may drive them from one thread; see ncclTaskPrepare.
       if (comm->peerInfo[i].hostHash == comm->peerInfo[j].hostHash &&
           comm->peerInfo[i].pidHash == comm->peerInfo[j].pidHash) {
@@ -1348,6 +1370,30 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
     globalRmaPluginSupport &= comm->peerInfo[i].rmaPluginAvailable;
     comm->cuMemGdrSupport &= comm->peerInfo[i].cuMemGdrSupport;
     comm->minDriverVersion = std::min(comm->peerInfo[i].cudaDriverVersion, comm->minDriverVersion);
+  }
+  {
+    int32_t setStackSize = ncclParamSetStackSize();
+    bool autoSetStackSize = false;
+#if CUDART_VERSION >= 12030
+    if (setStackSize == ncclStackSizeModeAuto && sharesPhysicalGpu && maxLocalSizeBytes > 0 &&
+        comm->peerInfo[rank].cudaDriverVersion >= 12030) {
+      int mpsEnabled = 0;
+      CUDACHECKGOTO(cudaDeviceGetAttribute(&mpsEnabled, cudaDevAttrMpsEnabled, comm->cudaDev), ret, fail);
+      autoSetStackSize = mpsEnabled != 0;
+    }
+#else
+    (void)sharesPhysicalGpu;
+#endif
+    if (maxLocalSizeBytes > 0 &&
+        (setStackSize == ncclStackSizeModeMax || setStackSize == ncclStackSizeModeRaise || autoSetStackSize)) {
+      size_t currentStackSize;
+      CUDACHECKGOTO(cudaDeviceGetLimit(&currentStackSize, cudaLimitStackSize), ret, fail);
+      if (setStackSize == ncclStackSizeModeMax || currentStackSize < maxLocalSizeBytes) {
+        INFO(NCCL_INIT, "Setting CUDA kernel stack size from %zu to %zu during communicator initialization",
+             currentStackSize, maxLocalSizeBytes);
+        CUDACHECKGOTO(cudaDeviceSetLimit(cudaLimitStackSize, maxLocalSizeBytes), ret, fail);
+      }
+    }
   }
   // child communicators may share the proxy state, thus only its owner initializes the agreed mode
   if (comm->sharedRes->owner == comm) comm->sharedRes->proxyState->cuMemHostEnabled = cuMemHostEnabled;
@@ -2141,7 +2187,6 @@ fail:
   goto exit;
 }
 
-NCCL_PARAM(SetStackSize, "SET_STACK_SIZE", 0);
 NCCL_PARAM(CGAClusterSize, "CGA_CLUSTER_SIZE", NCCL_CONFIG_UNDEF_INT);
 // Match config max/minCTAs
 NCCL_PARAM(MaxCTAs, "MAX_CTAS", NCCL_CONFIG_UNDEF_INT);
@@ -2272,12 +2317,6 @@ static ncclResult_t ncclCommInitRankFunc(struct ncclAsyncJob* job_) {
 
   timers[TIMER_INIT_KERNELS] = clockNano();
   NCCLCHECKGOTO(ncclInitKernelsForDevice(cudaArch, maxSharedMem, &maxLocalSizeBytes), res, fail);
-  // Set the maximum kernel stack size of all kernels to avoid
-  // a CUDA memory reconfig on load (c.f. NVSHMEM issue)
-  if (maxLocalSizeBytes > 0 && ncclParamSetStackSize() == 1) {
-    TRACE(NCCL_INIT, "Setting cudaLimitStackSize to %zu", maxLocalSizeBytes);
-    CUDACHECKIGNORE(cudaDeviceSetLimit(cudaLimitStackSize, maxLocalSizeBytes));
-  }
   timers[TIMER_INIT_KERNELS] = clockNano() - timers[TIMER_INIT_KERNELS];
 
   if (job->parent && !job->isGrow) {
@@ -2340,7 +2379,7 @@ static ncclResult_t ncclCommInitRankFunc(struct ncclAsyncJob* job_) {
   comm->cudaArch = cudaArch;
   comm->maxSharedMemOptin = maxSharedMem;
 
-  NCCLCHECKGOTO(initTransportsRank(comm, job->parent, timers), res, fail);
+  NCCLCHECKGOTO(initTransportsRank(comm, job->parent, timers, maxLocalSizeBytes), res, fail);
 
   // Start the NCCL progress counter monitor that refreshes host counter mirrors.
   if (ncclProgressCounterMonitorInit(comm) != ncclSuccess) {

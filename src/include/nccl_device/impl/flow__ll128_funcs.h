@@ -40,13 +40,9 @@ NCCL_DEVICE_INLINE uint64_t ncclFlowLL128LoadDataWord(T* src, int nElts, int mis
   return loader.finish();
 }
 
-// Load 16 bytes from a source that is not 16-byte aligned as the two aligned 128-bit words that hold them. Both
-// words hold at least one of the 16 bytes, so neither load leaves the pages of the source buffer.
-NCCL_DEVICE_INLINE void ncclFlowLL128LoadMisaligned128(void const* src, uint64_t& lo, uint64_t& hi, int misalign16) {
-  uint64_t const* base = (uint64_t const*)((char const*)src - misalign16);
-  uint64_t w0, w1, w2, w3;
-  ncclFlowLL128Load128(base, w0, w1);
-  ncclFlowLL128Load128(base + 2, w2, w3);
+// Extract the 16 bytes that start misalign16 bytes into the four words w0 to w3.
+NCCL_DEVICE_INLINE void ncclFlowLL128JoinMisaligned128(uint64_t w0, uint64_t w1, uint64_t w2, uint64_t w3, uint64_t& lo,
+                                                       uint64_t& hi, int misalign16) {
   int shift = 8 * misalign16;
   if (shift >= 64) {
     w0 = w1;
@@ -63,12 +59,25 @@ NCCL_DEVICE_INLINE void ncclFlowLL128LoadMisaligned128(void const* src, uint64_t
   }
 }
 
+// Load 16 bytes from a source that is not 16-byte aligned as the two aligned 128-bit words that hold them. Both
+// words hold at least one of the 16 bytes, so neither load leaves the pages of the source buffer.
+NCCL_DEVICE_INLINE void ncclFlowLL128LoadMisaligned128(void const* src, uint64_t& lo, uint64_t& hi, int misalign16) {
+  uint64_t const* base = (uint64_t const*)((char const*)src - misalign16);
+  uint64_t w0, w1, w2, w3;
+  ncclFlowLL128Load128(base, w0, w1);
+  ncclFlowLL128Load128(base + 2, w2, w3);
+  ncclFlowLL128JoinMisaligned128(w0, w1, w2, w3, lo, hi, misalign16);
+}
+
 template <typename T>
 NCCL_DEVICE_INLINE void ncclFlowLL128LoadDataBegin(uint64_t (&data)[NCCL_LL128_SHMEM_ELEMS_PER_THREAD], T* src,
                                                    int nElts, int lane, bool flagThread, int misalign16,
                                                    int misalign4) {
   constexpr int EltPerWord = sizeof(uint64_t) / sizeof(T);
   constexpr int EltPer128 = 2 * EltPerWord;
+  // The number of data elements a warp moves per pass, as in process().
+  constexpr int DataEltsPerWarp =
+    32 * NCCL_LL128_SHMEM_ELEMS_PER_THREAD * NCCL_LL128_DATAELEMS / NCCL_LL128_LINEELEMS * EltPerWord;
   if (misalign16 == 0) {
     NVCC_PRAGMA_UNROLL_AUTO
     for (int g = 0; g < NCCL_LL128_SHMEM_ELEMS_PER_THREAD / 2; g++) {
@@ -79,6 +88,30 @@ NCCL_DEVICE_INLINE void ncclFlowLL128LoadDataBegin(uint64_t (&data)[NCCL_LL128_S
         // This may over-read at the end of the source buffer, but we don't cross the alignment boundary, hence we also
         // stay within the same page -- no fault possible.
         ncclFlowLL128Load128((uint64_t*)(src + eltOffset), data[2 * g], data[2 * g + 1]);
+      } else {
+        // These stores should not be necessary for correctness but they help keep warps converged.
+        data[2 * g] = 0;
+        data[2 * g + 1] = 0;
+      }
+    }
+  } else if (nElts == DataEltsPerWarp) {
+    // A whole pass: every group of every thread is full. A thread issues all of its loads before it uses the first
+    // value, so that it waits for memory once per pass and not once per group.
+    uint64_t w[NCCL_LL128_SHMEM_ELEMS_PER_THREAD / 2][4];
+    NVCC_PRAGMA_UNROLL_AUTO
+    for (int g = 0; g < NCCL_LL128_SHMEM_ELEMS_PER_THREAD / 2; g++) {
+      int const ix = g * 32 - 4 * (g / 2) + lane - (g % 2) * (lane / 8);
+      if (!flagThread || g % 2 == 0) {
+        uint64_t const* base = (uint64_t const*)((char const*)(src + ix * EltPer128) - misalign16);
+        ncclFlowLL128Load128(base, w[g][0], w[g][1]);
+        ncclFlowLL128Load128(base + 2, w[g][2], w[g][3]);
+      }
+      // No else: the words of a group that is not loaded are not read below.
+    }
+    NVCC_PRAGMA_UNROLL_AUTO
+    for (int g = 0; g < NCCL_LL128_SHMEM_ELEMS_PER_THREAD / 2; g++) {
+      if (!flagThread || g % 2 == 0) {
+        ncclFlowLL128JoinMisaligned128(w[g][0], w[g][1], w[g][2], w[g][3], data[2 * g], data[2 * g + 1], misalign16);
       } else {
         // These stores should not be necessary for correctness but they help keep warps converged.
         data[2 * g] = 0;

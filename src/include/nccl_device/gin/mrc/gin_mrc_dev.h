@@ -46,9 +46,9 @@
   ((UINT32_C(1) << (NCCL_GIN_MRC_SIGNAL_IMM_VAL_SHIFT - NCCL_GIN_MRC_SIGNAL_IMM_ID_SHIFT)) - UINT32_C(1))
 #define NCCL_GIN_MRC_SIGNAL_IMM_VAL_MASK (UINT32_MAX >> NCCL_GIN_MRC_SIGNAL_IMM_VAL_SHIFT)
 #define NCCL_GIN_MRC_SIGNAL_MAX_IDS (NCCL_GIN_MRC_SIGNAL_IMM_ID_MASK + UINT32_C(1))
-#define NCCL_GIN_MRC_SIGNAL_IMM(id, val, more)                                                    \
-  ((((uint32_t)(id) & NCCL_GIN_MRC_SIGNAL_IMM_ID_MASK) << NCCL_GIN_MRC_SIGNAL_IMM_ID_SHIFT) |      \
-   (((uint32_t)(val) & NCCL_GIN_MRC_SIGNAL_IMM_VAL_MASK) << NCCL_GIN_MRC_SIGNAL_IMM_VAL_SHIFT) |   \
+#define NCCL_GIN_MRC_SIGNAL_IMM(id, val, more) \
+  ((((uint32_t)(id) & NCCL_GIN_MRC_SIGNAL_IMM_ID_MASK) << NCCL_GIN_MRC_SIGNAL_IMM_ID_SHIFT) | \
+   (((uint32_t)(val) & NCCL_GIN_MRC_SIGNAL_IMM_VAL_MASK) << NCCL_GIN_MRC_SIGNAL_IMM_VAL_SHIFT) | \
    ((more) ? NCCL_GIN_MRC_SIGNAL_IMM_MORE : UINT32_C(0)))
 
 // Signal ids of a context. The signal map adds each immediate's value to the GPU slot

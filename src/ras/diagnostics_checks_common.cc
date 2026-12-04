@@ -83,9 +83,9 @@ static ncclResult_t rasDiagnosticsFillLocalRecord(char* record, const struct ras
 
 // The plugin reports the speed a port had when it was opened. The built-in IB plugin also tracks the
 // current speed, so use that where it is available.
-static void rasDiagnosticsNetApplyLiveSpeed(struct rasDiagnosticsCommSnapshot* snapshot) {
-  for (int d = 0; d < snapshot->nNetProps; d++) {
-    struct ncclTopoNetPropertiesSnapshot* props = snapshot->netProps + d;
+void rasDiagnosticsNetApplyLiveSpeed(struct ncclTopoNetPropertiesSnapshot* netProps, int nNetProps) {
+  for (int d = 0; d < nNetProps; d++) {
+    struct ncclTopoNetPropertiesSnapshot* props = netProps + d;
     const int ibDev = props->vProps.ndevs == 1 ? props->vProps.devs[0] : -1;
     if (!props->propertiesValid || ibDev < 0 || ibDev >= ncclNIbDevs) continue;
     const uint64_t speed = COMPILER_ATOMIC_LOAD(&ncclIbDevs[ibDev].currSpeed, std::memory_order_relaxed);
@@ -145,7 +145,7 @@ ncclResult_t rasDiagnosticsCollectCommSnapshots(const struct rasDiagnosticsConte
       if (collectNetDevices && snapshot->netIbVerbs) {
         (void)rasDiagnosticsGetNetPropertiesSnapshot(comm, /*requireCommInitialized=*/!ctx->hasCommFilter,
                                                      &snapshot->netProps, &snapshot->nNetProps);
-        if (comm->ncclNet == &ncclNetIb) rasDiagnosticsNetApplyLiveSpeed(snapshot);
+        if (comm->ncclNet == &ncclNetIb) rasDiagnosticsNetApplyLiveSpeed(snapshot->netProps, snapshot->nNetProps);
         if (snapshot->nNetProps > 0) snapshot->netMergeByRail = rasDiagnosticsNetMergesByRail(comm);
       }
     }

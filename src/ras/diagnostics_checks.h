@@ -60,6 +60,10 @@ ncclResult_t rasDiagnosticsNetDeviceCollectLocal(const struct rasDiagnosticsCont
                                                  struct rasDiagnosticsLocalData* data);
 ncclResult_t rasDiagnosticsNetDeviceSummarize(
   const struct rasDiagnosticsContext* ctx, const struct rasDiagnosticsReporter* reporter, const char* data, int nData);
+ncclResult_t rasDiagnosticsGpuNicCollectLocal(const struct rasDiagnosticsContext* ctx,
+                                              struct rasDiagnosticsLocalData* data);
+ncclResult_t rasDiagnosticsGpuNicSummarize(const struct rasDiagnosticsContext* ctx,
+                                           const struct rasDiagnosticsReporter* reporter, const char* data, int nData);
 
 // The NVLink check's wire record is declared here, rather than kept private to diagnostics_gpu.cc, so that the unit
 // test can build payloads and drive the summary directly.
@@ -117,5 +121,11 @@ bool rasDiagnosticsNetRailMissing(const struct ncclTopoNetPropertiesSnapshot* ne
 // The root exists so that the test can point the reader at a tree it built; callers use the default.
 void rasDiagnosticsNetReadPortAttrs(struct rasDiagnosticsNetDeviceData* netData,
                                     const char* sysfsRoot = "/sys/class/infiniband");
+
+// True when the rank reaches some peer of its communicator over the network: the PATH_NET bit of the path usage the
+// paths check computes (one implementation, in diagnostics_paths.cc). False when the rank's own GPU is not in `topo`.
+// Reads `topo`: the caller must hold ncclCommsMutex.
+struct ncclTopoSystem;
+bool rasDiagnosticsPathsUsesNet(struct ncclTopoSystem* topo, int rank, int nRanks);
 
 #endif // NCCL_RAS_DIAGNOSTICS_CHECKS_H_

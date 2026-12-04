@@ -82,6 +82,13 @@ static void rasDiagnosticsPathsUsage(struct ncclTopoSystem* topo, int rank, int 
   }
 }
 
+bool rasDiagnosticsPathsUsesNet(struct ncclTopoSystem* topo, int rank, int nRanks) {
+  struct rasDiagnosticsPathsData paths;
+
+  rasDiagnosticsPathsUsage(topo, rank, nRanks, &paths);
+  return paths.state == RAS_DIAG_PATHS_AVAILABLE && (paths.pathMask & (1u << PATH_NET)) != 0;
+}
+
 ncclResult_t rasDiagnosticsPathsCollectLocal(const struct rasDiagnosticsContext* ctx,
                                              struct rasDiagnosticsLocalData* data) {
   ncclUniquePtr<char> records;

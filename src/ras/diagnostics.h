@@ -32,6 +32,7 @@ typedef enum {
   RAS_DIAG_CHECK_NVIDIA_DRIVER_VERSION = 9,
   RAS_DIAG_CHECK_PATHS = 10,
   RAS_DIAG_CHECK_NET_DEVICE = 11,
+  RAS_DIAG_CHECK_GPU_NIC = 12,
   // Must remain last. Add new check IDs above this sentinel and add the corresponding dispatch table entry.
   RAS_DIAG_CHECK_COUNT
 } rasDiagnosticsCheckId;

@@ -42,6 +42,8 @@ ncclResult_t rasDiagnosticsGetNetPropertiesSnapshot(struct ncclComm* comm, bool 
 ncclResult_t rasDiagnosticsCollectCommSnapshots(const struct rasDiagnosticsContext* ctx, bool collectNetDevices,
                                                 struct rasDiagnosticsCommSnapshot** snapshots, int* nSnapshots);
 void rasDiagnosticsFreeCommSnapshots(struct rasDiagnosticsCommSnapshot* snapshots, int nSnapshots);
+// Replaces the plugin-reported speed with the live one for the built-in IB plugin (comm->ncclNet == &ncclNetIb).
+void rasDiagnosticsNetApplyLiveSpeed(struct ncclTopoNetPropertiesSnapshot* netProps, int nNetProps);
 ncclResult_t rasDiagnosticsCollectLocalRecords(const struct rasDiagnosticsContext* ctx, size_t checkDataSize,
                                                rasDiagnosticsFillLocalDataFn fillCheckData,
                                                struct rasDiagnosticsLocalData* data,

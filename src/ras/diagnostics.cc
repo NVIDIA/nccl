@@ -78,6 +78,7 @@ static const struct rasDiagnosticsCheck rasDiagnosticsChecks[RAS_DIAG_CHECK_COUN
    rasDiagnosticsNvidiaDriverVersionSummarize},
   {RAS_DIAG_CHECK_PATHS, rasDiagnosticsPathsCollectLocal, rasDiagnosticsPathsSummarize},
   {RAS_DIAG_CHECK_NET_DEVICE, rasDiagnosticsNetDeviceCollectLocal, rasDiagnosticsNetDeviceSummarize},
+  {RAS_DIAG_CHECK_GPU_NIC, rasDiagnosticsGpuNicCollectLocal, rasDiagnosticsGpuNicSummarize},
 };
 
 static ncclResult_t rasDiagnosticsSummarizePeerPayloads(const struct rasDiagnosticsContext* ctx,

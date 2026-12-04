@@ -21,11 +21,15 @@ NCCL_DEVICE_INLINE void ncclFlowLL128Store128(uint64_t* dst, uint64_t lo, uint64
   asm volatile("st.volatile.global.v2.u64 [%0], {%1,%2};" ::"l"(dst), "l"(lo), "l"(hi) : "memory");
 }
 
-template <typename T>
+// The data loader and store below take FastMisaligned, which compiles in the faster paths for buffers that are not
+// 16-byte aligned. Without it such a buffer is still handled correctly, element by element. A processor leaves the
+// faster paths out when its FlowOps expects aligned buffers (ncclFlowLL128ExpectsAligned): inlined next to the
+// aligned path they change how that path is compiled, and some kernels then run slower on aligned buffers.
+template <bool FastMisaligned, typename T>
 NCCL_DEVICE_INLINE uint64_t ncclFlowLL128LoadDataWord(T* src, int nElts, int misalign4) {
   if (nElts <= 0) return 0;
   constexpr int EltPerWord = sizeof(uint64_t) / sizeof(T);
-  if (sizeof(T) < 4 && misalign4 == 0) {
+  if (FastMisaligned && sizeof(T) < 4 && misalign4 == 0) {
     // This may over-read at the end of the source buffer, but we don't cross the alignment boundary, hence we also
     // stay within the same page -- no fault possible.
     uint64_t word = ncclFlowLLLoadData((uint32_t*)src);
@@ -69,7 +73,7 @@ NCCL_DEVICE_INLINE void ncclFlowLL128LoadMisaligned128(void const* src, uint64_t
   ncclFlowLL128JoinMisaligned128(w0, w1, w2, w3, lo, hi, misalign16);
 }
 
-template <typename T>
+template <bool FastMisaligned, typename T>
 NCCL_DEVICE_INLINE void ncclFlowLL128LoadDataBegin(uint64_t (&data)[NCCL_LL128_SHMEM_ELEMS_PER_THREAD], T* src,
                                                    int nElts, int lane, bool flagThread, int misalign16,
                                                    int misalign4) {
@@ -94,7 +98,7 @@ NCCL_DEVICE_INLINE void ncclFlowLL128LoadDataBegin(uint64_t (&data)[NCCL_LL128_S
         data[2 * g + 1] = 0;
       }
     }
-  } else if (nElts == DataEltsPerWarp) {
+  } else if (FastMisaligned && nElts == DataEltsPerWarp) {
     // A whole pass: every group of every thread is full. A thread issues all of its loads before it uses the first
     // value, so that it waits for memory once per pass and not once per group.
     uint64_t w[NCCL_LL128_SHMEM_ELEMS_PER_THREAD / 2][4];
@@ -124,13 +128,14 @@ NCCL_DEVICE_INLINE void ncclFlowLL128LoadDataBegin(uint64_t (&data)[NCCL_LL128_S
       int const ix = g * 32 - 4 * (g / 2) + lane - (g % 2) * (lane / 8);
       int const eltOffset = ix * EltPer128;
       int const remaining = nElts - eltOffset;
-      if ((!flagThread || g % 2 == 0) && remaining >= EltPer128) {
+      if (FastMisaligned && (!flagThread || g % 2 == 0) && remaining >= EltPer128) {
         ncclFlowLL128LoadMisaligned128(src + eltOffset, data[2 * g], data[2 * g + 1], misalign16);
       } else if ((!flagThread || g % 2 == 0) && remaining > 0) {
-        data[2 * g] = ncclFlowLL128LoadDataWord(src + eltOffset, remaining, misalign4);
-        data[2 * g + 1] = remaining > EltPerWord ?
-                            ncclFlowLL128LoadDataWord(src + eltOffset + EltPerWord, remaining - EltPerWord, misalign4) :
-                            0;
+        data[2 * g] = ncclFlowLL128LoadDataWord<FastMisaligned>(src + eltOffset, remaining, misalign4);
+        data[2 * g + 1] =
+          remaining > EltPerWord ?
+            ncclFlowLL128LoadDataWord<FastMisaligned>(src + eltOffset + EltPerWord, remaining - EltPerWord, misalign4) :
+            0;
       } else {
         // These stores should not be necessary for correctness but they help keep warps converged.
         data[2 * g] = 0;
@@ -187,7 +192,7 @@ NCCL_DEVICE_INLINE void ncclFlowLL128StoreMisaligned128(void* dst, uint64_t lo, 
   if (misalign16 & 1) ncclFlowLL128StorePiece<uint8_t, true>(p, lo, hi);
 }
 
-template <typename T>
+template <bool FastMisaligned, typename T>
 NCCL_DEVICE_INLINE void ncclFlowLL128StoreData(T* dst, uint64_t (&data)[NCCL_LL128_SHMEM_ELEMS_PER_THREAD], int nElts,
                                                int lane, bool flagThread, int misalign16, int misalign4) {
   constexpr int EltPerWord = sizeof(uint64_t) / sizeof(T);
@@ -216,7 +221,7 @@ NCCL_DEVICE_INLINE void ncclFlowLL128StoreData(T* dst, uint64_t (&data)[NCCL_LL1
       if (!flagThread || g % 2 == 0) {
         if (fullWord && misalign16 == 0) {
           ncclFlowLL128Store128((uint64_t*)(dst + eltOffset), data[2 * g], data[2 * g + 1]);
-        } else if (fullWord && sizeof(T) < 4 && misalign4 != 0) {
+        } else if (FastMisaligned && fullWord && sizeof(T) < 4 && misalign4 != 0) {
           // A 4-byte aligned destination is faster with the four 32-bit stores below than with three pieces. Larger
           // elements are always 4-byte aligned; the size test keeps this arm out of their kernels.
           ncclFlowLL128StoreMisaligned128(dst + eltOffset, data[2 * g], data[2 * g + 1], misalign16);
@@ -233,6 +238,17 @@ NCCL_DEVICE_INLINE void ncclFlowLL128StoreData(T* dst, uint64_t (&data)[NCCL_LL1
     }
   }
 }
+
+// Whether FlowOps declares `static constexpr bool LL128ExpectAlignedBuffers = true`. Its processor is then built
+// without the faster paths for misaligned buffers (see FastMisaligned above).
+template <typename FlowOps, typename = void>
+struct ncclFlowLL128ExpectsAligned {
+  static constexpr bool value = false;
+};
+template <typename FlowOps>
+struct ncclFlowLL128ExpectsAligned<FlowOps, decltype(void(FlowOps::LL128ExpectAlignedBuffers))> {
+  static constexpr bool value = FlowOps::LL128ExpectAlignedBuffers;
+};
 
 // Load a flag from the part's shared memory.
 NCCL_DEVICE_INLINE uint64_t ncclFlowLL128LoadSharedFlag(uint64_t const* sharedFlag) {
@@ -289,6 +305,7 @@ NCCL_DEVICE_INLINE void ncclFlowBase<Backend, SlicesPerChunk, MaxPeers>::process
   constexpr int DataWordsPerWarp = WireWordsPerWarp * NCCL_LL128_DATAELEMS / NCCL_LL128_LINEELEMS;
   constexpr int DataEltsPerWarp = DataWordsPerWarp * sizeof(uint64_t) / sizeof(T);
   Backend& backend = *static_cast<Backend*>(this);
+  constexpr bool FastMisaligned = !ncclFlowLL128ExpectsAligned<decltype(backend.operations)>::value;
   ncclFlowPartShmem& shmem = *partShmem;
   int const nWorkerWarps = workers.size() / 32;
   int const nDataElts = (int)nElts;
@@ -363,7 +380,7 @@ NCCL_DEVICE_INLINE void ncclFlowBase<Backend, SlicesPerChunk, MaxPeers>::process
       uint64_t peerData[NCCL_LL128_SHMEM_ELEMS_PER_THREAD];
       bool dataValid = nSrc != 0;
       if (dataValid) {
-        ncclFlowLL128LoadDataBegin(data, src, sliceElts, lane, flagThread, srcMisalign16, srcMisalign4);
+        ncclFlowLL128LoadDataBegin<FastMisaligned>(data, src, sliceElts, lane, flagThread, srcMisalign16, srcMisalign4);
         src += eltIncrement;
       }
 
@@ -390,7 +407,7 @@ NCCL_DEVICE_INLINE void ncclFlowBase<Backend, SlicesPerChunk, MaxPeers>::process
         }
       }
       if (nDst != 0) {
-        ncclFlowLL128StoreData(dst, data, sliceElts, lane, flagThread, dstMisalign16, dstMisalign4);
+        ncclFlowLL128StoreData<FastMisaligned>(dst, data, sliceElts, lane, flagThread, dstMisalign16, dstMisalign4);
         dst += eltIncrement;
       }
     }

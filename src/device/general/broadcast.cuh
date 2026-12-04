@@ -9,7 +9,7 @@
 #include "kernel.cuh"
 #include "genk.cuh"
 
-template <ncclFlowProtocol Protocol, bool EnableProfiler>
+template <ncclFlowProtocol Protocol, bool EnableProfiler, typename FlowOps = ncclGenkFlowOps>
 __device__ __forceinline__ void ncclGenkRun_Broadcast_Ring_Flow(ncclGenkDevWorkArgs const* args) {
   using ProtocolTraits = ncclGenkProtocolTraits<Protocol>;
   ncclGenkArgsHandler handler{args};
@@ -31,12 +31,12 @@ __device__ __forceinline__ void ncclGenkRun_Broadcast_Ring_Flow(ncclGenkDevWorkA
 #if !defined(NCCL_OS_WINDOWS)
   ncclFlowConfig<ncclGenkGinBackendMask> const flowConfig =
     ncclGenkRingGinConfig<Protocol, ncclGenkGinBackendMask>(args->kcomm, channelId);
-  ncclFlowProcessor<ncclGenkGinBackendMask, nSlicesPerChunk, maxPeers, Protocol, ncclGenkFlowOps> flow(
-    ncclGenkFlowOps{}, comm, flowConfig, sendPeers, nPeers, recvPeers, nPeers, channelId, nWorkerWarps, flowShmem);
+  ncclFlowProcessor<ncclGenkGinBackendMask, nSlicesPerChunk, maxPeers, Protocol, FlowOps> flow(
+    FlowOps{}, comm, flowConfig, sendPeers, nPeers, recvPeers, nPeers, channelId, nWorkerWarps, flowShmem);
 #else
   ncclFlowConfig<0> const flowConfig = ncclGenkRingLsaConfig<Protocol>(args->kcomm);
-  ncclFlowProcessor<0, nSlicesPerChunk, maxPeers, Protocol, ncclGenkFlowOps> flow(
-    ncclGenkFlowOps{}, comm, flowConfig, sendPeers, nPeers, recvPeers, nPeers, channelId, nWorkerWarps, flowShmem);
+  ncclFlowProcessor<0, nSlicesPerChunk, maxPeers, Protocol, FlowOps> flow(
+    FlowOps{}, comm, flowConfig, sendPeers, nPeers, recvPeers, nPeers, channelId, nWorkerWarps, flowShmem);
 #endif
   int const minChunkElts = args->minChunkPayloadBytes;
   constexpr int maxChunkElts = ProtocolTraits::RingChunkPayloadBytes;
@@ -110,7 +110,17 @@ __device__ __forceinline__ void ncclGenkRun_Broadcast_Ring_LL(ncclGenkDevWorkArg
   ncclGenkRun_Broadcast_Ring_Flow<ncclFlowProtocolLL, EnableProfiler>(args);
 }
 
+// Every launch with a buffer that is not 16-byte aligned; see ncclGenkLL128Split.
+template <bool EnableProfiler>
+__device__ __noinline__ void ncclGenkRunMisaligned_Broadcast_Ring_LL128(ncclGenkDevWorkArgs const* args) {
+  ncclGenkRun_Broadcast_Ring_Flow<ncclFlowProtocolLL128, EnableProfiler, ncclGenkFlowOps>(args);
+}
+
 template <bool EnableProfiler>
 __device__ __forceinline__ void ncclGenkRun_Broadcast_Ring_LL128(ncclGenkDevWorkArgs const* args) {
-  ncclGenkRun_Broadcast_Ring_Flow<ncclFlowProtocolLL128, EnableProfiler>(args);
+  if (!ncclGenkLL128BuffersAligned<uint8_t, /*PerRankPieces=*/false>(args)) {
+    ncclGenkRunMisaligned_Broadcast_Ring_LL128<EnableProfiler>(args);
+    return;
+  }
+  ncclGenkRun_Broadcast_Ring_Flow<ncclFlowProtocolLL128, EnableProfiler, ncclGenkFlowOpsAligned>(args);
 }

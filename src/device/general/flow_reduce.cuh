@@ -40,4 +40,9 @@ struct ncclGenkFlowOps {
   }
 };
 
+// The same policy for a kernel body that only runs with 16-byte aligned buffers; see ncclGenkLL128Split.
+struct ncclGenkFlowOpsAligned : ncclGenkFlowOps {
+  static constexpr bool LL128ExpectAlignedBuffers = true;
+};
+
 #endif // NCCL_DEVICE_GENERAL_FLOW_REDUCE_H_

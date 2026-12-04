@@ -45,6 +45,14 @@
 #endif
 #endif
 
+#ifndef NCCL_GIN_MRC_ENABLE
+#if CUDA_VERSION >= 13000 && __CUDA_ARCH__ >= 1000
+#define NCCL_GIN_MRC_ENABLE 1
+#else
+#define NCCL_GIN_MRC_ENABLE 0
+#endif
+#endif
+
 enum ncclGinOptFlags {
   ncclGinOptFlagsDefault = 0,
   ncclGinOptFlagsMaySkipCreditCheck = (1 << 0),
@@ -56,7 +64,8 @@ enum ncclGinOptFlags {
   (((NCCL_GIN_PROXY_ENABLE) ? 1u : 0u) << (unsigned)NCCL_NET_DEVICE_GIN_PROXY | \
    ((NCCL_GIN_GDAKI_ENABLE) ? 1u : 0u) << (unsigned)NCCL_NET_DEVICE_GIN_GDAKI | \
    ((NCCL_GIN_GPI_ENABLE) ? 1u : 0u) << (unsigned)NCCL_NET_DEVICE_GIN_GPI | \
-   ((NCCL_GIN_EFA_GDA_ENABLE) ? 1u : 0u) << (unsigned)NCCL_NET_DEVICE_GIN_EFA_GDA)
+   ((NCCL_GIN_EFA_GDA_ENABLE) ? 1u : 0u) << (unsigned)NCCL_NET_DEVICE_GIN_EFA_GDA | \
+   ((NCCL_GIN_MRC_ENABLE) ? 1u : 0u) << (unsigned)NCCL_NET_DEVICE_GIN_MRC_GDA)
 
 #ifdef __CUDACC__
 // Resource sharing mode for a given ncclGin instance.
@@ -77,6 +86,7 @@ struct ncclGinCtx {
   void* handle;
   int contextId;
   uint8_t resourceSharingMode;
+  uint32_t* abortFlag;
 };
 
 template <unsigned backendMask>
@@ -219,6 +229,14 @@ template <ncclNetDeviceType backend>
 struct ncclGinApi_BarrierOptions {
   NCCL_DEVICE_INLINE static ncclGinBarrierOptions_t call(ncclGinCtx);
 };
+
+// Best-effort, non-blocking progress hook invoked from the signal/counter read and wait loops. The
+// default is a no-op; a backend whose device code must run to advance counters or serve requests
+// (e.g. MRC, which has no atomics or RDMA Read) specializes it.
+template <ncclNetDeviceType backend>
+struct ncclGinApi_Progress {
+  NCCL_DEVICE_INLINE static void call(ncclGinCtx) {}
+};
 #endif
 
 #ifdef __CUDACC__
@@ -245,6 +263,11 @@ NCCL_DEVICE_INLINE static decltype(auto) ncclGinCall(ncclGinCtx_M<beMask> ctx, A
   case (int)NCCL_NET_DEVICE_GIN_EFA_GDA:
     if (!(1 & (beMask >> (int)NCCL_NET_DEVICE_GIN_EFA_GDA))) __builtin_unreachable();
     return ApiFn<NCCL_NET_DEVICE_GIN_EFA_GDA>::call(ctx, static_cast<Arg&&>(arg)...);
+#endif
+#if NCCL_GIN_MRC_ENABLE
+  case (int)NCCL_NET_DEVICE_GIN_MRC_GDA:
+    if (!(1 & (beMask >> (int)NCCL_NET_DEVICE_GIN_MRC_GDA))) __builtin_unreachable();
+    return ApiFn<NCCL_NET_DEVICE_GIN_MRC_GDA>::call(ctx, static_cast<Arg&&>(arg)...);
 #endif
   default:
     __builtin_unreachable();

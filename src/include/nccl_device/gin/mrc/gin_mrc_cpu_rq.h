@@ -83,8 +83,8 @@ struct ncclGinMrcSignal {
   uint64_t value;
 };
 
-NCCL_DEVICE_INLINE static ncclGinMrcSignal encodeSignal(bool hasSignal, uint32_t signalId,
-                                                        ncclGinSignalOp_t signalOp, uint64_t signalOpArg) {
+NCCL_DEVICE_INLINE static ncclGinMrcSignal encodeSignal(bool hasSignal, uint32_t signalId, ncclGinSignalOp_t signalOp,
+                                                        uint64_t signalOpArg) {
   ncclGinMrcSignal s = {0, signalId, 0};
   if (!hasSignal) return s;
   assert(signalId <= NCCL_GIN_MRC_SIGNAL_IMM_ID_MASK && "MRC GIN: signal id exceeds the signal map id space");
@@ -187,7 +187,8 @@ NCCL_DEVICE_INLINE static uint64_t write(doca_gpu_dev_verbs_qp* qp, doca_gpu_dev
   // doca_gpu_dev_verbs_put_immediate() packs GPUNetIO's immediate layout, so post its WQEs here with
   // the MRC immediate.
   const uint32_t numChunks =
-    bytes == 0 ? 1 : doca_gpu_dev_verbs_div_ceil_aligned_pow2_32bits(bytes, DOCA_GPUNETIO_VERBS_MAX_TRANSFER_SIZE_SHIFT);
+    bytes == 0 ? 1 :
+                 doca_gpu_dev_verbs_div_ceil_aligned_pow2_32bits(bytes, DOCA_GPUNETIO_VERBS_MAX_TRANSFER_SIZE_SHIFT);
   const uint64_t base_wqe_idx =
     doca_gpu_dev_verbs_reserve_wq_slots<resource_sharing_mode, DOCA_GPUNETIO_VERBS_QP_SQ, kCqType>(qp, numChunks);
   uint64_t wqe_idx = base_wqe_idx;
@@ -200,7 +201,8 @@ NCCL_DEVICE_INLINE static uint64_t write(doca_gpu_dev_verbs_qp* qp, doca_gpu_dev
     doca_gpu_dev_verbs_wqe_prepare_write(
       qp, doca_gpu_dev_verbs_get_wqe_ptr(qp, wqe_idx), wqe_idx,
       last ? DOCA_GPUNETIO_IB_MLX5_OPCODE_RDMA_WRITE_IMM : DOCA_GPUNETIO_IB_MLX5_OPCODE_RDMA_WRITE,
-      doca_gpu_dev_verbs_get_ctrl_flags<DOCA_GPUNETIO_VERBS_QP_SQ, kCqType>(qp, DOCA_GPUNETIO_VERBS_GPU_CODE_OPT_DEFAULT),
+      doca_gpu_dev_verbs_get_ctrl_flags<DOCA_GPUNETIO_VERBS_QP_SQ, kCqType>(qp,
+                                                                            DOCA_GPUNETIO_VERBS_GPU_CODE_OPT_DEFAULT),
       last ? imm : 0, raddr.addr + (i * DOCA_GPUNETIO_VERBS_MAX_TRANSFER_SIZE), raddr.key,
       laddr.addr + (i * DOCA_GPUNETIO_VERBS_MAX_TRANSFER_SIZE), laddr.key, size_);
     remaining -= size_;
@@ -208,8 +210,8 @@ NCCL_DEVICE_INLINE static uint64_t write(doca_gpu_dev_verbs_qp* qp, doca_gpu_dev
   doca_gpu_dev_verbs_mark_wqes_ready<resource_sharing_mode>(qp, base_wqe_idx, wqe_idx);
   // Same submit scope as doca_gpu_dev_verbs_put_immediate().
   constexpr enum doca_gpu_dev_verbs_sync_scope submitScope =
-    resource_sharing_mode == DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_GPU ? DOCA_GPUNETIO_VERBS_SYNC_SCOPE_THREAD
-                                                                           : DOCA_GPUNETIO_VERBS_SYNC_SCOPE_GPU;
+    resource_sharing_mode == DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_GPU ? DOCA_GPUNETIO_VERBS_SYNC_SCOPE_THREAD :
+                                                                             DOCA_GPUNETIO_VERBS_SYNC_SCOPE_GPU;
   doca_gpu_dev_verbs_submit<resource_sharing_mode, submitScope, kNicHandler>(qp, wqe_idx + 1);
   return wqe_idx;
 }
@@ -230,8 +232,9 @@ NCCL_DEVICE_INLINE static uint64_t writeSignaled(ncclGinMrcGPUContext* mrc, doca
     (bytes == 0) ? 0 : doca_gpu_dev_verbs_div_ceil_aligned_pow2(bytes, DOCA_GPUNETIO_VERBS_MAX_TRANSFER_SIZE_SHIFT);
   uint32_t num_bare = (num_data > 0) ? (sig.n > 0 ? sig.n - 1 : 0) : sig.n;
   if (num_data == 0 && num_bare == 0) num_bare = 1; // counter-only op without data
-  const uint64_t base_wqe_idx = doca_gpu_dev_verbs_reserve_wq_slots<resource_sharing_mode, DOCA_GPUNETIO_VERBS_QP_SQ,
-                                                                    kCqType>(qp, num_data + num_bare);
+  const uint64_t base_wqe_idx =
+    doca_gpu_dev_verbs_reserve_wq_slots<resource_sharing_mode, DOCA_GPUNETIO_VERBS_QP_SQ, kCqType>(qp,
+                                                                                                   num_data + num_bare);
   uint64_t wqe_idx = base_wqe_idx;
 
   size_t remaining = bytes;
@@ -349,7 +352,8 @@ NCCL_DEVICE_INLINE static void rdwServe(ncclGinCtx ctx, ncclGinMrcGPUContext* mr
     for (uint32_t s = 0; s < desc.nsub && ok; s++) {
       const ncclGinMrcGetSub& sub = desc.sub[s];
       const uint64_t srcOff = ((uint64_t)sub.src_hi << 32) | sub.src_lo;
-      ok = sub.len != 0 && sub.len <= kRdwMaxSubBytes && rdwLookupSource(table, sub.src_key, srcOff, sub.len, &lkeys[s]);
+      ok =
+        sub.len != 0 && sub.len <= kRdwMaxSubBytes && rdwLookupSource(table, sub.src_key, srcOff, sub.len, &lkeys[s]);
     }
   }
 
@@ -367,10 +371,9 @@ NCCL_DEVICE_INLINE static void rdwServe(ncclGinCtx ctx, ncclGinMrcGPUContext* mr
 
   // The response is a zero-length Write-with-Immediate: its immediate is all the requester needs.
   const doca_gpu_dev_verbs_addr none = {};
-  write<resource_sharing_mode>(
-    qp, bareTarget(mrc, requester), none, 0, /*useImm=*/true,
-    NCCL_GIN_MRC_SIGNAL_IMM(rdwResponseId(mrc, ctx.nRanks, ctx.rank, ok), (uint32_t)id & NCCL_GIN_MRC_RDW_SEQ_MASK,
-                            false));
+  write<resource_sharing_mode>(qp, bareTarget(mrc, requester), none, 0, /*useImm=*/true,
+                               NCCL_GIN_MRC_SIGNAL_IMM(rdwResponseId(mrc, ctx.nRanks, ctx.rank, ok),
+                                                       (uint32_t)id & NCCL_GIN_MRC_RDW_SEQ_MASK, false));
 }
 
 NCCL_DEVICE_INLINE static void rdwServeDispatch(ncclGinCtx ctx, ncclGinMrcGPUContext* mrc, doca_gpu_dev_verbs_qp* qp,
@@ -394,8 +397,7 @@ NCCL_DEVICE_INLINE static void rdwServeDispatch(ncclGinCtx ctx, ncclGinMrcGPUCon
 // them with the plugin's CPU fallback through the requester's host-memory serve state: a try-lock,
 // so a GPU thread that finds the CPU serving moves on. `hint` is the GPU's view of served.
 NCCL_DEVICE_INLINE static void rdwServeShared(ncclGinCtx ctx, ncclGinMrcGPUContext* mrc, doca_gpu_dev_verbs_qp* qp,
-                                              ncclGinMrcRdwServe* s, uint64_t* hint, uint64_t* signals,
-                                              int requester) {
+                                              ncclGinMrcRdwServe* s, uint64_t* hint, uint64_t* signals, int requester) {
   cuda::atomic_ref<int32_t, cuda::thread_scope_system> lock(s->lock);
   int32_t unlocked = NCCL_GIN_MRC_RDW_SERVE_FREE;
   if (!lock.compare_exchange_strong(unlocked, NCCL_GIN_MRC_RDW_SERVE_GPU, cuda::memory_order_acquire,
@@ -472,11 +474,10 @@ NCCL_DEVICE_INLINE static void progress(ncclGinCtx ctx) {
 // and is a no-op when it carries neither a signal nor a counter. Like data puts, a bare signal does
 // not wait for its completion: later reservations (slot availability) and flush() reap it.
 template <enum doca_gpu_dev_verbs_resource_sharing_mode resource_sharing_mode, typename Coop>
-NCCL_DEVICE_INLINE static void putImplMode(ncclGinCtx ctx, Coop coop, int peer, bool hasWins,
-                                           ncclGinWindow_t dstWin, size_t dstOff, ncclGinWindow_t srcWin, size_t srcOff,
-                                           size_t bytes, const ncclGinMrcSignal& sig, bool hasCounter,
-                                           uint32_t counterId, cuda::thread_scope required, cuda::thread_scope given,
-                                           uint32_t optFlags) {
+NCCL_DEVICE_INLINE static void putImplMode(ncclGinCtx ctx, Coop coop, int peer, bool hasWins, ncclGinWindow_t dstWin,
+                                           size_t dstOff, ncclGinWindow_t srcWin, size_t srcOff, size_t bytes,
+                                           const ncclGinMrcSignal& sig, bool hasCounter, uint32_t counterId,
+                                           cuda::thread_scope required, cuda::thread_scope given, uint32_t optFlags) {
   using nccl::utility::loadConst;
   (void)optFlags;
   coop.sync();
@@ -598,8 +599,8 @@ NCCL_DEVICE_INLINE static void putValueImpl(ncclGinCtx ctx, Coop coop, int peer,
 // cannot starve one another).
 template <enum doca_gpu_dev_verbs_resource_sharing_mode resource_sharing_mode>
 NCCL_DEVICE_INLINE static void rdwPostGets(ncclGinCtx ctx, ncclGinMrcGPUContext* mrc, doca_gpu_dev_verbs_qp* qp,
-                                           int peer, uint32_t srcKey, uint64_t srcOff, uint32_t dstKey,
-                                           uint64_t dstOff, size_t bytes) {
+                                           int peer, uint32_t srcKey, uint64_t srcOff, uint32_t dstKey, uint64_t dstOff,
+                                           size_t bytes) {
   using nccl::utility::loadConst;
   ncclGinMrcPeerState* state = loadConst(&mrc->peers) + peer;
   const uint32_t window = loadConst(&mrc->rdw_window);
@@ -611,8 +612,7 @@ NCCL_DEVICE_INLINE static void rdwPostGets(ncclGinCtx ctx, ncclGinMrcGPUContext*
 
   cuda::atomic_ref<int, cuda::thread_scope_device> lock(state->get_lock);
   int unlocked = 0;
-  while (!lock.compare_exchange_weak(unlocked, 1, cuda::memory_order_acquire, cuda::memory_order_relaxed))
-    unlocked = 0;
+  while (!lock.compare_exchange_weak(unlocked, 1, cuda::memory_order_acquire, cuda::memory_order_relaxed)) unlocked = 0;
 
   cuda::atomic_ref<uint64_t, cuda::thread_scope_device> issued(state->get_issued);
   uint64_t id = issued.load(cuda::memory_order_relaxed);
@@ -675,16 +675,16 @@ NCCL_DEVICE_INLINE static void getImplMode(ncclGinCtx ctx, Coop coop, int peer, 
       laddr.key = loadConst(&remoteMh->lkey);
       write<resource_sharing_mode>(qp, raddr, laddr, bytes, /*useImm=*/false, 0);
     } else {
-      rdwPostGets<resource_sharing_mode>(ctx, mrc, qp, peer, loadConst(loadConst(&remoteMh->rkeys) + peer),
-                                         remoteOff, dstKey, localOff, bytes);
+      rdwPostGets<resource_sharing_mode>(ctx, mrc, qp, peer, loadConst(loadConst(&remoteMh->rkeys) + peer), remoteOff,
+                                         dstKey, localOff, bytes);
     }
   }
   coop.sync();
 }
 
 template <typename Coop>
-NCCL_DEVICE_INLINE static void getImpl(ncclGinCtx ctx, Coop coop, int peer, ncclGinWindow_t remoteWin,
-                                       size_t remoteOff, ncclGinWindow_t localWin, size_t localOff, size_t bytes) {
+NCCL_DEVICE_INLINE static void getImpl(ncclGinCtx ctx, Coop coop, int peer, ncclGinWindow_t remoteWin, size_t remoteOff,
+                                       ncclGinWindow_t localWin, size_t localOff, size_t bytes) {
   switch ((ncclGinResourceSharingMode)ctx.resourceSharingMode) {
   case NCCL_GIN_RESOURCE_SHARING_THREAD:
     getImplMode<DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_EXCLUSIVE>(ctx, coop, peer, remoteWin, remoteOff, localWin,
@@ -704,9 +704,9 @@ NCCL_DEVICE_INLINE static void getImpl(ncclGinCtx ctx, Coop coop, int peer, nccl
 // Wait until every get to this peer issued before `ticket` (low 32 bits of get_issued) has been
 // answered, driving progress while spinning. Returns ncclRemoteError if any answer was an error.
 template <bool HasTimeout>
-NCCL_DEVICE_INLINE static ncclResult_t rdwWaitGets(ncclGinCtx ctx, ncclGinMrcGPUContext* mrc, int peer,
-                                                   uint32_t ticket, uint32_t* abortFlag, uint64_t startCycle,
-                                                   uint64_t timeoutCycles, uint32_t& steps) {
+NCCL_DEVICE_INLINE static ncclResult_t rdwWaitGets(ncclGinCtx ctx, ncclGinMrcGPUContext* mrc, int peer, uint32_t ticket,
+                                                   uint32_t* abortFlag, uint64_t startCycle, uint64_t timeoutCycles,
+                                                   uint32_t& steps) {
   (void)startCycle;
   (void)timeoutCycles;
   uint64_t errors = 0;
@@ -742,8 +742,8 @@ NCCL_DEVICE_INLINE static void flushAsyncImpl(ncclGinCtx ctx, int peer, ncclGinR
   req->sq_rsvd_index = doca_gpu_dev_verbs_atomic_read<uint64_t, doca_sharing_mode>(&qp->sq_rsvd_index);
   ncclGinMrcPeerState* peers = nccl::utility::loadConst(&mrc->peers);
   req->get_ticket = peers ? (uint32_t)cuda::atomic_ref<uint64_t, cuda::thread_scope_device>(peers[peer].get_issued)
-                              .load(cuda::memory_order_acquire)
-                          : 0;
+                              .load(cuda::memory_order_acquire) :
+                            0;
 }
 
 template <bool HasTimeout, enum doca_gpu_dev_verbs_resource_sharing_mode doca_sharing_mode>

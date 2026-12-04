@@ -39,8 +39,7 @@ struct ncclGinMrcRequest {
   uint32_t get_ticket; // low 32 bits of the peer's get_issued at flushAsync time
   uint64_t sq_rsvd_index;
 };
-static_assert(sizeof(ncclGinMrcRequest) <= sizeof(ncclGinRequest_t),
-              "ncclGinMrcRequest must fit in ncclGinRequest_t");
+static_assert(sizeof(ncclGinMrcRequest) <= sizeof(ncclGinRequest_t), "ncclGinMrcRequest must fit in ncclGinRequest_t");
 
 // gin_mrc_cpu_rq.h implements the functions in nccl::gin::mrc for the API below: getCtx,
 // encodeSignal, putImpl, putValueImpl, getImpl, flushAsyncImpl, waitImpl, flushImpl, progress,

@@ -20,6 +20,7 @@
 #include <inttypes.h>
 
 NCCL_PARAM(SymNoWinEnable, "SYM_NOWIN_ENABLE", 0);
+NCCL_PARAM(TuningCrossFamilyEnable, "TUNING_CROSS_FAMILY_ENABLE", 0);
 
 void ncclTuningResultListFree(struct ncclTuningResultList_t* list) {
   struct ncclTuningResultListNode* node = list->head;
@@ -201,6 +202,10 @@ static ncclResult_t ncclTuningSelectBestTuning(
       bestFamily[family] = &tuning;
       bestScoreUs[family] = scoreUs;
     }
+  }
+  if (bestFamily[ncclTuningFamily_Sym] != nullptr && !ncclParamTuningCrossFamilyEnable()) {
+    bestFamily[ncclTuningFamily_GenK] = nullptr;
+    bestFamily[ncclTuningFamily_General] = nullptr;
   }
   // Compare family winners by latency; each SM family's own scoring policy is preserved.
   const struct ncclTuningResult_t* best = nullptr;

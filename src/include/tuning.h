@@ -150,6 +150,10 @@ struct ncclTuningContext_t {
 
   ssize_t threadThresholds[NCCL_NUM_ALGORITHMS][NCCL_NUM_PROTOCOLS];
   int maxThreads[NCCL_NUM_ALGORITHMS][NCCL_NUM_PROTOCOLS];
+
+  // CTA choices of the symmetric LSA model, reused by later calls with the same inputs. Created in
+  // ncclTuningInit unless NCCL_SYM_TUNING_CACHE=0, deleted in ncclTuningFinalize.
+  struct ncclSymkLsaCache* symkLsaCache;
 };
 
 ncclResult_t ncclTuningInit(struct ncclComm* comm);
@@ -166,6 +170,7 @@ double ncclTuningGetSmLatReduceScatterRailA2A(struct ncclComm* comm, bool ldmc);
 int ncclTuningCalcSatBlocksReduceScatterRailA2A(struct ncclComm* comm, bool ldmc);
 
 int64_t ncclParamSymNoWinEnable();
+int64_t ncclParamSymTuningCache();
 ncclResult_t ncclTuningComputeChunkSize(struct ncclComm* comm, int nChannels, size_t nBytes, ncclFunc_t func, int algo,
                                         int proto, int chunkSteps, int regBufType, bool nvlsTmaScatter,
                                         /*outputs*/ int* outChunkSize, int* outChunkSteps, int* outStepSize);

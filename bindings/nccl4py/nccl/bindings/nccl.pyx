@@ -5259,6 +5259,7 @@ class GinType(_cyb_IntEnum):
     GDAKI = NCCL_GIN_TYPE_GDAKI
     GPI = NCCL_GIN_TYPE_GPI
     EFA_GDA = NCCL_GIN_TYPE_EFA_GDA
+    MRC_GDA = NCCL_GIN_TYPE_MRC_GDA
     GIN_MAX_TYPES = NCCL_GIN_MAX_TYPES
 
 class CftTeamMode(_cyb_IntEnum):

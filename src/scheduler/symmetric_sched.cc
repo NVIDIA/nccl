@@ -97,7 +97,8 @@ static void setMinChunkPayloadBytes(struct ncclGenkDevWorkArgs* args, int minChu
 
 ncclResult_t ncclMakeSymmetricTaskList(struct ncclComm* comm, struct ncclTaskColl* task,
                                        struct ncclIntruQueue<struct ncclTaskColl, &ncclTaskColl::next>* symTaskQueue,
-                                       struct ncclTaskColl** remainTasksHead, bool* needGenkDevComm) {
+                                       struct ncclTaskColl** remainTasksHead, bool* needGenkDevComm,
+                                       bool tunerOobAllowed) {
   ncclResult_t ret = ncclSuccess;
   int fnOpTySymCount = 0;
   struct ncclTaskColl* tasksSymByFnOpTy[ncclNumFuncs * ncclNumDevRedOps * ncclNumTypes * ncclNumSymRegTypes];
@@ -238,12 +239,18 @@ ncclResult_t ncclMakeSymmetricTaskList(struct ncclComm* comm, struct ncclTaskCol
       NCCLCHECK(ncclGetCollNetSupport(comm, headTask, &input.collNetSupport));
       NCCLCHECK(ncclGetRegBuff(comm, headTask, &input.regBuff));
       struct ncclTuningResult_t bestTuning = NCCL_TUNING_RESULT_INIT;
+      // The tuner plugin has nothing to decide among symmetric kernels alone, as its cost table only holds general
+      // algorithms: this tuning never lets it use OOB collectives.
       NOWARN(ncclTuningCompute(&input, &bestTuning), NCCL_TUNING);
       // A GenK kernel takes the place of a legacy Ring or Tree kernel, so it runs only where no general algorithm is
       // cheaper, as on the new enqueue path: tune again with them.
       if (bestTuning.symKernelId != ncclSymkKernelId_Count &&
           ((1ull << bestTuning.symKernelId) & ncclGenkKernelMask())) {
         input.tuningMask |= (effAlgMask != 0 ? effAlgMask : NCCL_TUNING_MASK_ALL) & NCCL_TUNING_MASK_GENERAL_KERNELS;
+        // This tuning decides between the GenK kernel and the general algorithms, and every rank reaches it for the
+        // same batch, so the tuner plugin may synchronize here. Tasks that then fall back to a general algorithm
+        // are tuned once more in ncclGetAlgoInfo(), where it may synchronize again.
+        input.tunerOobAllowed = tunerOobAllowed;
         NCCLCHECK(ncclTuningCompute(&input, &bestTuning));
       }
       kernelId = (ncclSymkKernelId)bestTuning.symKernelId;

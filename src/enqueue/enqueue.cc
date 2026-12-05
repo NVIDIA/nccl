@@ -479,7 +479,9 @@ ncclResult_t ncclPrepareTasks(struct ncclComm* comm, bool* algoNeedConnect, bool
   int fnOpTyCount = 0;
 
   if (comm->symmetricSupport) {
-    NCCLCHECK(ncclMakeSymmetricTaskList(comm, task, &planner->collSymTaskQueue, &task, needGenkDevComm));
+    // As for ncclGetAlgoInfo() below, the tuner may synchronize unless simulating.
+    NCCLCHECK(ncclMakeSymmetricTaskList(comm, task, &planner->collSymTaskQueue, &task, needGenkDevComm,
+                                        /*tunerOobAllowed=*/simInfo == nullptr));
   }
 
   // Walk the size sorted tasks, binning them by (fn,op,ty).

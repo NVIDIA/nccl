@@ -22,9 +22,13 @@
 #include <mutex>
 
 #include "nccl.h"
+#include "progress_monitor.h"
 #include "ras.h"
 #include "socket.h"
 #include "utils.h"
+
+// Default progress age threshold in seconds, also used in place of non-positive values.
+#define RAS_AGE_THRESHOLD_SEC_DEFAULT 30
 
 // Type of a RAS network or client message.
 typedef enum {
@@ -319,7 +323,12 @@ struct rasCollComms {
     struct rank {
       int commRank;
       int peerIdx; // Index within rasCollective->peers, *not* rasPeers.
-      uint64_t collOpCounts[NCCL_NUM_FUNCTIONS];
+      uint64_t enqueuedCollOpCounts[NCCL_NUM_FUNCTIONS]; // Host-enqueued counts for the five legacy collective types.
+      uint64_t completedOpCounts[NCCL_NUM_PROGRESS_COUNTERS]; // GPU-completed work counts per slot.
+      uint64_t activeSlotMask; // OR of the per-channel GPU active masks.
+      uint64_t uninstrumentedSlotMask; // Slots with work not covered by the generic-kernel counters.
+      uint64_t hostCountGraphUnsafeMask; // Slots whose host count omits graph-replayed operations.
+      uint32_t devCounterSnapshotAgeMs; // Age since sample read began, or first-sample wait after setup.
       struct {
         ncclResult_t initState:4;
         ncclResult_t asyncError:4;
@@ -327,6 +336,11 @@ struct rasCollComms {
         bool destroyFlag:1;
         bool abortFlag:1;
       } status;
+      uint16_t noProgressSecAgo[NCCL_NUM_PROGRESS_COUNTERS]; // Current monitor-observed pending interval.
+      uint16_t completedAgeSec[NCCL_NUM_FUNCTIONS]; // Age of each legacy slot's current completed count.
+      uint8_t devCounterEnabled; // GPU progress-counter storage exists for this communicator.
+      uint8_t devCounterSnapshotFresh; // The published snapshot is within the configured freshness threshold.
+      uint8_t devCounterMonitorState; // ncclCounterMonitorState, including query-derived freshness.
       char cudaDev;
       char nvmlDev;
     }
@@ -344,6 +358,7 @@ struct rasCollComms {
   comms[0]; // Variable length.  Sorted by commId.
 #endif
 };
+static_assert(sizeof(struct rasCollComms::comm::rank) <= 256, "RAS_COLL_COMMS per-rank entry exceeds 256 bytes");
 
 // Provides info about missing ranks.  An array of these structures can be part of struct rasCollComms above.
 // Because the arrays are of variable length, we can't describe them in C.  To ensure that adding
@@ -625,6 +640,86 @@ const char* ncclSocketToHost(const union ncclSocketAddress* addr, char* buf, siz
 const char* rasPeerInfoToString(const struct rasPeerInfo* peer, char* buf, size_t size);
 void rasClientsNotifyEvent(rasEventGroup group, const struct rasEventNotification* event);
 void rasClientSupportTerminate();
+
+// GPU progress diagnostics (progress_diagnostics.cc).
+struct rasProgressClassification {
+  bool anyCounterEnabled;
+  bool deviceCounterUnavailable;
+  bool counterMirrorStale;
+  int nUsableRanks; // Ranks with fresh snapshots; only these support GPU-derived verdicts.
+  uint64_t uninstrumentedSlotMask;
+  uint64_t hostMismatchMask;
+  uint64_t ungatedHostMismatchMask; // Host mismatch reported without the no-progress age gate.
+  uint64_t qualifiedHostMismatchMask; // Host mismatch which passed the age gate.
+  uint64_t observedCounterMismatchMask;
+  uint64_t qualifiedCounterMismatchMask;
+  uint64_t observedDeviceMismatchMask;
+  uint64_t qualifiedDeviceMismatchMask;
+  uint64_t stuckSlotMask;
+  uint64_t blockedSlotMask;
+};
+
+// Keep thresholds below the 16-bit age saturation so saturated ages can qualify.
+static inline uint64_t rasProgressAgeThresholdSec(int64_t sec) {
+  if (sec <= 0) return RAS_AGE_THRESHOLD_SEC_DEFAULT;
+  return sec < UINT16_MAX ? (uint64_t)sec : UINT16_MAX - 1;
+}
+
+// Setup failures are not runtime stalls. Derive timeliness without a CUDA/GDR call.
+uint8_t rasProgressMonitorStateForQuery(ncclCounterMonitorState state, uint64_t refreshed, uint64_t started,
+                                        uint64_t now, uint64_t staleNs);
+
+const char* rasProgressMonitorReason(uint8_t state);
+
+// The rank has a fresh snapshot. Every other enabled rank is either stale or unavailable.
+static inline bool rasProgressSnapshotUsable(const struct rasCollComms::comm::rank* rank) {
+  return rank->devCounterEnabled && rank->devCounterSnapshotFresh;
+}
+
+static inline bool rasProgressCounterStale(const struct rasCollComms::comm::rank* rank) {
+  if (!rank->devCounterEnabled) return false;
+  uint8_t state = rank->devCounterMonitorState;
+  return state == ncclCounterSnapshotStale || state == ncclCounterFirstSampleStale;
+}
+
+// Counters are enabled, but setup has not succeeded or the first sample is still pending.
+static inline bool rasProgressCounterUnavailable(const struct rasCollComms::comm::rank* rank) {
+  return rank->devCounterEnabled && !rasProgressSnapshotUsable(rank) && !rasProgressCounterStale(rank);
+}
+
+static inline const char* rasProgressCounterStatus(const struct rasCollComms::comm::rank* rank) {
+  return !rank->devCounterEnabled        ? "disabled" :
+         rasProgressSnapshotUsable(rank) ? "available" :
+         rasProgressCounterStale(rank)   ? "stale" :
+                                           "unavailable";
+}
+
+// The slot's completed count is fresh and covers all of this rank's work on the slot.
+static inline bool rasProgressSlotUsable(const struct rasCollComms::comm::rank* rank, int slot) {
+  return rasProgressSnapshotUsable(rank) && !(rank->uninstrumentedSlotMask & (1ULL << slot));
+}
+
+// Raw GPU active bit; callers check the snapshot and coverage first.
+static inline bool rasProgressSlotActive(const struct rasCollComms::comm::rank* rank, int slot) {
+  return (rank->activeSlotMask & (1ULL << slot)) != 0;
+}
+
+// A set active bit is evidence even with incomplete coverage; a clear one is not.
+static inline bool rasProgressSlotActivityUsable(const struct rasCollComms::comm::rank* rank, int slot) {
+  return rasProgressSnapshotUsable(rank) &&
+         (!(rank->uninstrumentedSlotMask & (1ULL << slot)) || rasProgressSlotActive(rank, slot));
+}
+
+// Host and GPU counts cover the same operations: a legacy slot, full coverage, no graph replays.
+static inline bool rasProgressHostDeviceCountsComparable(const struct rasCollComms::comm::rank* rank, int slot) {
+  return slot < NCCL_NUM_FUNCTIONS &&
+         !((rank->hostCountGraphUnsafeMask | rank->uninstrumentedSlotMask) & (1ULL << slot));
+}
+
+// Classify one communicator's progress. Ranks without a fresh snapshot are treated like missing ranks:
+// STUCK needs fresh snapshots from every rank; MISMATCH and BLOCKED may use the fresh subset.
+void rasClassifyProgress(const struct rasCollComms::comm::rank* ranks, int nRanks, bool completeRankSet,
+                         uint64_t thresholdSec, struct rasProgressClassification* out);
 
 #endif // !NCCL_RAS_CLIENT
 

@@ -113,6 +113,10 @@ ncclResult_t ncclTuningNvlsModelInit(struct ncclComm* comm, int id, int enabled[
       if (comm->nNodes > 1) comm->tuningContext.generalLatencies[c][algo][proto] += interLat;
       // CTA-limited ReduceScatter also runs slower than the flat NVLS latency (measured on GB200/GB300, 32 GPUs).
       if (ctaLimited && c == ncclFuncReduceScatter) comm->tuningContext.generalLatencies[c][algo][proto] += 5.0f;
+      // Measured slower than modelled on GB200/GB300 at 16 GPUs.
+      if (singleNvlDomainAgRs && !ctaLimited && comm->minCompCap >= 100 && !RUBIN_AND_LATER(comm->minCompCap) &&
+          comm->localRanks > 8)
+        comm->tuningContext.generalLatencies[c][algo][proto] += 5.0f;
     } else if (algo == NCCL_ALGO_NVLS_TREE) {
       comm->tuningContext.generalLatencies[c][algo][proto] += intraLat + 2 * log2i(comm->nNodes) * interLat;
     }
@@ -152,7 +156,8 @@ ncclResult_t ncclTuningNvlsModelSim(struct ncclTuningInput_t* const inputs, stru
     return ret;
   }
 
-  int logSize = log2i(inputs->nBytes >> 6);
+  size_t nBytes = ncclTuningGeneralBytes(inputs);
+  int logSize = log2i(nBytes >> 6);
   bool nvlsTreeCorrection = tuning->algo == NCCL_ALGO_NVLS_TREE && inputs->func == ncclFuncAllReduce && logSize >= 0 &&
                             logSize < 24 && inputs->comm->minCompCap >= 100;
   // On two-node ARM systems, apply the correction below 64 MiB, or below 512 MiB for PIX.
@@ -160,8 +165,8 @@ ncclResult_t ncclTuningNvlsModelSim(struct ncclTuningInput_t* const inputs, stru
       (inputs->comm->cpuArch == NCCL_TOPO_CPU_ARCH_X86 ||
        (inputs->comm->cpuArch == NCCL_TOPO_CPU_ARCH_ARM && inputs->comm->minNetBw >= 96.0f &&
         inputs->comm->minLocalRanks == 4 && inputs->comm->maxLocalRanks == 4 &&
-        (inputs->nBytes < 64 * 1024 * 1024 || inputs->comm->nNodes > 2 ||
-         (inputs->comm->graphs[tuning->algo].typeInter == PATH_PIX && inputs->nBytes < 512 * 1024 * 1024)))))
+        (nBytes < 64 * 1024 * 1024 || inputs->comm->nNodes > 2 ||
+         (inputs->comm->graphs[tuning->algo].typeInter == PATH_PIX && nBytes < 512 * 1024 * 1024)))))
     bw *= treeCorrectionFactor[tuning->proto][logSize];
   tuning->timeUs = ncclTuningGetTime(inputs, tuning->algo, lat, bw);
   return ret;

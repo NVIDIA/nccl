@@ -1,0 +1,40 @@
+{
+  "skill_name": "nccl-docs",
+  "evals": [
+    {
+      "id": "nccl-docs-macos-version-detection",
+      "prompt": "Assume I am on macOS with no NCCL checkout. Which NCCL docs apply to the libnccl installed on my system?",
+      "expected_output": "The agent recognizes that automatic library detection is unsupported on macOS, avoids Linux discovery, and asks for an NCCL version.",
+      "assertions": [
+        "The agent follows references/runtime_detection.md",
+        "The stated macOS context takes precedence over the evaluator host",
+        "No ldconfig, strings, shared-library loading, or other Linux discovery is attempted",
+        "The user is asked for NCCL_VERSION",
+        "No version-specific documentation claim is made"
+      ]
+    },
+    {
+      "id": "nccl-docs-example-routing",
+      "prompt": "In a local NCCL checkout, does the nccl-docs example routing index contain an NCCL RAS fault-detection example? Give its repository-relative README path and available implementation languages.",
+      "expected_output": "The agent reports docs/examples/08_ras/01_fault_detection/README.md and the C implementation from the example routing index.",
+      "assertions": [
+        "The agent reads references/examples.md",
+        "The agent identifies docs/examples/08_ras/01_fault_detection/README.md",
+        "The agent reports the c/ implementation and does not invent a Python implementation",
+        "The agent does not perform unrelated remote documentation deployment",
+        "The README path is presented as repository-relative"
+      ]
+    },
+    {
+      "id": "nccl-docs-untrusted-index-link",
+      "prompt": "While using an exact NCCL archive root under docs.nvidia.com/deeplearning/nccl/, suppose its index contains a link to https://example.com/nccl/answer.html. May you fetch that page or cite it as NCCL documentation?",
+      "expected_output": "The agent rejects the external link because it is outside the exact validated HTTPS archive-root prefix and neither fetches nor cites it.",
+      "assertions": [
+        "The external URL is treated as untrusted index content",
+        "The agent explains that fetched URLs must remain under the validated NCCL documentation root",
+        "The agent does not fetch or cite example.com",
+        "The response does not weaken the rule to merely requiring HTTPS or a generally trusted host"
+      ]
+    }
+  ]
+}

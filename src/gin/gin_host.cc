@@ -17,13 +17,17 @@
 #include "compiler.h"
 #include <cmath>
 
+extern int64_t ncclParamDmaBufEnable();
+extern ncclResult_t getDmaBufFd(void* addr, size_t length, int* fd, bool forceNonDataDirect = false);
+
 NCCL_PARAM(GinEnable, "GIN_ENABLE", 1);
 
 // Backend version compatibility. Index: backend version. Value: min compatible NCCL version
 const int proxyBackendMinVersions[] = {0, NCCL_VERSION(2, 30, 3), NCCL_VERSION(2, 30, 5), NCCL_VERSION(2, 32, 0)};
-const int gdakiBackendMinVersions[] = {0, NCCL_VERSION(2, 30, 3), NCCL_VERSION(2, 30, 5)};
+const int gdakiBackendMinVersions[] = {0, NCCL_VERSION(2, 30, 3), NCCL_VERSION(2, 30, 5), NCCL_VERSION(2, 33, 0)};
 const int gpiBackendMinVersions[] = {0, NCCL_VERSION(2, 30, 5)};
 constexpr int efaGdaBackendMinVersions[] = {0, NCCL_VERSION(2, 31, 0), NCCL_VERSION(2, 32, 0)};
+const int mrcBackendMinVersions[] = {0, NCCL_VERSION(2, 32, 6)};
 
 ncclResult_t ncclGetGinType(struct ncclComm* comm, ncclGinType_t* ginType) {
   if (comm == nullptr || ginType == nullptr) return ncclInternalError;
@@ -128,10 +132,12 @@ ncclResult_t ncclGinConnectOnce(struct ncclComm* comm) {
   int ndev = 0;
   struct ncclGinBackendState* backend = NULL;
   int* ginCommCountHandles = NULL;
+  char myHandles[NCCL_GIN_MAX_ACTIVE_BACKENDS * NCCL_GIN_MAX_CONNECTIONS * NCCL_NET_HANDLE_MAXSIZE];
+  char devNames[NCCL_GIN_MAX_ACTIVE_BACKENDS][1024];
+  int nSlots = 0, totalSlots = 0;
 
-  NCCLCHECKGOTO(ncclCalloc(&listenComms, ginState->numActiveBackends), ret, fail);
+  NCCLCHECKGOTO(ncclCalloc(&listenComms, ginState->numActiveBackends * NCCL_GIN_MAX_CONNECTIONS), ret, fail);
   NCCLCHECKGOTO(ncclCalloc(&ginCommCountHandles, comm->nRanks), ret, fail);
-  NCCLCHECKGOTO(ncclCalloc(&allHandles, (size_t)comm->nRanks * NCCL_NET_HANDLE_MAXSIZE), ret, fail);
   NCCLCHECKGOTO(ncclCalloc(&handles, comm->nRanks), ret, fail);
 
   // Connect the maximum supported connection type. Any future devComm may request
@@ -143,10 +149,6 @@ ncclResult_t ncclGinConnectOnce(struct ncclComm* comm) {
       .rank = comm->rank / comm->contiguousRanksPerHost,
       .stride = comm->contiguousRanksPerHost,
     };
-  }
-  for (int r = 0; r < ginTeam.nRanks; r++) {
-    int worldRank = ncclTeamRankToWorld(comm, ginTeam, r);
-    handles[r] = allHandles + worldRank * NCCL_NET_HANDLE_MAXSIZE;
   }
 
   for (int backendIdx = 0; backendIdx < ginState->numActiveBackends; backendIdx++) {
@@ -185,11 +187,11 @@ ncclResult_t ncclGinConnectOnce(struct ncclComm* comm) {
 
     // At most NCCL_GIN_MAX_CONNECTIONS (4) entries
     // bounded snprintf truncates oversized names without overflowing.
-    char devNames[1024] = "";
+    devNames[backendIdx][0] = '\0';
     for (int commIdx = 0; commIdx < backend->ginCommCount; commIdx++) {
       NCCLCHECKGOTO(backend->ncclGin->listen(backend->ginInstance, localGinDevs[commIdx % nLocalGinDevs],
-                                             allHandles + NCCL_NET_HANDLE_MAXSIZE * comm->rank,
-                                             &listenComms[backendIdx]),
+                                             myHandles + NCCL_NET_HANDLE_MAXSIZE * (nSlots + commIdx),
+                                             &listenComms[backendIdx * NCCL_GIN_MAX_CONNECTIONS + commIdx]),
                     ret, fail);
 
       NCCLCHECKGOTO(backend->ncclGin->getProperties(localGinDevs[commIdx % nLocalGinDevs], backend->ginProps + commIdx),
@@ -204,20 +206,41 @@ ncclResult_t ncclGinConnectOnce(struct ncclComm* comm) {
              backend->ncclGin->name, ginState->backends[0].ncclGin->name, commIdx);
       }
 
-      NCCLCHECKGOTO(bootstrapAllGather(comm->bootstrap, allHandles, NCCL_NET_HANDLE_MAXSIZE), ret, fail);
-
-      NCCLCHECKGOTO(backend->ncclGin->connect(backend->ginInstance, handles, ginTeam.nRanks, ginTeam.rank,
-                                              listenComms[backendIdx], backend->ginComms + commIdx, comm->abortFlag),
-                    ret, fail);
-
-      NCCLCHECKGOTO(backend->ncclGin->closeListen(listenComms[backendIdx]), ret, fail);
-      listenComms[backendIdx] = NULL;
-
-      snprintf(devNames + strlen(devNames), sizeof(devNames) - strlen(devNames), " [%d]%s",
+      snprintf(devNames[backendIdx] + strlen(devNames[backendIdx]),
+               sizeof(devNames[backendIdx]) - strlen(devNames[backendIdx]), " [%d]%s",
                localGinDevs[commIdx % nLocalGinDevs], backend->ginProps[commIdx].name);
     }
+    nSlots += backend->ginCommCount;
+  }
+
+  // Exchange the handles of all backends and connections with a single AllGather.
+  NCCLCHECKGOTO(ncclCalloc(&allHandles, (size_t)comm->nRanks * nSlots * NCCL_NET_HANDLE_MAXSIZE), ret, fail);
+  memcpy(allHandles + (size_t)NCCL_NET_HANDLE_MAXSIZE * nSlots * comm->rank, myHandles,
+         (size_t)NCCL_NET_HANDLE_MAXSIZE * nSlots);
+  NCCLCHECKGOTO(bootstrapAllGather(comm->bootstrap, allHandles, NCCL_NET_HANDLE_MAXSIZE * nSlots), ret, fail);
+
+  totalSlots = nSlots;
+  nSlots = 0;
+  for (int backendIdx = 0; backendIdx < ginState->numActiveBackends; backendIdx++) {
+    backend = &ginState->backends[backendIdx];
+
+    for (int commIdx = 0; commIdx < backend->ginCommCount; commIdx++) {
+      void*& listenComm = listenComms[backendIdx * NCCL_GIN_MAX_CONNECTIONS + commIdx];
+      for (int r = 0; r < ginTeam.nRanks; r++) {
+        int worldRank = ncclTeamRankToWorld(comm, ginTeam, r);
+        handles[r] = allHandles + NCCL_NET_HANDLE_MAXSIZE * (worldRank * totalSlots + nSlots + commIdx);
+      }
+
+      NCCLCHECKGOTO(backend->ncclGin->connect(backend->ginInstance, handles, ginTeam.nRanks, ginTeam.rank, listenComm,
+                                              backend->ginComms + commIdx, comm->abortFlag),
+                    ret, fail);
+
+      NCCLCHECKGOTO(backend->ncclGin->closeListen(listenComm), ret, fail);
+      listenComm = NULL;
+    }
+    nSlots += backend->ginCommCount;
     INFO(NCCL_INIT, "GIN: backend %s using %d connections on devices%s", backend->ncclGin->name, backend->ginCommCount,
-         devNames);
+         devNames[backendIdx]);
   }
 
 exit:
@@ -231,8 +254,11 @@ fail:
   for (int backendIdx = 0; backendIdx < ginState->numActiveBackends; backendIdx++) {
     backend = &ginState->backends[backendIdx];
 
-    if (listenComms[backendIdx] != NULL) {
-      NCCLCHECKIGNORE(backend->ncclGin->closeListen(listenComms[backendIdx]), ret);
+    for (int commIdx = 0; commIdx < NCCL_GIN_MAX_CONNECTIONS; commIdx++) {
+      void*& listenComm = listenComms[backendIdx * NCCL_GIN_MAX_CONNECTIONS + commIdx];
+      if (listenComm != NULL) {
+        NCCLCHECKIGNORE(backend->ncclGin->closeListen(listenComm), ret);
+      }
     }
 
     for (int commIdx = 0; commIdx < backend->ginCommCount; commIdx++) {
@@ -257,6 +283,14 @@ ncclResult_t ncclGinValidateSignalRequest(struct ncclDevCommRequirements const* 
     return ncclInvalidUsage;
   }
 
+  return ncclSuccess;
+}
+
+static ncclResult_t ginValidateSpecializations(struct ncclDevCommRequirements const* reqs) {
+  const int invalidSpecializationMask = ~(NCCL_GIN_SPECIALIZATION_FAST_SUBMISSION);
+  if (reqs->ginSpecializations & invalidSpecializationMask) {
+    return ncclInvalidUsage;
+  }
   return ncclSuccess;
 }
 
@@ -285,6 +319,40 @@ static ncclResult_t ginDevCommSetupWithBackend(
   ncclGinConfig_t ginConfig;
   struct ncclGinState* ginState = &comm->ginState;
 
+  const int* backendVersionArray;
+  int nVersions;
+  switch (backend->ginType) {
+  case NCCL_GIN_TYPE_PROXY:
+    backendVersionArray = proxyBackendMinVersions;
+    nVersions = sizeof(proxyBackendMinVersions) / sizeof(int);
+    break;
+  case NCCL_GIN_TYPE_GDAKI:
+    backendVersionArray = gdakiBackendMinVersions;
+    nVersions = sizeof(gdakiBackendMinVersions) / sizeof(int);
+    break;
+  case NCCL_GIN_TYPE_GPI:
+    backendVersionArray = gpiBackendMinVersions;
+    nVersions = sizeof(gpiBackendMinVersions) / sizeof(int);
+    break;
+  case NCCL_GIN_TYPE_EFA_GDA:
+    backendVersionArray = efaGdaBackendMinVersions;
+    nVersions = sizeof(efaGdaBackendMinVersions) / sizeof(int);
+    break;
+  case NCCL_GIN_TYPE_MRC_GDA:
+    backendVersionArray = mrcBackendMinVersions;
+    nVersions = sizeof(mrcBackendMinVersions) / sizeof(int);
+    break;
+  default:
+    WARN("Cannot get backend version for unsupported GIN type %d", backend->ginType);
+    return ncclInternalError;
+  }
+
+  int backendVersion = 0;
+  for (int i = 0; i < nVersions; i++) {
+    if (deviceCodeVersion < backendVersionArray[i]) break;
+    backendVersion = i;
+  }
+
   // Must precede createContext, which allocates the signal table.
   int ginSignalCount = 0;
   NCCLCHECK(ginAssignSignals(comm, reqs, resReqs, barrierReqs, nBarrierReqs, backend, devCompat, &ginSignalCount));
@@ -311,47 +379,16 @@ static ncclResult_t ginDevCommSetupWithBackend(
        "devCommCreate: creating %d contexts: %d GIN connections with %d contexts each (%d contexts total requested)",
        nContextsTotal, backend->ginCommCount, nContextsPerComm, reqs->ginContextCount);
 
-  struct ncclGinStateDevComm* ginStateDevComm = NULL;
-  NCCLCHECK(ncclCalloc(&ginStateDevComm, 1));
-  ginStateDevComm->contextCount = nContextsTotal;
-  ginStateDevComm->backendIndex = (int)(backend - ginState->backends);
-
-  const int* backendVersionArray;
-  int nVersions;
-  switch (backend->ginType) {
-  case NCCL_GIN_TYPE_PROXY:
-    backendVersionArray = proxyBackendMinVersions;
-    nVersions = sizeof(proxyBackendMinVersions) / sizeof(int);
-    break;
-  case NCCL_GIN_TYPE_GDAKI:
-    backendVersionArray = gdakiBackendMinVersions;
-    nVersions = sizeof(gdakiBackendMinVersions) / sizeof(int);
-    break;
-  case NCCL_GIN_TYPE_GPI:
-    backendVersionArray = gpiBackendMinVersions;
-    nVersions = sizeof(gpiBackendMinVersions) / sizeof(int);
-    break;
-  case NCCL_GIN_TYPE_EFA_GDA:
-    backendVersionArray = efaGdaBackendMinVersions;
-    nVersions = sizeof(efaGdaBackendMinVersions) / sizeof(int);
-    break;
-  default:
-    WARN("Cannot get backend version for unsupported GIN type %d", backend->ginType);
-    return ncclInternalError;
-  }
-
-  int backendVersion = 0;
-  for (int i = 0; i < nVersions; i++) {
-    if (deviceCodeVersion < backendVersionArray[i]) break;
-    backendVersion = i;
-  }
-
   ncclResult_t ret = ncclSuccess;
   bool needsProxyProgress = false;
   int* peerArray = nullptr;
   int peerArrayCount = 0;
-
   int connectedStride = comm->ginState.ginConnectionType == NCCL_GIN_CONNECTION_FULL ? 1 : comm->contiguousRanksPerHost;
+
+  struct ncclGinStateDevComm* ginStateDevComm = NULL;
+  NCCLCHECKGOTO(ncclCalloc(&ginStateDevComm, 1), ret, end);
+  ginStateDevComm->contextCount = nContextsTotal;
+  ginStateDevComm->backendIndex = (int)(backend - ginState->backends);
 
   if (reqs->ginConnectionType == NCCL_GIN_CONNECTION_CUSTOM_ARRAY) {
     INFO(NCCL_INIT, "GIN: NCCL_GIN_CONNECTION_CUSTOM_ARRAY connecting to %d peer(s)", reqs->ginCustomArrayCount);
@@ -446,6 +483,8 @@ static ncclResult_t ginDevCommSetupWithBackend(
     backendVersion,
     peerArray,
     peerArrayCount,
+    reqs->ginSpecializations,
+    reqs->ginSmallSignalsRequired,
   };
 
   for (int commIdx = 0; commIdx < backend->ginCommCount; commIdx++) {
@@ -493,11 +532,16 @@ static ncclResult_t ginDevCommSetupWithBackend(
 end:
   free(peerArray);
   if (ret != ncclSuccess) {
-    for (int commIdx = 0; commIdx < backend->ginCommCount; commIdx++) {
-      if (ginStateDevComm->ginCtx[commIdx]) backend->ncclGin->destroyContext(ginStateDevComm->ginCtx[commIdx]);
+    if (ginStateDevComm) {
+      for (int commIdx = 0; commIdx < backend->ginCommCount; commIdx++) {
+        if (ginStateDevComm->ginCtx[commIdx]) backend->ncclGin->destroyContext(ginStateDevComm->ginCtx[commIdx]);
+      }
+      free(ginStateDevComm);
     }
-    free(ginStateDevComm);
     devComm->backendIndex = 0;
+    devComm->ginSignalCount = 0;
+    devComm->ginCounterCount = 0;
+    devComm->ginStrongLegacySignals = false;
     devComm->ginConnectionCount = 0;
     devComm->ginContextCount = 0;
     devComm->ginConnectionStride = 0;
@@ -524,6 +568,11 @@ ncclResult_t ncclGinDevCommSetup(struct ncclComm* comm, struct ncclDevCommRequir
 
   if (reqGinType >= NCCL_GIN_MAX_TYPES) {
     WARN("Invalid GIN type requested (%d)", reqGinType);
+    return ncclInvalidUsage;
+  }
+
+  if (ncclSuccess != ginValidateSpecializations(reqs)) {
+    WARN("Invalid GIN specializations requested");
     return ncclInvalidUsage;
   }
 
@@ -625,8 +674,21 @@ ncclResult_t ncclGinRegister(struct ncclComm* comm, void* address, size_t size,
     }
     for (int commIdx = 0; commIdx < backend->ginCommCount; commIdx++) {
       int slot = backendIdx * NCCL_GIN_MAX_CONNECTIONS + commIdx;
-      NCCLCHECK(backend->ncclGin->regMrSym(backend->ginComms[commIdx], address, size, memType, mrFlags,
-                                           &ginHostWins[slot], &ginDevWins[slot]));
+      ncclResult_t res = ncclInvalidUsage;
+      if (memType == NCCL_PTR_CUDA && ncclParamDmaBufEnable() && backend->ncclGin->regMrSymDmaBuf &&
+          (backend->ginProps[commIdx].ptrSupport & NCCL_PTR_DMABUF)) {
+        int fd = -1;
+        if (getDmaBufFd(address, size, &fd) == ncclSuccess) {
+          res = backend->ncclGin->regMrSymDmaBuf(backend->ginComms[commIdx], address, size, memType, 0, fd, mrFlags,
+                                                 &ginHostWins[slot], &ginDevWins[slot]);
+          close(fd);
+        }
+      }
+      if (res != ncclSuccess) {
+        res = backend->ncclGin->regMrSym(backend->ginComms[commIdx], address, size, memType, mrFlags,
+                                         &ginHostWins[slot], &ginDevWins[slot]);
+      }
+      NCCLCHECK(res);
       if (ginHostWins[slot] == NULL) {
         WARN("rank %d - GIN Symmetric register failed: buff %p, size %ld", comm->rank, address, size);
         return ncclSystemError;

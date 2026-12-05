@@ -14,6 +14,7 @@
 #include "rma/rma.h"
 #include "rma/rma_ce.h"
 #include "device.h"
+#include "register.h"
 #include "sym_kernels.h"
 #include "transport.h"
 #include "group.h"
@@ -25,7 +26,9 @@
 #include "gin/gin_host.h"
 #endif
 #include "argcheck.h"
+#include "dev_error_format.h"
 #include <mutex>
+#include <thread>
 
 int64_t ncclParamEnqueueRearchEnable();
 
@@ -34,14 +37,23 @@ NCCL_PARAM(EnableVersionCheck, "ENABLE_VERSION_CHECK", 1);
 NCCL_PARAM(ElasticBufferRegister, "ELASTIC_BUFFER_REGISTER", 1);
 NCCL_PARAM(SymReuseSysmemHandles, "SYM_REUSE_SYSMEM_HANDLES", 0);
 NCCL_PARAM(DevApiJit, "DEV_API_JIT", 0);
+NCCL_PARAM(DevErrorQueueBlock, "DEV_ERROR_QUEUE_BLOCK", 0);
+NCCL_PARAM(DevErrorDrainGraceMs, "DEV_ERROR_DRAIN_GRACE_MS", 10);
+
+static std::mutex ncclDevErrorMutex;
+static void devErrorQueueDrain(struct ncclComm* comm);
 
 extern struct ncclDevCommCompat ncclDevCommCompat_v22902, ncclDevCommCompat_v22907, ncclDevCommCompat_v23000,
-  ncclDevCommCompat_v23100, ncclDevCommCompat_v23204;
+  ncclDevCommCompat_v23100, ncclDevCommCompat_v23204, ncclDevCommCompat_v23300;
 
 // The order of entries in the array shouldn't matter (with the exception of the terminating nullptr)
-static struct ncclDevCommCompat* devCommCompat[] = {&ncclDevCommCompat_v22902, &ncclDevCommCompat_v22907,
-                                                    &ncclDevCommCompat_v23000, &ncclDevCommCompat_v23100,
-                                                    &ncclDevCommCompat_v23204, nullptr};
+static struct ncclDevCommCompat* devCommCompat[] = {&ncclDevCommCompat_v22902,
+                                                    &ncclDevCommCompat_v22907,
+                                                    &ncclDevCommCompat_v23000,
+                                                    &ncclDevCommCompat_v23100,
+                                                    &ncclDevCommCompat_v23204,
+                                                    &ncclDevCommCompat_v23300,
+                                                    nullptr};
 
 // Device code before 2.32.4 has `barrierIndex * team.nRanks` compiled into ncclGinBarrierSession and no
 // signal-efficient barrier, whatever the plugin reports.
@@ -178,7 +190,7 @@ NCCL_PARAM(LsaTeamSize, "LSA_TEAM_SIZE", 0)
 
 // Compute the LSA team size from the comm topology without any side effects.
 int computeLsaTeamSize(struct ncclComm* comm) {
-  if (comm->devrState.bigSize != 0) return comm->devrState.lsaTeamSize;
+  if (comm->devrState.lsaTeamSize != 0) return comm->devrState.lsaTeamSize;
 
   // LSA needs to be the same size for all ranks, and it needs to represent
   // a consecutive set of ranks.
@@ -285,6 +297,8 @@ ncclResult_t ncclDevrFinalize(struct ncclComm* comm) {
   cudaStreamCaptureMode captureMode = cudaStreamCaptureModeRelaxed;
   if (devr->bigSize == 0) return ncclSuccess;
 
+  devErrorQueueDrain(comm);
+
   CUDACHECKIGNORE(cudaThreadExchangeStreamCaptureMode(&captureMode));
 
   while (!ncclIntruQueueEmpty(&devr->regTaskQueue)) {
@@ -368,38 +382,64 @@ fail:
   return ret;
 }
 
+static ncclResult_t symMemoryUnmapLsa(struct ncclDevrMemory* mem) {
+  ncclResult_t ret = ncclSuccess;
+  for (int i = 0; i < mem->nLsaMappings; i++) {
+    struct ncclDevrLsaMapping* mapping = &mem->lsaMappings[i];
+    if (!mapping->mapped) continue;
+    CUresult err = CUPFN(cuMemUnmap(mapping->addr, mapping->size));
+    if (err == CUDA_SUCCESS) {
+      mapping->mapped = false;
+    } else {
+      WARN("Failed to unmap LSA segment %p size %zu: CUDA result %d", (void*)mapping->addr, mapping->size, (int)err);
+      ret = ncclUnhandledCudaError;
+    }
+  }
+  return ret;
+}
+
 static ncclResult_t symMemoryImportAndMapSegmentHandle(struct ncclComm* comm, int r, CUdeviceptr addr,
                                                        symLsaMessage* msg, CUmemGenericAllocationHandle memHandle,
-                                                       bool reuseLocal) {
+                                                       bool reuseLocal, struct ncclDevrLsaMapping* mapping) {
   ncclResult_t ret = ncclSuccess;
-  CUmemGenericAllocationHandle impHandle;
+  CUmemGenericAllocationHandle impHandle = 0;
+  bool imported = false;
+  ncclIpcFd fd = NCCL_INVALID_IPC_FD;
   if (reuseLocal) {
     impHandle = memHandle;
   } else {
     if (ncclCuMemHandleType == CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR) {
-      ncclIpcFd fd = NCCL_INVALID_IPC_FD;
       NCCLCHECKGOTO(ncclProxyClientGetFdBlocking(comm, comm->devrState.lsaDomainRankList[r], msg, &fd), ret, fail);
       CUCHECKGOTO(cuMemImportFromShareableHandle(&impHandle, reinterpret_cast<void*>((uintptr_t)fd),
                                                  ncclCuMemHandleType),
                   ret, fail);
-      SYSCHECKGOTO(ncclIpcFdClose(fd), "close", ret, fail);
+      imported = true;
+      ncclIpcFd importedFd = fd;
+      fd = NCCL_INVALID_IPC_FD;
+      SYSCHECKGOTO(ncclIpcFdClose(importedFd), "close", ret, fail);
     } else {
       CUCHECKGOTO(cuMemImportFromShareableHandle(&impHandle, (void*)&msg->fabricHandle, ncclCuMemHandleType), ret,
                   fail);
+      imported = true;
     }
   }
+  mapping->addr = addr;
+  mapping->size = msg->segmentSize;
   CUCHECKGOTO(cuMemMap(addr, msg->segmentSize, 0, impHandle, 0), ret, fail);
+  mapping->mapped = true;
   NCCLCHECKGOTO(symMemorySetAccessForVASegment(comm, msg, addr), ret, fail);
-  if (!reuseLocal) {
-    CUCHECKGOTO(cuMemRelease(impHandle), ret, fail);
-  }
+  if (imported) CUCHECKGOTO(cuMemRelease(impHandle), ret, fail);
+  return ncclSuccess;
 fail:
+  if (fd != NCCL_INVALID_IPC_FD) ncclIpcFdClose(fd);
+  if (imported) CUCHECKIGNORE(cuMemRelease(impHandle));
   return ret;
 }
 
 static ncclResult_t symMemoryImportAndMapSegmentsForRank(struct ncclComm* comm, int r, symLsaMessage* messages,
                                                          int maxSegments, int numSegments,
-                                                         CUmemGenericAllocationHandle* memHandles, size_t bigOffset) {
+                                                         CUmemGenericAllocationHandle* memHandles, size_t bigOffset,
+                                                         struct ncclDevrLsaMapping* mappings) {
   ncclResult_t ret = ncclSuccess;
   struct ncclDevrState* devr = &comm->devrState;
   CUdeviceptr addr = reinterpret_cast<uintptr_t>((char*)devr->lsaFlatBase + r * devr->bigSize + bigOffset);
@@ -408,7 +448,8 @@ static ncclResult_t symMemoryImportAndMapSegmentsForRank(struct ncclComm* comm, 
     bool reuseLocal =
       (r == devr->lsaDomainSelf) || (ncclParamSymReuseSysmemHandles() && msg->type == CU_MEM_LOCATION_TYPE_HOST_NUMA);
     CUmemGenericAllocationHandle handle = reuseLocal ? memHandles[segment] : (CUmemGenericAllocationHandle)0ULL;
-    NCCLCHECKGOTO(symMemoryImportAndMapSegmentHandle(comm, r, addr, msg, handle, reuseLocal), ret, fail);
+    NCCLCHECKGOTO(symMemoryImportAndMapSegmentHandle(comm, r, addr, msg, handle, reuseLocal, mappings + segment), ret,
+                  fail);
     addr += msg->segmentSize;
   }
 fail:
@@ -431,6 +472,8 @@ static ncclResult_t symMemoryMapLsa(struct ncclComm* comm, struct ncclDevrMemory
   size_t* segmentSizes = mem->segmentSizes;
   // When LSA registration is not requested, do not import or map peer handles.
   const bool registerLsa = ncclDevrWinRegEnabled(mem->winFlags, ncclDevrRegisterLsa);
+  int nMappings = 0;
+  int mappingOffset = 0;
 
   for (int rank = 0; rank < devr->lsaDomainSize; rank++) {
     maxSegments = std::max(maxSegments, segmentCounts[rank]);
@@ -464,15 +507,28 @@ static ncclResult_t symMemoryMapLsa(struct ncclComm* comm, struct ncclDevrMemory
     devr->lsaFlatBase = reinterpret_cast<void*>(addr);
   }
 
+  // Keep exact extents so suspend and abort can continue past a failed segment,
+  // including a partial map or a partially completed earlier suspend.
+  for (int r = 0; r < devr->lsaDomainSize; r++) {
+    if (registerLsa || r == devr->lsaDomainSelf) nMappings += segmentCounts[r];
+  }
+  free(mem->lsaMappings);
+  mem->lsaMappings = nullptr;
+  mem->nLsaMappings = 0;
+  NCCLCHECKGOTO(ncclCalloc(&mem->lsaMappings, nMappings), ret, fail);
+  mem->nLsaMappings = nMappings;
+
   if (!registerLsa) {
     NCCLCHECKGOTO(symMemoryImportAndMapSegmentsForRank(comm, devr->lsaDomainSelf, messages, maxSegments, numSegments,
-                                                       mem->memHandles, mem->bigOffset),
+                                                       mem->memHandles, mem->bigOffset, mem->lsaMappings),
                   ret, fail);
   } else {
     for (int r = 0; r < devr->lsaDomainSize; r++) {
       NCCLCHECKGOTO(symMemoryImportAndMapSegmentsForRank(comm, r, messages, maxSegments, segmentCounts[r],
-                                                         mem->memHandles, mem->bigOffset),
+                                                         mem->memHandles, mem->bigOffset,
+                                                         mem->lsaMappings + mappingOffset),
                     ret, fail);
+      mappingOffset += segmentCounts[r];
     }
     // Ensure everyone has imported my mem handles.
     NCCLCHECKGOTO(bootstrapIntraNodeBarrier(comm->bootstrap, devr->lsaDomainRankList, devr->lsaDomainSelf,
@@ -483,6 +539,7 @@ leave:
   free(messages);
   return ret;
 fail:
+  symMemoryUnmapLsa(mem);
   goto leave;
 }
 
@@ -899,6 +956,21 @@ static ncclResult_t symMemoryObtain(struct ncclComm* comm, CUmemGenericAllocatio
     }
   }
 
+  // Symmetric kernels may activate CFT before their first counted window is
+  // registered. Activate counted counterparts before binding that memory.
+  if (counted && ncclDevrWinRegEnabled(mem->winFlags, ncclDevrRegisterCft) &&
+      devr->le[0].baseId != NCCL_LE_ID_INVALID) {
+    NCCLCHECKGOTO(symTeamObtain(comm, ncclTeamCft(comm), /*multimem=*/false, /*counted=*/true, /*uc=*/true,
+                                /*mc=*/false, /*outTeam=*/nullptr, /*needBarrier=*/nullptr),
+                  ret, fail_mem_space_teams);
+    for (struct ncclDevrTeam* t = devr->teamHead; t != nullptr; t = t->next) {
+      if (t->mcLeId[0] == NCCL_LE_ID_INVALID) continue;
+      NCCLCHECKGOTO(symTeamObtain(comm, t->team, /*multimem=*/false, /*counted=*/true, /*uc=*/false, /*mc=*/true,
+                                  /*outTeam=*/nullptr, /*needBarrier=*/nullptr),
+                    ret, fail_mem_space_teams);
+    }
+  }
+
   // Bind new memory with each existing team.
   for (struct ncclDevrTeam* t = devr->teamHead; t != nullptr; t = t->next) {
     NCCLCHECKGOTO(symBindTeamMemory(comm, t, mem), ret, fail_mem_space_teams);
@@ -953,9 +1025,11 @@ fail_mem_space_teams:
     symUnbindTeamLe(comm, mem, t->mcLeId[counted]);
   }
 fail_mem_space:
+  symMemoryUnmapLsa(mem);
   ncclSpaceFree(&devr->bigSpace, bigOffset, mem->lsaMaxSize);
 fail_mem:
   if (mem != nullptr) {
+    free(mem->lsaMappings);
     free(mem->memHandles);
     free(mem->segmentSizes);
     free(mem->lsaNumSegments);
@@ -967,15 +1041,63 @@ fail:
   return ret;
 }
 
-static void symMemoryUnmapLsaRank(struct ncclDevrState* devr, struct ncclDevrMemory* mem, int rank) {
-  CUdeviceptr addr = reinterpret_cast<uintptr_t>((char*)devr->lsaFlatBase + rank * devr->bigSize + mem->bigOffset);
-  for (int idx = 0; idx < mem->lsaNumSegments[rank]; idx++) {
-    CUdeviceptr tmpBase;
-    size_t tmpBaseSize;
-    CUCHECKIGNORE(cuMemGetAddressRange(&tmpBase, &tmpBaseSize, addr));
-    CUCHECKIGNORE(cuMemUnmap(addr, tmpBaseSize));
-    addr += tmpBaseSize;
+ncclResult_t ncclDevrSuspendCheck(struct ncclComm* comm) {
+  struct ncclDevrState* devr = &comm->devrState;
+  if (devr->ginEnabled) {
+    WARN("GPU suspend unsupported: device communicator has GIN enabled");
+    return ncclInvalidUsage;
   }
+  if (devr->rmaProxyEnabled) {
+    WARN("GPU suspend unsupported: device communicator has Host-RMA enabled");
+    return ncclInvalidUsage;
+  }
+  for (struct ncclDevrTeam* team = devr->teamHead; team; team = team->next) {
+    if (team->mcPartition.ptr || team->mcGroup) {
+      WARN("GPU suspend unsupported: device team has multicast resources");
+      return ncclInvalidUsage;
+    }
+    for (int i = 0; i < 2; i++) {
+      if (team->mcLeId[i] != NCCL_LE_ID_INVALID) {
+        WARN("GPU suspend unsupported: device team has a multicast CFT logical endpoint");
+        return ncclInvalidUsage;
+      }
+    }
+  }
+  if (devr->bigSize != 0) {
+    for (int i = 0; i < 2; i++) {
+      if (devr->le[i].baseId != NCCL_LE_ID_INVALID) {
+        WARN("GPU suspend unsupported: device communicator has a CFT logical endpoint");
+        return ncclInvalidUsage;
+      }
+    }
+  }
+  return ncclSuccess;
+}
+
+ncclResult_t ncclDevrSuspend(struct ncclComm* comm) {
+  // The memory manager owns internal resource backing. Release LSA aliases
+  // and retained references while CUDA Checkpoint preserves owned backing.
+  for (struct ncclDevrMemory* mem = comm->devrState.memHead; mem; mem = mem->next) {
+    NCCLCHECK(symMemoryUnmapLsa(mem));
+    for (int segment = 0; segment < mem->numSegments; segment++) {
+      CUCHECK(cuMemRelease(mem->memHandles[segment]));
+      mem->memHandles[segment] = 0;
+    }
+  }
+  return ncclSuccess;
+}
+
+ncclResult_t ncclDevrResume(struct ncclComm* comm) {
+  for (struct ncclDevrMemory* mem = comm->devrState.memHead; mem; mem = mem->next) {
+    size_t offset = 0;
+    for (int segment = 0; segment < mem->numSegments; segment++) {
+      CUCHECK(cuMemRetainAllocationHandle(&mem->memHandles[segment], (char*)mem->primaryAddr + offset));
+      offset += mem->segmentSizes[segment];
+    }
+    // Reuse the original peer exchange and mapping protocol at the retained VA.
+    NCCLCHECK(symMemoryMapLsa(comm, mem));
+  }
+  return ncclSuccess;
 }
 
 static void symMemoryDropRef(struct ncclComm* comm, struct ncclDevrMemory* mem) {
@@ -995,28 +1117,132 @@ static void symMemoryDropRef(struct ncclComm* comm, struct ncclDevrMemory* mem) 
       symUnbindTeamMemory(comm, t, mem);
       symUnbindTeamLe(comm, mem, t->mcLeId[counted]);
     }
-    if (ncclDevrWinRegEnabled(mem->winFlags, ncclDevrRegisterLsa)) {
-      for (int rank = 0; rank < devr->lsaDomainSize; rank++) {
-        symMemoryUnmapLsaRank(devr, mem, rank);
-      }
-    } else {
-      symMemoryUnmapLsaRank(devr, mem, devr->lsaDomainSelf);
-    }
+    ncclResult_t unmapResult = symMemoryUnmapLsa(mem);
+    if (unmapResult != ncclSuccess) WARN("Failed to unmap LSA memory during deregistration");
 
     ncclSpaceFree(&devr->bigSpace, mem->bigOffset, mem->lsaMaxSize);
     for (int segment = 0; segment < mem->numSegments; segment++) {
-      CUCHECKIGNORE(cuMemRelease(mem->memHandles[segment]));
+      if (mem->memHandles[segment]) CUCHECKIGNORE(cuMemRelease(mem->memHandles[segment]));
     }
 
     struct ncclDevrMemory** ptr = &devr->memHead;
     while (*ptr != mem) ptr = &(*ptr)->next;
     *ptr = mem->next; // Remove from list.
 
+    if (mem->ownsBacking) NCCLCHECKIGNORE(ncclCudaFree(mem->primaryAddr, comm->memManager), unmapResult);
     free(mem->ginSegmentInfos);
+    free(mem->lsaMappings);
     free(mem->lsaNumSegments);
     free(mem->segmentSizes);
     free(mem->memHandles);
     free(mem);
+  }
+}
+
+static ncclResult_t devAsyncErrorInitOnce(struct ncclComm* comm, cudaStream_t stream) {
+  struct ncclDevrState* devr = &comm->devrState;
+  if (COMPILER_ATOMIC_LOAD(&devr->errorQueue, std::memory_order_relaxed) != nullptr) return ncclSuccess;
+  ncclResult_t ret = ncclSuccess;
+  struct ncclDevErrorQueue* queue;
+  struct ncclDevAsyncError* asyncErrorHost;
+  NCCLCHECK(ncclCudaHostCalloc(&queue, 1));
+  NCCLCHECKGOTO(ncclShadowPoolAlloc(&devr->shadows, &devr->asyncError, &asyncErrorHost, stream), ret, fail);
+  asyncErrorHost->queue = queue;
+  asyncErrorHost->counter = 0;
+  asyncErrorHost->blockOnFull = ncclParamDevErrorQueueBlock() != 0;
+  CUDACHECKGOTO(cudaMemcpyAsync(devr->asyncError, asyncErrorHost, sizeof(*asyncErrorHost), cudaMemcpyHostToDevice,
+                                stream),
+                ret, fail);
+  COMPILER_ATOMIC_STORE(&devr->errorQueue, queue, std::memory_order_release);
+  return ncclSuccess;
+fail:
+  ncclCudaHostFree(queue);
+  return ret;
+}
+
+ncclResult_t ncclDevrPollDeviceError(struct ncclComm* comm, ncclResult_t* deviceError, bool* fromQueue) {
+  *deviceError = ncclSuccess;
+  *fromQueue = false;
+  struct ncclDevErrorQueue* queue = COMPILER_ATOMIC_LOAD(&comm->devrState.errorQueue, std::memory_order_acquire);
+  if (queue == nullptr) return ncclSuccess;
+
+  uint64_t consumed = COMPILER_ATOMIC_LOAD(&queue->consumed, std::memory_order_relaxed);
+  while (COMPILER_ATOMIC_LOAD(&queue->slots[consumed % NCCL_DEV_ERROR_SLOTS].seq, std::memory_order_relaxed) !=
+         consumed + 1) {
+    uint64_t latest = COMPILER_ATOMIC_LOAD(&queue->consumed, std::memory_order_relaxed);
+    if (latest == consumed) {
+      *deviceError = consumed > 0 ? ncclInvalidUsage : ncclSuccess;
+      return ncclSuccess;
+    }
+    consumed = latest;
+  }
+  std::lock_guard<std::mutex> lock(ncclDevErrorMutex);
+  consumed = COMPILER_ATOMIC_LOAD(&queue->consumed, std::memory_order_relaxed);
+  struct ncclDevErrorSlot* slot = &queue->slots[consumed % NCCL_DEV_ERROR_SLOTS];
+  if (COMPILER_ATOMIC_LOAD(&slot->seq, std::memory_order_acquire) == consumed + 1) {
+    char formatted[sizeof(slot->text)];
+    nccl::utility::devErrorFormat(slot->text, sizeof(slot->text), formatted, sizeof(formatted));
+    WARN("Device error on rank %d (block %u thread %u): %s", comm->rank, slot->block, slot->thread, formatted);
+    *deviceError = (ncclResult_t)slot->ret;
+    *fromQueue = true;
+    COMPILER_ATOMIC_STORE(&queue->consumed, consumed + 1, std::memory_order_release);
+  } else {
+    *deviceError = consumed > 0 ? ncclInvalidUsage : ncclSuccess;
+  }
+  return ncclSuccess;
+}
+
+ncclResult_t ncclDevrReportedDeviceError(struct ncclComm* comm) {
+  struct ncclDevErrorQueue* queue = COMPILER_ATOMIC_LOAD(&comm->devrState.errorQueue, std::memory_order_acquire);
+  if (queue == nullptr) return ncclSuccess;
+  return COMPILER_ATOMIC_LOAD(&queue->consumed, std::memory_order_relaxed) > 0 ? ncclInvalidUsage : ncclSuccess;
+}
+
+ncclResult_t ncclDevrErrorQueueFree(struct ncclComm* comm) {
+  struct ncclDevErrorQueue* queue = COMPILER_ATOMIC_LOAD(&comm->devrState.errorQueue, std::memory_order_relaxed);
+  if (queue == nullptr) return ncclSuccess;
+  COMPILER_ATOMIC_STORE(&comm->devrState.errorQueue, (struct ncclDevErrorQueue*)nullptr, std::memory_order_release);
+  NCCLCHECK(ncclCudaHostFree(queue));
+  return ncclSuccess;
+}
+
+// Prints the device errors still queued when the communicator is torn down. In drop mode, prints up to one queue's
+// worth of ready entries without waiting. In block mode, consuming entries also releases device threads blocked on a
+// full queue, so draining continues until no new entry has arrived for the grace period.
+static void devErrorQueueDrain(struct ncclComm* comm) {
+  struct ncclDevErrorQueue* queue = COMPILER_ATOMIC_LOAD(&comm->devrState.errorQueue, std::memory_order_acquire);
+  if (queue == nullptr) return;
+  int drained = 0;
+  ncclResult_t err;
+  bool popped;
+  if (ncclParamDevErrorQueueBlock()) {
+    uint64_t consumed = COMPILER_ATOMIC_LOAD(&queue->consumed, std::memory_order_relaxed);
+    if (COMPILER_ATOMIC_LOAD(&queue->slots[consumed % NCCL_DEV_ERROR_SLOTS].seq, std::memory_order_relaxed) ==
+        consumed + 1) {
+      const uint64_t graceNs = ncclParamDevErrorDrainGraceMs() * 1000000ULL;
+      uint64_t lastEntry = clockNano();
+      // Poll until graceNs elapses without a new entry.
+      while (clockNano() - lastEntry < graceNs) {
+        if (ncclDevrPollDeviceError(comm, &err, &popped) != ncclSuccess) break;
+        if (popped) {
+          drained++;
+          lastEntry = clockNano();
+        } else {
+          std::this_thread::yield();
+        }
+      }
+    }
+  } else {
+    while (drained < NCCL_DEV_ERROR_SLOTS) {
+      if (ncclDevrPollDeviceError(comm, &err, &popped) != ncclSuccess || !popped) break;
+      drained++;
+    }
+  }
+  if (drained > 0) INFO(NCCL_DESTROY, "Drained %d device errors at communicator teardown", drained);
+  uint64_t dropped = COMPILER_ATOMIC_LOAD(&queue->dropped, std::memory_order_relaxed);
+  if (dropped > 0) {
+    WARN("Dropped %lu device error reports on rank %d because the error queue was full", (unsigned long)dropped,
+         comm->rank);
   }
 }
 
@@ -1081,14 +1307,22 @@ fail:
 static ncclResult_t symWindowCreate(struct ncclComm* comm, struct ncclDevrMemory* mem, size_t memOffset, void* userPtr,
                                     size_t userSize, int winFlags, void* localReg, struct ncclWindow_vidmem** outWinDev,
                                     struct ncclDevrWindow** outWin, cudaStream_t stream) {
+  ncclResult_t ret = ncclSuccess;
   uintptr_t userAddr = reinterpret_cast<uintptr_t>(userPtr);
   struct ncclDevrState* devr = &comm->devrState;
-  struct ncclDevrWindow* win;
+  struct ncclDevrWindow* win = nullptr;
+  struct ncclWindow_vidmem* winDev = nullptr;
+  struct ncclWindow_vidmem* winDevHost = nullptr;
+  struct ncclDevCommWindowTable* tableDev = nullptr;
+  struct ncclDevCommWindowTable::Entry* pendingEntryDev = nullptr;
+  struct ncclDevCommWindowTable::Entry* pendingEntryHost = nullptr;
+  struct ncclDevCommWindowTable** pendingNextHost = nullptr;
+  struct ncclDevCommWindowTable* pendingNextDev = nullptr;
+  int lsaDomainTeamRank0 = devr->lsaDomainSelf - devr->lsaTeamSelf;
 
   NCCLCHECK(symLsaPeerDelta4GInitOnce(comm, stream));
 
-  win = (struct ncclDevrWindow*)malloc(sizeof(struct ncclDevrWindow));
-  memset(win, 0, sizeof(*win));
+  NCCLCHECKGOTO(ncclCalloc(&win, 1), ret, fail);
   win->memory = mem;
   win->size = userSize;
   win->bigOffset = mem->bigOffset + memOffset;
@@ -1102,11 +1336,8 @@ static ncclResult_t symWindowCreate(struct ncclComm* comm, struct ncclDevrMemory
     win->userPtr = userPtr;
   }
 
-  struct ncclWindow_vidmem* winDev;
-  struct ncclWindow_vidmem* winDevHost;
-  NCCLCHECK(ncclShadowPoolAlloc(&devr->shadows, &winDev, &winDevHost, stream));
+  NCCLCHECKGOTO(ncclShadowPoolAlloc(&devr->shadows, &winDev, &winDevHost, stream), ret, fail);
   win->vidmem = winDev;
-  int lsaDomainTeamRank0 = devr->lsaDomainSelf - devr->lsaTeamSelf;
   winDevHost->lsaFlatBase = (char*)devr->lsaFlatBase + lsaDomainTeamRank0 * devr->bigSize + win->bigOffset;
   winDevHost->mcOffset4K = win->bigOffset >> 12;
   winDevHost->stride4G = devr->bigSize >> 32;
@@ -1119,29 +1350,40 @@ static ncclResult_t symWindowCreate(struct ncclComm* comm, struct ncclDevrMemory
   winDevHost->ginOffset4K = memOffset >> 12;
   winDevHost->ucLeIdBase = winFlags & NCCL_WIN_CFT_COUNTED ? devr->le[1].baseId : devr->le[0].baseId;
   if (devr->ginEnabled) {
-    NCCLCHECK(symWindowInitGin(devr, mem, winDevHost, stream));
+    NCCLCHECKGOTO(symWindowInitGin(devr, mem, winDevHost, stream), ret, fail);
   }
-  CUDACHECK(cudaMemcpyAsync(winDev, winDevHost, sizeof(struct ncclWindow_vidmem), cudaMemcpyHostToDevice, stream));
+  CUDACHECKGOTO(cudaMemcpyAsync(winDev, winDevHost, sizeof(struct ncclWindow_vidmem), cudaMemcpyHostToDevice, stream),
+                ret, fail);
 
-  NCCLCHECK(symWindowTableInitOnce(comm, stream)); // ensure devr->windowTable exists
-  struct ncclDevCommWindowTable* tableDev = devr->windowTable;
+  // Ensure devr->windowTable exists.
+  NCCLCHECKGOTO(symWindowTableInitOnce(comm, stream), ret, fail);
+  tableDev = devr->windowTable;
   while (true) {
     struct ncclDevCommWindowTable* tableHost;
-    NCCLCHECK(ncclShadowPoolToHost(&devr->shadows, tableDev, &tableHost));
+    NCCLCHECKGOTO(ncclShadowPoolToHost(&devr->shadows, tableDev, &tableHost), ret, fail);
     int i = 0;
     while (i < 32 && tableHost->entries[i].window != nullptr) i += 1;
     if (i < 32) {
-      tableHost->entries[i].base = userAddr;
-      tableHost->entries[i].size = userSize;
-      tableHost->entries[i].window = winDev;
-      CUDACHECK(cudaMemcpyAsync(&tableDev->entries[i], &tableHost->entries[i], sizeof(tableHost->entries[i]),
-                                cudaMemcpyHostToDevice, stream));
+      pendingEntryHost = &tableHost->entries[i];
+      pendingEntryHost->base = userAddr;
+      pendingEntryHost->size = userSize;
+      pendingEntryHost->window = winDev;
+      CUDACHECKGOTO(cudaMemcpyAsync(&tableDev->entries[i], pendingEntryHost, sizeof(*pendingEntryHost),
+                                    cudaMemcpyHostToDevice, stream),
+                    ret, fail);
+      pendingEntryDev = &tableDev->entries[i];
       break;
     }
     if (tableHost->next == nullptr) {
-      NCCLCHECK(ncclShadowPoolAlloc<ncclDevCommWindowTable>(&devr->shadows, &tableHost->next, nullptr, stream));
-      CUDACHECK(cudaMemcpyAsync(&tableDev->next, &tableHost->next, sizeof(tableHost->next), cudaMemcpyHostToDevice,
-                                stream));
+      pendingNextHost = &tableHost->next;
+      NCCLCHECKGOTO(ncclShadowPoolAlloc<ncclDevCommWindowTable>(&devr->shadows, &pendingNextDev, nullptr, stream), ret,
+                    fail);
+      *pendingNextHost = pendingNextDev;
+      CUDACHECKGOTO(cudaMemcpyAsync(&tableDev->next, pendingNextHost, sizeof(*pendingNextHost), cudaMemcpyHostToDevice,
+                                    stream),
+                    ret, fail);
+      pendingNextHost = nullptr;
+      pendingNextDev = nullptr;
     }
     tableDev = tableHost->next;
   }
@@ -1155,9 +1397,32 @@ static ncclResult_t symWindowCreate(struct ncclComm* comm, struct ncclDevrMemory
     listInsert(&devr->winSorted, &devr->winSortedCapacity, &devr->winSortedCount, i, winSort);
   }
 
+exit:
   if (outWinDev) *outWinDev = winDev;
   if (outWin) *outWin = win;
-  return ncclSuccess;
+  return ret;
+
+fail:
+  if (pendingEntryHost != nullptr) {
+    memset(pendingEntryHost, 0, sizeof(*pendingEntryHost));
+    if (pendingEntryDev != nullptr) {
+      CUDACHECKIGNORE(cudaMemsetAsync(pendingEntryDev, 0, sizeof(*pendingEntryDev), stream));
+    }
+  }
+  if (pendingNextHost != nullptr) {
+    *pendingNextHost = nullptr;
+  }
+  if (pendingNextDev != nullptr) {
+    NCCLCHECKIGNORE(ncclShadowPoolFree(&devr->shadows, pendingNextDev, stream), ret);
+  }
+  if (winDevHost != nullptr && winDevHost->ginMultiSegmentWins != nullptr) {
+    NCCLCHECKIGNORE(ncclShadowPoolFree(&devr->shadows, winDevHost->ginMultiSegmentWins, stream), ret);
+  }
+  NCCLCHECKIGNORE(ncclShadowPoolFree(&devr->shadows, winDev, stream), ret);
+  winDev = nullptr;
+  free(win);
+  win = nullptr;
+  goto exit;
 }
 
 static ncclResult_t symWindowDestroy(struct ncclComm* comm, struct ncclWindow_vidmem* winDev, cudaStream_t stream) {
@@ -1439,6 +1704,16 @@ static void ncclDevCommEfaGdaDump(void* handle) {
   printf("    EFA_GDA handle %p\n", handle);
 }
 
+#include "nccl_device/gin/mrc/gin_mrc_dev.h"
+static void ncclDevCommMrcDump(void* handle) {
+  struct ncclGinMrcGPUContext ctx;
+  if (cudaMemcpy(&ctx, handle, sizeof(ctx), cudaMemcpyDeviceToHost) == cudaSuccess) {
+    printf("    MRC qps %p peers %p self loop %s\n", ctx.qps, ctx.peers, ctx.self_loop_off ? "off" : "on");
+    printf("    MRC signals %p base %p rdw ids %u counters %p\n", ctx.signals, ctx.signal_base, ctx.rdw_signal_base,
+           ctx.counters);
+  }
+}
+
 #include "nccl_device/gin/proxy/gin_proxy_device_host_common.h"
 static void ncclDevCommProxyDump(void* handle) {
   ncclGinProxyGpuCtx_t ctx;
@@ -1453,6 +1728,9 @@ static void ncclDevCommGdakiDump(void* handle) {
 }
 static void ncclDevCommEfaGdaDump(void* handle) {
   printf("    EFA_GDA handle %p (detailed dump not available on Windows)\n", handle);
+}
+static void ncclDevCommMrcDump(void* handle) {
+  printf("    MRC handle %p (detailed dump not available on Windows)\n", handle);
 }
 static void ncclDevCommProxyDump(void* handle) {
   printf("    PROXY handle %p (detailed dump not available on Windows)\n", handle);
@@ -1474,6 +1752,7 @@ void ncclDevCommDump(struct ncclDevComm* devComm) {
     printf("   [%d] %d %p\n", c, devComm->ginNetDeviceTypes[c], devComm->ginHandles[c]);
     if (devComm->ginNetDeviceTypes[c] == NCCL_GIN_TYPE_GDAKI) ncclDevCommGdakiDump(devComm->ginHandles[c]);
     if (devComm->ginNetDeviceTypes[c] == NCCL_GIN_TYPE_EFA_GDA) ncclDevCommEfaGdaDump(devComm->ginHandles[c]);
+    if (devComm->ginNetDeviceTypes[c] == NCCL_GIN_TYPE_MRC_GDA) ncclDevCommMrcDump(devComm->ginHandles[c]);
     if (devComm->ginNetDeviceTypes[c] == NCCL_GIN_TYPE_PROXY) ncclDevCommProxyDump(devComm->ginHandles[c]);
   }
   printf("  Signals  %d shadows %p\n", devComm->ginSignalCount, devComm->ginSignalShadows);
@@ -1516,6 +1795,7 @@ ncclResult_t ncclDevrCommCreateInternal(struct ncclComm* comm, struct ncclDevCom
   struct ncclDevResourceRequirements cftBarReq;
   struct ncclDevResourceRequirements cftMcBarReq;
   CUmemGenericAllocationHandle memHandle = 0x0;
+  void* resourceBacking = nullptr;
   struct ncclDevrMemory* mem = nullptr;
   struct ncclDevrWindow* win = nullptr;
   struct ncclWindow_vidmem* winHost = nullptr;
@@ -1612,7 +1892,7 @@ ncclResult_t ncclDevrCommCreateInternal(struct ncclComm* comm, struct ncclDevCom
   outDevComm->lsaRank = devr->lsaTeamSelf;
   outDevComm->lsaSize = devr->lsaTeamSize;
   outDevComm->lsaSize_rcp32 = idivRcp32(devr->lsaTeamSize);
-  if (isInternal) outDevComm->abortFlag = comm->abortFlagDev;
+  outDevComm->abortFlag = comm->abortFlagDev;
 
   // needBarrier is ignored, the bootstrapBarrier below will barrier regardless
   NCCLCHECKGOTO(symTeamObtain(comm, lsa, reqs->lsaMultimem, /*counted=*/false, /*uc=*/false, /*mc=*/false, &tmLsa,
@@ -1793,23 +2073,25 @@ ncclResult_t ncclDevrCommCreateInternal(struct ncclComm* comm, struct ncclDevCom
   NCCLCHECKGOTO(symWindowTableInitOnce(comm, stream), ret, fail_stream); // ensure devr->windowTable exists
   outDevComm->windowTable = devr->windowTable;
 
+  NCCLCHECKGOTO(devAsyncErrorInitOnce(comm, stream), ret, fail_stream);
+  outDevComm->asyncError = devr->asyncError;
+
   if (bufSizeTotal == 0) {
     outDevComm->resourceWindow = nullptr;
     outDevComm->resourceWindow_inlined = {};
   } else {
-    CUmemAllocationProp memProp = {};
-    memProp.type = CU_MEM_ALLOCATION_TYPE_PINNED;
-    memProp.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-    memProp.requestedHandleTypes = ncclCuMemHandleType;
-    // We have to assume that if GIN is possible it might be requested in the future,
-    // even on single node.
-    memProp.allocFlags.gpuDirectRDMACapable = comm->ginState.supported ? 1 : 0;
-    memProp.location.id = comm->cudaDev;
+    // Give the memory manager a primary mapping independent of the LSA aliases.
+    // Owned device resources remain in place for MEM and CUDA Checkpoint.
+    NCCLCHECKGOTO(ncclCuMemAlloc(&resourceBacking, nullptr, ncclCuMemHandleType, bufSizeTotal, comm->memManager,
+                                 ncclMemOffload, ncclMemPersistHint),
+                  ret, fail_stream_mem);
+    CUCHECKGOTO(cuMemRetainAllocationHandle(&memHandle, resourceBacking), ret, fail_stream_mem);
 
-    CUCHECKGOTO(cuMemCreate(&memHandle, bufSizeTotal, &memProp, 0), ret, fail_stream);
-
-    NCCLCHECKGOTO(symMemoryObtain(comm, &memHandle, 1, NULL, bufSizeTotal, /*winFlags=*/0, &mem), ret, fail_stream_mem);
+    NCCLCHECKGOTO(symMemoryObtain(comm, &memHandle, 1, resourceBacking, bufSizeTotal, /*winFlags=*/0, &mem), ret,
+                  fail_stream_mem);
     memHandle = 0x0; // Reference given to symMemoryObtain
+    mem->ownsBacking = true;
+    resourceBacking = nullptr; // Allocation now owned by mem.
 
     NCCLCHECKGOTO(symWindowCreate( // Requires world barrier afterward.
                     comm, mem, /*memOffset=*/0, nullptr, bufSizeTotal, /*winFlags=*/0,
@@ -1842,6 +2124,7 @@ fail_stream_mem_win:
   symWindowDestroy(comm, win->vidmem, stream);
   cudaStreamSynchronize(stream);
 fail_stream_mem:
+  if (resourceBacking) ncclCudaFree(resourceBacking, comm->memManager);
   if (memHandle != 0x0) CUCHECKIGNORE(cuMemRelease(memHandle));
   symMemoryDropRef(comm, mem);
 fail_stream:
@@ -1939,6 +2222,7 @@ ncclResult_t ncclCommWindowRegister(ncclComm_t comm, void* buff, size_t size, nc
   struct ncclDevrRegTask* task = nullptr;
   struct ncclRmaCeInitTask* ceTask = nullptr;
   struct ncclDevrRegAsyncJob* regJob = nullptr;
+  bool isLocalized = false;
 
   CUDACHECK(cudaGetDevice(&saveDev));
   NCCLCHECK(ncclGroupStartInternal());
@@ -1948,7 +2232,14 @@ ncclResult_t ncclCommWindowRegister(ncclComm_t comm, void* buff, size_t size, nc
 
   NCCLCHECKGOTO(ncclDevrInitOnce(comm), ret, fail);
 
-  if (ncclParamEnqueueRearchEnable()) {
+  NCCLCHECKGOTO(ncclRegBufferIsLocalized(comm, buff, size, &isLocalized), ret, fail);
+  if (isLocalized) {
+    WARN("Localized memory is not supported with NCCL window registration.");
+    ret = ncclInvalidUsage;
+    goto fail;
+  }
+
+  if (ncclCommEnqueueRearch(comm)) {
     NEW_NOTHROW_GOTO(regJob, ncclDevrRegAsyncJob, ret, fail);
     regJob->comm = comm;
     regJob->userPtr = buff;
@@ -1978,9 +2269,9 @@ ncclResult_t ncclCommWindowRegister(ncclComm_t comm, void* buff, size_t size, nc
   }
 
 exit:
-  ncclGroupErrCheck(ret);
-  NCCLCHECK(ncclGroupEndInternal());
   cudaSetDevice(saveDev);
+  ncclGroupErrCheck(ret);
+  NCCLCHECKUPDATE(ncclGroupEndInternal(), ret);
   return ret;
 fail:
   ncclDevrRegAsyncJobFree(regJob);
@@ -2104,7 +2395,7 @@ ncclResult_t ncclDevrCommCreateAsync(ncclComm_t comm, struct ncclDevCommRequirem
   struct ncclDevCommCompat* reqsCompat = nullptr;
   NCCLCHECKGOTO(getNcclVersionCompat(reqs->version, &reqsCompat), ret, fail);
 
-  if (ncclParamEnqueueRearchEnable()) {
+  if (ncclCommEnqueueRearch(comm)) {
     NEW_NOTHROW_GOTO(createJob, ncclDevrCommCreateAsyncJob, ret, fail);
     createJob->comm = comm;
     createJob->outDevComm = outDevComm;
@@ -2212,7 +2503,7 @@ ncclResult_t ncclDevCommCreate(ncclComm_t comm, struct ncclDevCommRequirements c
 
 exit:
   ncclGroupErrCheck(ret);
-  NCCLCHECKIGNORE(ncclGroupEndInternal(), ret);
+  NCCLCHECKUPDATE(ncclGroupEndInternal(), ret);
   cudaSetDevice(saveDev);
   return ret;
 fail:

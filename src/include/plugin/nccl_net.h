@@ -25,6 +25,9 @@
 #define NCCL_PTR_HOST 0x1
 #define NCCL_PTR_CUDA 0x2
 #define NCCL_PTR_DMABUF 0x4
+// CollNet plugins setting this flag accept null handles for supported host/CUDA buffers and iflush.
+// Support covers all plugin devices; getProperties must report this bit identically for every device.
+#define NCCL_PTR_NO_MHANDLE 0x8
 
 #define NCCL_NET_MR_FLAG_FORCE_SO (1 << 0)
 // When set, the MR will be used as a signal and will never be reset.
@@ -41,6 +44,7 @@
 #define NCCL_NET_MAX_PLUGINS 16
 #endif
 
+#include "net/net_v13.h"
 #include "net/net_v12.h"
 #include "net/net_v11.h"
 #include "net/net_v10.h"
@@ -49,17 +53,17 @@
 #include "net/net_v7.h"
 #include "net/net_v6.h"
 
-#define NCCL_NET_MAX_DEVS_PER_NIC NCCL_NET_MAX_DEVS_PER_NIC_V12
+#define NCCL_NET_MAX_DEVS_PER_NIC NCCL_NET_MAX_DEVS_PER_NIC_V13
 
-typedef ncclNet_v12_t ncclNet_t;
-typedef ncclCollNet_v12_t ncclCollNet_t;
-typedef ncclNetSGE_v12_t ncclNetSGE_t;
-typedef ncclNetProperties_v12_t ncclNetProperties_t;
-typedef ncclNetAttr_v12_t ncclNetAttr_t;
-typedef ncclNetVDeviceProps_v12_t ncclNetVDeviceProps_t;
-typedef ncclNetCommConfig_v12_t ncclNetCommConfig_t;
+typedef ncclNet_v13_t ncclNet_t;
+typedef ncclCollNet_v13_t ncclCollNet_t;
+typedef ncclNetSGE_v13_t ncclNetSGE_t;
+typedef ncclNetProperties_v13_t ncclNetProperties_t;
+typedef ncclNetAttr_v13_t ncclNetAttr_t;
+typedef ncclNetVDeviceProps_v13_t ncclNetVDeviceProps_t;
+typedef ncclNetCommConfig_v13_t ncclNetCommConfig_t;
 
-#define NCCL_NET_PLUGIN_SYMBOL ncclNetPlugin_v12
-#define NCCL_COLLNET_PLUGIN_SYMBOL ncclCollNetPlugin_v12
+#define NCCL_NET_PLUGIN_SYMBOL ncclNetPlugin_v13
+#define NCCL_COLLNET_PLUGIN_SYMBOL ncclCollNetPlugin_v13
 
 #endif // end include guard

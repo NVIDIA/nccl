@@ -14,6 +14,7 @@
 #include <cuda.h>
 #include <cuda_runtime_api.h>
 
+#include <algorithm>
 #include <mutex>
 
 #include "ibvwrap.h"
@@ -22,8 +23,10 @@
 #include "gin_host_gdaki.h"
 #include "plugin/nccl_net.h"
 #include "param.h"
+#include "gdrwrap.h"
 
 #include "doca_gpunetio_host.h"
+#include "doca-gpunetio/src/doca_verbs_device_attr.hpp"
 #include "nccl_device/gin/gdaki/gin_gdaki_device_host_common.h"
 #include "gpucontext/gpucontext.h"
 #include "../gin.h"
@@ -52,6 +55,8 @@
   } while (0)
 
 #define VERBS_TEST_DBR_SIZE (8)
+#define GDAKI_CPU_PROXY_MAX_ROUNDS_PER_SWEEP 64
+#define GDAKI_RQ_MAX_ROUNDS_PER_SWEEP 64
 #define MAX_PCI_ADDRESS_LEN 32U
 #define DEFAULT_HOP_LIMIT (255)
 
@@ -62,10 +67,12 @@ NCCL_PARAM(GinGdakiMaxQpRdAtomic, "GIN_GDAKI_MAX_QP_RD_ATOMIC", -2);
 NCCL_PARAM(GinGdakiLAGAwareDisable, "GIN_GDAKI_LAG_AWARE_DISABLE", 0);
 NCCL_PARAM(GinGdakiCqType, "GIN_GDAKI_CQ_TYPE", 0);
 NCCL_PARAM(GinErrorQuerySec, "GIN_ERROR_QUERY_SEC", 10);
-NCCL_PARAM(GinIbOooAll, "GIN_IB_OOO_OPT", 0);
-// Allocate a dedicated GIN-owned Q counter set and attach every GIN QP to it (diagnostic-only).
-// Set to 0 to disable, leaving GIN QPs on the device default counter set (behavior unchanged).
-NCCL_PARAM(GinGdakiQCounter, "GIN_GDAKI_Q_COUNTER", 1);
+// Q counter set of the GIN QPs (diagnostic-only):
+// 2 (default): the set the kernel gives this port's verbs QPs, so GIN traffic and errors show up in
+// /sys/class/infiniband/<dev>/ports/<port>/hw_counters like verbs traffic. The set is shared with those QPs.
+// 1: a dedicated GIN-owned set, whose GIN-only totals the GIN QP error report prints.
+// 0: none, leaving GIN QPs on the device default counter set.
+NCCL_PARAM(GinGdakiQCounter, "GIN_GDAKI_Q_COUNTER", 2);
 USE_NCCL_PARAM(ncclParamIbTimeout, uint8_t);
 USE_NCCL_PARAM(ncclParamIbRetryCnt, uint8_t);
 extern ncclResult_t ncclIbGetPkeyIndex(struct ibv_context* context, uint8_t portNum, struct ibv_port_attr* portAttr,
@@ -77,15 +84,10 @@ extern int64_t ncclParamDmaBufEnable();
 
 static const int NCCL_IB_SL_DEFAULT = 0;
 static const int NCCL_IB_TC_DEFAULT = 0;
+static const uint32_t GDAKI_MIN_SIGNAL_ADD_SMALL_WQES = 4;
 
 static bool gdakiQpNeedsProxyProgress(const struct doca_gpu_verbs_qp* qp) {
   return qp->cpu_proxy || qp->cq_type == DOCA_GPUNETIO_VERBS_CQ_64B_COLLAPSED_HOST;
-}
-
-static enum doca_verbs_qp_ordering_semantic gdakiOrderingSematic() {
-  if (ncclParamGinIbOooAll() == 1) return DOCA_VERBS_QP_ORDERING_SEMANTIC_OOO_ALL;
-
-  return DOCA_VERBS_QP_ORDERING_SEMANTIC_IBTA;
 }
 
 static inline bool gdakiRelaxedOrderingEnabled() {
@@ -280,12 +282,19 @@ public:
     return ncclSuccess;
   }
 
-  ncclResult_t exchange_info(struct ncclGinIbCollComm* cComm) {
+  // The rkey of this rank's memory region to send to the peers, 0 if the table is empty.
+  __be32 local_rkey() {
+    return this->num_elements == 0 ? 0 : htobe32(this->mr->rkey);
+  }
+
+  // Set the rkey received from a peer.
+  void set_rkey(int rank, __be32 rkey) {
+    if (this->num_elements != 0) this->rkeys_hd_mhandle.host_buf[rank] = rkey;
+  }
+
+  ncclResult_t copy_rkeys_to_device() {
     if (this->num_elements == 0) return ncclSuccess;
-    __be32 rkey = htobe32(this->mr->rkey);
-    NCCLCHECK(cComm->allGather(cComm, &rkey, this->rkeys_hd_mhandle.host_buf, sizeof(__be32)));
-    NCCLCHECK(this->rkeys_hd_mhandle.copy_h_to_d());
-    return ncclSuccess;
+    return this->rkeys_hd_mhandle.copy_h_to_d();
   }
 
   ncclResult_t allocate_elements(unsigned int num_elements, unsigned int* out_start_idx) {
@@ -335,7 +344,9 @@ struct gdaki_exch_info {
   int cuda_id;
   int rank;
   enum ibv_mtu active_mtu;
-  enum doca_verbs_qp_ordering_semantic ordering_semantic;
+  // rkeys of the counters and signals tables, the same in the entries sent to all peers
+  __be32 counters_rkey;
+  __be32 signals_rkey;
 };
 
 struct gdaki_context {
@@ -372,9 +383,14 @@ struct gdaki_context {
    * object outlives every GIN QP since a Q counter set cannot be deallocated while a QP still references it. */
   struct mlx5dv_devx_obj* ginQCounter;
   uint32_t ginCounterSetId;
+  /* With NCCL_GIN_GDAKI_Q_COUNTER=2, ginCounterSetId is this verbs QP's kernel set; ginQCounter stays NULL. */
+  struct ibv_qp* ginBorrowQp;
+  struct ibv_cq* ginBorrowCq;
 
   GdakiGlobalGPUBufferTable<uint64_t>* counters_table;
   GdakiGlobalGPUBufferTable<uint64_t>* signals_table;
+  struct doca_gpu_verbs_signal_map** signalMaps; // [nContexts], nullptr when SignalAddSmall is disabled
+  int ginSignalCount;
   struct ncclGinGdakiGPUContext* gin_gdaki_gpu_ctx_host_staging; // formatted according to current version
   GdakiHostGPUMemHandle<char>* gin_gdaki_gpu_ctx_hd_mhandle; // formatted according to backendVersion
   int backendVersion;
@@ -434,11 +450,71 @@ static void gdakiQCounterCreate(struct gdaki_context* ctx, struct ibv_context* c
        ctx->port_num, ctx->ginCounterSetId);
 }
 
+static ncclResult_t gdakiQCounterBorrowRelease(struct gdaki_context* ctx) {
+  if (ctx->ginBorrowQp) {
+    NCCLCHECK(wrap_ibv_destroy_qp(ctx->ginBorrowQp));
+    ctx->ginBorrowQp = nullptr;
+  }
+  if (ctx->ginBorrowCq) {
+    NCCLCHECK(wrap_ibv_destroy_cq(ctx->ginBorrowCq));
+    ctx->ginBorrowCq = nullptr;
+  }
+  return ncclSuccess;
+}
+
+// Borrows the counter set that the kernel programs into a verbs QP when the QP moves to INIT. The QP is kept until the
+// GIN QPs are destroyed, since in rdma counter auto mode the kernel frees the set with its last verbs QP. Best-effort:
+// on failure GIN QPs stay on the device default counter set. The kernel owns the set, so NCCL neither queries nor
+// frees it.
+static void gdakiQCounterBorrow(struct gdaki_context* ctx, struct ibv_context* context, struct ibv_pd* pd) {
+  ncclResult_t ret = ncclSuccess;
+  struct ibv_qp_init_attr initAttr = {};
+  struct ibv_qp_attr attr = {};
+  uint32_t in[MLX5_ST_SZ_DW(query_qp_in)] = {};
+  uint32_t out[MLX5_ST_SZ_DW(query_qp_out)] = {};
+
+  NCCLCHECKGOTO(wrap_ibv_create_cq(&ctx->ginBorrowCq, context, 1, nullptr, nullptr, 0), ret, fail);
+  initAttr.send_cq = ctx->ginBorrowCq;
+  initAttr.recv_cq = ctx->ginBorrowCq;
+  initAttr.qp_type = IBV_QPT_RC;
+  initAttr.cap.max_send_wr = 1;
+  initAttr.cap.max_recv_wr = 1;
+  initAttr.cap.max_send_sge = 1;
+  initAttr.cap.max_recv_sge = 1;
+  NCCLCHECKGOTO(wrap_ibv_create_qp(&ctx->ginBorrowQp, pd, &initAttr), ret, fail);
+
+  attr.qp_state = IBV_QPS_INIT;
+  attr.pkey_index = ctx->pkey_index;
+  attr.port_num = ctx->port_num;
+  NCCLCHECKGOTO(wrap_ibv_modify_qp(ctx->ginBorrowQp, &attr,
+                                   IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS),
+                ret, fail);
+
+  DEVX_SET(query_qp_in, in, opcode, MLX5_CMD_OP_QUERY_QP);
+  DEVX_SET(query_qp_in, in, qpn, ctx->ginBorrowQp->qp_num);
+  NCCLCHECKGOTO(wrap_mlx5dv_devx_qp_query(ctx->ginBorrowQp, in, sizeof(in), out, sizeof(out)), ret, fail);
+  ctx->ginCounterSetId = DEVX_GET(query_qp_out, out, qpc.counter_set_id);
+  if (ctx->ginCounterSetId == 0) goto fail;
+
+  INFO(NCCL_NET, "GIN GDAKI counter set: rank=%d dev=%s port=%u counterSetId=%u (the kernel's, shared with verbs QPs)",
+       ctx->rank, ctx->ib_dev_name, ctx->port_num, ctx->ginCounterSetId);
+  return;
+fail:
+  INFO(NCCL_NET, "[%d] GIN GDAKI could not borrow the kernel's counter set; GIN QPs will use the default counter set",
+       ctx->rank);
+  gdakiQCounterBorrowRelease(ctx);
+}
+
 // Returns the totals of the GIN Q counter set as " counterSetTotals: name=value ...", or an empty string when GIN QPs
-// are not attached to it or it cannot be queried.
+// are not attached to it or it cannot be queried. For the kernel's set, it returns where to read the totals instead.
 static const char* gdakiQCounterString(struct gdaki_context* ctx, char* buf, size_t size) {
   buf[0] = '\0';
   if (ctx->ginCounterSetId == 0) return buf;
+  if (ctx->ginQCounter == nullptr) {
+    snprintf(buf, size, " counterSetTotals: /sys/class/infiniband/%s/ports/%u/hw_counters (shared with verbs QPs)",
+             ctx->ib_dev_name, ctx->port_num);
+    return buf;
+  }
 
   uint32_t in[MLX5_ST_SZ_DW(query_q_counter_in)] = {};
   uint32_t out[MLX5_ST_SZ_DW(query_q_counter_out)] = {};
@@ -470,7 +546,6 @@ static void gdakiFillExchInfo(struct gdaki_exch_info* exch_info, struct gdaki_co
   exch_info->cuda_id = gdaki_ctx->cuda_id;
   exch_info->rank = gdaki_ctx->rank;
   exch_info->active_mtu = gdaki_ctx->port_attr.active_mtu;
-  exch_info->ordering_semantic = gdakiOrderingSematic();
 }
 
 static ncclResult_t gdakiCreateVerbsAh(struct gdaki_context* ctx, int ib_sl, int ib_tc, int ib_gid_index) {
@@ -540,6 +615,22 @@ static ncclResult_t gdakiGetPathMtu(enum ibv_mtu local_active_mtu, enum ibv_mtu 
   return ncclSuccess;
 }
 
+// The counter set ID reaches the NIC only with RST2INIT, which leaves the QP in RESET if it fails. Best-effort: if the
+// NIC rejects the set, this and the remaining GIN QPs go on the device default counter set. QPs attached earlier keep
+// it, and it stays allocated or borrowed until teardown.
+static doca_error_t gdakiQpToInit(struct gdaki_context* ctx, doca_verbs_qp_t* qp, doca_verbs_qp_attr_t* attr,
+                                  int attrMask) {
+  doca_error_t err = doca_verbs_qp_modify(qp, attr, attrMask);
+  if (err == DOCA_SUCCESS || ctx->ginCounterSetId == 0) return err;
+  INFO(NCCL_NET,
+       "[%d] GIN GDAKI could not attach a QP to counter_set_id=%u (err=%d); remaining GIN QPs will use the default "
+       "counter set",
+       ctx->rank, ctx->ginCounterSetId, err);
+  ctx->ginCounterSetId = 0;
+  err = doca_verbs_qp_attr_set_counter_set_id(attr, 0);
+  return err == DOCA_SUCCESS ? doca_verbs_qp_modify(qp, attr, attrMask) : err;
+}
+
 static ncclResult_t gdakiConnectQp(struct gdaki_context* ctx, struct doca_gpu_verbs_qp_hl* gqp,
                                    struct gdaki_exch_info* exch_info, uint8_t lagTxPortAffinity = 0) {
   ncclResult_t status = ncclSuccess;
@@ -580,16 +671,6 @@ static ncclResult_t gdakiConnectQp(struct gdaki_context* ctx, struct doca_gpu_ve
   }
 
   NCCLCHECK(gdakiGetPathMtu(ctx->port_attr.active_mtu, exch_info->active_mtu, &path_mtu));
-  enum doca_verbs_qp_ordering_semantic ordering_semantic = gdakiOrderingSematic();
-
-  if (ordering_semantic != exch_info->ordering_semantic) {
-    uint32_t qpn;
-    DOCACHECK(doca_verbs_qp_get_qpn(gqp->qp, &qpn));
-    WARN("Can't connect local QP %x ordering_semantic %x with remote QP %x "
-         "ordering_semantic %x are ordering_semantic value is different",
-         qpn, ordering_semantic, exch_info->qpn, exch_info->ordering_semantic);
-    return ncclInvalidArgument;
-  }
 
   DOCACHECK(doca_verbs_ah_attr_set_gid(ctx->ah, exch_info->vgid));
   DOCACHECK(doca_verbs_ah_attr_set_dlid(ctx->ah, dlid));
@@ -631,7 +712,7 @@ static ncclResult_t gdakiConnectQp(struct gdaki_context* ctx, struct doca_gpu_ve
     attrMask |= DOCA_VERBS_QP_ATTR_LAG_TX_PORT_AFFINITY;
   }
 
-  DOCACHECKGOTO(doca_verbs_qp_modify(gqp->qp, verbs_qp_attr, attrMask), status, destroy_verbs_qp_attr);
+  DOCACHECKGOTO(gdakiQpToInit(ctx, gqp->qp, verbs_qp_attr, attrMask), status, destroy_verbs_qp_attr);
 
   DOCACHECKGOTO(doca_verbs_qp_attr_set_max_dest_rd_atomic(verbs_qp_attr, max_dest_rd_atomic), status,
                 destroy_verbs_qp_attr);
@@ -673,6 +754,21 @@ destroy_verbs_qp_attr:
 NCCL_PARAM(GinGdakiUseReliableDB, "GDAKI_USE_RELIABLE_DB", 0);
 NCCL_PARAM(GinGdakiForceMcst, "GDAKI_FORCE_MCST", 0);
 
+static ncclResult_t gdakiGetNicHandler(enum doca_gpu_dev_verbs_nic_handler* handler, int rank) {
+  int64_t value = ncclParamGinGdakiNicHandler();
+  switch (value) {
+  case DOCA_GPUNETIO_VERBS_NIC_HANDLER_AUTO:
+  case DOCA_GPUNETIO_VERBS_NIC_HANDLER_CPU_PROXY:
+  case DOCA_GPUNETIO_VERBS_NIC_HANDLER_GPU_SM_DB:
+  case DOCA_GPUNETIO_VERBS_NIC_HANDLER_CPU_PROXY_FREE_FLOW:
+    *handler = (enum doca_gpu_dev_verbs_nic_handler)value;
+    return ncclSuccess;
+  default:
+    WARN("[%d] GIN/GDAKI: NCCL_GIN_GDAKI_NIC_HANDLER=%ld is not supported.", rank, (long)value);
+    return ncclInvalidUsage;
+  }
+}
+
 static ncclResult_t gdakiCheckDeviceSupport(doca_gpu_t* gpuDev, doca_dev_t* netDev,
                                             enum doca_gpu_dev_verbs_nic_handler nicHandler, int rank) {
   doca_error_t docaStatus = doca_gpu_nic_cap_is_gpu_mem_umem_supported(gpuDev, netDev);
@@ -706,14 +802,14 @@ ncclResult_t ncclGinGdakiCheckDeviceSupport(void* collComm) {
   doca_dev_t* netDev = nullptr;
   char pciBusId[MAX_PCI_ADDRESS_LEN];
   int cudaDev;
+  enum doca_gpu_dev_verbs_nic_handler nicHandler;
 
+  NCCLCHECK(gdakiGetNicHandler(&nicHandler, cComm->rank));
   CUDACHECK(cudaGetDevice(&cudaDev));
   CUDACHECK(cudaDeviceGetPCIBusId(pciBusId, MAX_PCI_ADDRESS_LEN, cudaDev));
   DOCACHECKGOTO(doca_gpu_create(pciBusId, &gpuDev), status, out);
   DOCACHECKGOTO(doca_verbs_dev_open(cComm->ib.pd, &netDev), status, out);
-  NCCLCHECKGOTO(gdakiCheckDeviceSupport(
-                  gpuDev, netDev, (enum doca_gpu_dev_verbs_nic_handler)ncclParamGinGdakiNicHandler(), cComm->rank),
-                status, out);
+  NCCLCHECKGOTO(gdakiCheckDeviceSupport(gpuDev, netDev, nicHandler, cComm->rank), status, out);
 
 out:
   if (netDev) {
@@ -735,9 +831,55 @@ out:
   return status;
 }
 
+static void gdakiSignalMapsDestroy(struct gdaki_context* ctx) {
+  if (ctx->signalMaps == nullptr) return;
+  for (int c = 0; c < ctx->nContexts; c++) {
+    struct doca_gpu_verbs_signal_map* map = ctx->signalMaps[c];
+    if (map == nullptr) continue;
+    doca_error_t err = doca_gpu_verbs_signal_unregister_range(map, 0, ctx->ginSignalCount - 1);
+    if (err == DOCA_SUCCESS) err = doca_gpu_verbs_signal_map_destroy(map);
+    if (err != DOCA_SUCCESS) WARN("GIN/GDAKI: signal map %d teardown failed: DOCA error %d", c, err);
+  }
+  free(ctx->signalMaps);
+  ctx->signalMaps = nullptr;
+}
+
+// GPUNetIO maps the signals through its own GDRCopy handle, separate from NCCL's.
+ncclResult_t ncclGinGdakiWriteImmCheckSupport() {
+  if (ncclParamGdrCopyEnable() == 0) return ncclInvalidUsage;
+  bool is_cpu_progress_imm_supported = false;
+  if (doca_gpu_verbs_signal_is_cpu_progress_imm_supported(&is_cpu_progress_imm_supported, nullptr) != DOCA_SUCCESS ||
+      !is_cpu_progress_imm_supported)
+    return ncclInvalidUsage;
+  return ncclSuccess;
+}
+
+ncclResult_t ncclGinGdakiDdpCheckDeviceSupport(void* collComm) {
+  struct ncclGinIbCollComm* cComm = (struct ncclGinIbCollComm*)collComm;
+  ncclResult_t status = ncclSuccess;
+  struct doca_verbs_device_attr* attr = nullptr;
+
+  DOCACHECKGOTO(doca_verbs_query_device(cComm->ib.context, &attr), status, out);
+  if (attr->m_dp_ordering_rc != DOCA_VERBS_QP_ORDERING_SEMANTIC_OOO_ALL || !attr->m_dp_ordering_force)
+    status = ncclInvalidUsage;
+
+out:
+  if (attr) {
+    doca_error_t docaStatus = doca_verbs_device_attr_free(attr);
+    if (docaStatus != DOCA_SUCCESS) {
+      WARN("[%d] GIN/GDAKI: failed to free device attributes after DDP capability validation: DOCA error %d",
+           cComm->rank, docaStatus);
+      if (status == ncclSuccess) status = ncclSystemError;
+    }
+  }
+  return status;
+}
+
 ncclResult_t ncclGinGdakiCreateContext(void* collComm, ncclGinConfig_t* config, void** outGinCtx,
                                        ncclNetDeviceHandle_t** outDevHandle) {
   ncclResult_t status = ncclSuccess;
+  enum doca_gpu_dev_verbs_nic_handler nicHandler;
+  NCCLCHECK(gdakiGetNicHandler(&nicHandler, ((struct ncclGinIbCollComm*)collComm)->rank));
 
   const int nSignals = config->nSignals;
   const int nCounters = config->nCounters;
@@ -782,6 +924,19 @@ ncclResult_t ncclGinGdakiCreateContext(void* collComm, ncclGinConfig_t* config, 
   // TODO: Take these config parameters from the environment variables or users.
   const int num_counters = nCounters;
   const int num_signals = nSignals;
+  // ginSmallSignalsRequired must match on every rank, and writeImmSupported was agreed across ranks at connect time.
+  const bool small_signals_agreed = config->ginSmallSignalsRequired && cComm->writeImmSupported;
+  if (config->ginSmallSignalsRequired && !small_signals_agreed) {
+    INFO(NCCL_NET | NCCL_INIT, "GIN/GDAKI: SignalAddSmall falls back to atomics (GDRCopy unavailable on a rank)");
+  }
+  if (small_signals_agreed && (uint32_t)num_signals > DOCA_GPUNETIO_VERBS_SIGNAL_MAX_SIGNALS) {
+    WARN("GIN/GDAKI: ginSmallSignalsRequired supports at most %u signals, but %d were requested "
+         "(including signals reserved for GIN barriers and resource requirements)",
+         (unsigned)DOCA_GPUNETIO_VERBS_SIGNAL_MAX_SIGNALS, num_signals);
+    return ncclInvalidUsage;
+  }
+  const bool enable_signal_small = small_signals_agreed && num_signals > 0;
+  const uint32_t requested_qp_size = queueDepth > 0 ? queueDepth : ncclParamGinGdakiQpDepth();
   ncclNetProperties_t props;
   ncclNetDeviceHandle_t* devHandle = nullptr;
   struct gdaki_context* gdaki_ctx = nullptr;
@@ -820,7 +975,12 @@ ncclResult_t ncclGinGdakiCreateContext(void* collComm, ncclGinConfig_t* config, 
   int ib_gid_index = 0;
   uint32_t qpn, qpn_companion;
 
-  NCCLCHECK(cComm->getProperties(cComm->dev, &props));
+  if (nicHandler == DOCA_GPUNETIO_VERBS_NIC_HANDLER_AUTO &&
+      config->specializations & NCCL_GIN_SPECIALIZATION_FAST_SUBMISSION) {
+    nicHandler = DOCA_GPUNETIO_VERBS_NIC_HANDLER_CPU_PROXY_FREE_FLOW;
+  }
+
+  NCCLCHECKGOTO(cComm->getProperties(cComm->dev, &props), status, out);
 
   NCCLCHECKGOTO(gin_gdaki_gpu_ctx_hd_mhandle->allocate(ncontexts * NCCL_GIN_GDAKI_GPU_CONTEXT_MAX_SIZE), status, out);
   NCCLCHECKGOTO(counters_table->allocate(num_counters * ncontexts, nranks), status, out);
@@ -830,6 +990,8 @@ ncclResult_t ncclGinGdakiCreateContext(void* collComm, ncclGinConfig_t* config, 
   EQCHECKGOTO(gdaki_ctx, nullptr, status, out);
   gdaki_ctx->needCompanion = needCompanion;
   gdaki_ctx->rank = rank;
+  gdaki_ctx->nContexts = ncontexts;
+  gdaki_ctx->ginSignalCount = num_signals;
 
   gdaki_ctx->gin_gdaki_gpu_ctx_host_staging =
     (struct ncclGinGdakiGPUContext*)calloc(ncontexts, sizeof(struct ncclGinGdakiGPUContext));
@@ -847,6 +1009,11 @@ ncclResult_t ncclGinGdakiCreateContext(void* collComm, ncclGinConfig_t* config, 
   gdaki_ctx->gqps = (struct doca_gpu_verbs_qp_hl**)calloc(nqps, sizeof(*gdaki_ctx->gqps));
   EQCHECKGOTO(gdaki_ctx->gqps, nullptr, status, out);
 
+  if (enable_signal_small) {
+    gdaki_ctx->signalMaps = (struct doca_gpu_verbs_signal_map**)calloc(ncontexts, sizeof(*gdaki_ctx->signalMaps));
+    EQCHECKGOTO(gdaki_ctx->signalMaps, nullptr, status, out);
+  }
+
   // Companion QP
   if (needCompanion) {
     gdaki_ctx->companion_gqps =
@@ -854,7 +1021,7 @@ ncclResult_t ncclGinGdakiCreateContext(void* collComm, ncclGinConfig_t* config, 
     EQCHECKGOTO(gdaki_ctx->companion_gqps, nullptr, status, out);
   }
 
-  local_exch_info = (struct gdaki_exch_info*)calloc(nranks, sizeof(*local_exch_info));
+  local_exch_info = (struct gdaki_exch_info*)calloc(ncontexts * nranks, sizeof(*local_exch_info));
   EQCHECKGOTO(local_exch_info, nullptr, status, out);
 
   remote_exch_info = (struct gdaki_exch_info*)calloc(ncontexts * nranks, sizeof(*remote_exch_info));
@@ -863,10 +1030,11 @@ ncclResult_t ncclGinGdakiCreateContext(void* collComm, ncclGinConfig_t* config, 
   gethostname(gdaki_ctx->hostname, HOST_NAME_MAX);
   snprintf(gdaki_ctx->ib_dev_name, IBV_SYSFS_NAME_MAX, "%s", props.name);
 
-  CUDACHECK(cudaGetDevice(&gdaki_ctx->cuda_id));
-  CUDACHECK(cudaDeviceGetPCIBusId(pciBusId, MAX_PCI_ADDRESS_LEN, gdaki_ctx->cuda_id));
+  CUDACHECKGOTO(cudaGetDevice(&gdaki_ctx->cuda_id), status, out);
+  CUDACHECKGOTO(cudaDeviceGetPCIBusId(pciBusId, MAX_PCI_ADDRESS_LEN, gdaki_ctx->cuda_id), status, out);
 
-  CUDACHECK(cudaDeviceGetAttribute(&rdmaWritesOrder, cudaDevAttrGPUDirectRDMAWritesOrdering, gdaki_ctx->cuda_id));
+  CUDACHECKGOTO(cudaDeviceGetAttribute(&rdmaWritesOrder, cudaDevAttrGPUDirectRDMAWritesOrdering, gdaki_ctx->cuda_id),
+                status, out);
   preHopper = (rdmaWritesOrder < CU_FLUSH_GPU_DIRECT_RDMA_WRITES_TO_OWNER);
   if (ncclParamIbDataDirect() > 0) {
     ncclResult_t result =
@@ -890,12 +1058,9 @@ ncclResult_t ncclGinGdakiCreateContext(void* collComm, ncclGinConfig_t* config, 
 
   NCCLCHECKGOTO(wrap_ibv_query_device(cComm->ib.context, &gdaki_ctx->ib_dev_attr), status, out);
 
-  // Exchange counters and signals with peers
+  // Register counters and signals, their rkeys are exchanged with the QP information
   NCCLCHECKGOTO(counters_table->register_mr(cComm->ib.pd, true), status, out);
   NCCLCHECKGOTO(signals_table->register_mr(cComm->ib.pd, true), status, out);
-
-  NCCLCHECKGOTO(counters_table->exchange_info(cComm), status, out);
-  NCCLCHECKGOTO(signals_table->exchange_info(cComm), status, out);
 
   gdaki_ctx->port_num = 1; // assume 1 for mlx5 devices
   NCCLCHECKGOTO(wrap_ibv_query_port(cComm->ib.context, gdaki_ctx->port_num, &gdaki_ctx->port_attr), status, out);
@@ -938,19 +1103,36 @@ ncclResult_t ncclGinGdakiCreateContext(void* collComm, ncclGinConfig_t* config, 
   }
   NCCLCHECKGOTO(gdakiCreateVerbsAh(gdaki_ctx, ib_sl, ib_tc, ib_gid_index), status, out);
 
-  if (ncclParamGinGdakiQCounter() && gdaki_ctx->gdev->type == DOCA_GPU_LIB_TYPE_OPEN) {
-    gdakiQCounterCreate(gdaki_ctx, cComm->ib.context);
+  if (gdaki_ctx->gdev->type == DOCA_GPU_LIB_TYPE_OPEN) {
+    int64_t qCounterMode = ncclParamGinGdakiQCounter();
+    if (qCounterMode < 0 || qCounterMode > 2) {
+      WARN("Invalid NCCL_GIN_GDAKI_Q_COUNTER=%ld; expected 0 (none), 1 (dedicated), or 2 (kernel's); using 2",
+           (long)qCounterMode);
+      qCounterMode = 2;
+    }
+    if (qCounterMode == 2) {
+      gdakiQCounterBorrow(gdaki_ctx, cComm->ib.context, cComm->ib.pd);
+    } else if (qCounterMode == 1) {
+      gdakiQCounterCreate(gdaki_ctx, cComm->ib.context);
+    }
   }
 
-  gdaki_ctx->qp_rq_size = 0;
-  gdaki_ctx->qp_sq_size = queueDepth > 0 ? queueDepth : ncclParamGinGdakiQpDepth();
+  gdaki_ctx->qp_sq_size =
+    enable_signal_small ? std::max(requested_qp_size, GDAKI_MIN_SIGNAL_ADD_SMALL_WQES) : requested_qp_size;
+  // Receive WQEs are only consumed by Write with Immediate and match the effective transmit depth.
+  gdaki_ctx->qp_rq_size = enable_signal_small ? gdaki_ctx->qp_sq_size : 0;
+  INFO(NCCL_NET, "GIN/GDAKI: qp_sq_size=%u qp_rq_size=%u enable_signal_small=%d", gdaki_ctx->qp_sq_size,
+       gdaki_ctx->qp_rq_size, enable_signal_small);
 
   memset(&qp_init_attr, 0, sizeof(qp_init_attr));
   qp_init_attr.gpu_dev = gdaki_ctx->gdev;
   qp_init_attr.net_dev = gdaki_ctx->ndev;
   qp_init_attr.ibpd = cComm->ib.pd;
   qp_init_attr.sq_nwqe = gdaki_ctx->qp_sq_size;
-  qp_init_attr.nic_handler = (enum doca_gpu_dev_verbs_nic_handler)ncclParamGinGdakiNicHandler();
+  qp_init_attr.rq_nwqe = gdaki_ctx->qp_rq_size;
+  qp_init_attr.ordering_semantic =
+    cComm->ddpEnabled ? DOCA_VERBS_QP_ORDERING_SEMANTIC_OOO_ALL : DOCA_VERBS_QP_ORDERING_SEMANTIC_IBTA;
+  qp_init_attr.nic_handler = nicHandler;
   qp_init_attr.mreg_type = DOCA_GPUNETIO_VERBS_MEM_REG_TYPE_DEFAULT;
   if (ncclParamGinGdakiUseReliableDB())
     qp_init_attr.send_dbr_mode_ext = DOCA_GPUNETIO_VERBS_SEND_DBR_MODE_EXT_NO_DBR_HW;
@@ -983,8 +1165,6 @@ ncclResult_t ncclGinGdakiCreateContext(void* collComm, ncclGinConfig_t* config, 
   }
 
   if (nqps_for_comm_this_rank > 0) {
-  // SPC-X Ordering Semantic. 0 by default.
-    qp_init_attr.ordering_semantic = gdakiOrderingSematic();
     if (needCompanion) {
     retry_create_qp_group_list_hl:
       doca_error_t docaStatus =
@@ -1069,6 +1249,7 @@ ncclResult_t ncclGinGdakiCreateContext(void* collComm, ncclGinConfig_t* config, 
     }
   }
 
+  qp_init_attr.rq_nwqe = 0;
   if (ncompanion_qps > nqps_for_comm && nqps_for_comm_this_rank > 0) {
     DOCACHECKGOTO(doca_gpu_verbs_create_qp_list_hl(&qp_init_attr, nqps_for_comm_this_rank,
                                                    &gdaki_ctx->self_companion_gqp_list),
@@ -1087,21 +1268,32 @@ ncclResult_t ncclGinGdakiCreateContext(void* collComm, ncclGinConfig_t* config, 
     for (int i = 0; i < peerArrayCount; i++) {
       const int rank_idx = peerArray[i];
       int qp_idx = rank_idx + ctx_idx * nranks;
-      gdakiFillExchInfo(&local_exch_info[rank_idx], gdaki_ctx, gdaki_ctx->gqps[qp_idx]);
+      gdakiFillExchInfo(&local_exch_info[rank_idx * ncontexts + ctx_idx], gdaki_ctx, gdaki_ctx->gqps[qp_idx]);
     }
-
-    // Exchange information with peers
-    NCCLCHECKGOTO(cComm->allToAll(cComm, local_exch_info, &remote_exch_info[ctx_idx * nranks],
-                                  sizeof(struct gdaki_exch_info)),
-                  status, out);
   }
+
+  for (int r = 0; r < nranks; r++) {
+    local_exch_info[r * ncontexts].counters_rkey = counters_table->local_rkey();
+    local_exch_info[r * ncontexts].signals_rkey = signals_table->local_rkey();
+  }
+
+  // Exchange the information of all contexts with peers in a single collective
+  NCCLCHECKGOTO(cComm->allToAll(cComm, local_exch_info, remote_exch_info, ncontexts * sizeof(struct gdaki_exch_info)),
+                status, out);
+
+  for (int r = 0; r < nranks; r++) {
+    counters_table->set_rkey(r, remote_exch_info[r * ncontexts].counters_rkey);
+    signals_table->set_rkey(r, remote_exch_info[r * ncontexts].signals_rkey);
+  }
+  NCCLCHECKGOTO(counters_table->copy_rkeys_to_device(), status, out);
+  NCCLCHECKGOTO(signals_table->copy_rkeys_to_device(), status, out);
 
   for (int i = 0; i < peerArrayCount; i++) {
     const int rank_idx = peerArray[i];
     if (rank_idx == rank) continue;
     for (int ctx_idx = 0; ctx_idx < ncontexts; ctx_idx++) {
       int qp_idx = rank_idx + ctx_idx * nranks;
-      struct gdaki_exch_info* peer_info = &remote_exch_info[ctx_idx * nranks + rank_idx];
+      struct gdaki_exch_info* peer_info = &remote_exch_info[rank_idx * ncontexts + ctx_idx];
 
       uint8_t lagTxPortAffinity = (numLagPorts > 0) ? (ctx_idx % numLagPorts) + 1 : 0;
 
@@ -1218,12 +1410,33 @@ ncclResult_t ncclGinGdakiCreateContext(void* collComm, ncclGinConfig_t* config, 
       gin_gdaki_gpu_ctx->counters_table.lkey = htobe32(counters_table->mr->lkey);
       gin_gdaki_gpu_ctx->counters_table.offset = buffer_start;
     }
-    if (nSignals) {
+    if (num_signals) {
       NCCLCHECKGOTO(signals_table->allocate_elements(num_signals, &buffer_start), status, out);
       gin_gdaki_gpu_ctx->signals_table.buffer = signals_table->gpu_ptr + buffer_start;
       gin_gdaki_gpu_ctx->signals_table.rkeys = signals_table->get_rkeys_d();
       gin_gdaki_gpu_ctx->signals_table.lkey = htobe32(signals_table->mr->lkey);
       gin_gdaki_gpu_ctx->signals_table.offset = buffer_start;
+
+      if (enable_signal_small) {
+        struct doca_gpu_verbs_signal_map* map = nullptr;
+        doca_error_t docaStatus = doca_gpu_verbs_signal_map_create(&map);
+        if (docaStatus != DOCA_SUCCESS) {
+          WARN("GIN/GDAKI: signal map creation failed for context %d: DOCA error %d", ctx_idx, docaStatus);
+          status = ncclInternalError;
+          goto out;
+        }
+        docaStatus =
+          doca_gpu_verbs_signal_register_range(map, 0, num_signals - 1, signals_table->gpu_ptr + buffer_start);
+        if (docaStatus != DOCA_SUCCESS) {
+          doca_gpu_verbs_signal_map_destroy(map);
+          WARN("GIN/GDAKI: signal map registration failed for context %d: DOCA error %d", ctx_idx, docaStatus);
+          status = ncclSystemError;
+          goto out;
+        }
+        gdaki_ctx->signalMaps[ctx_idx] = map;
+        DOCACHECKGOTO(doca_gpu_verbs_signal_map_get_gpu_reset_queue(map, &gin_gdaki_gpu_ctx->signal_reset_queue),
+                      status, out);
+      }
     }
     gin_gdaki_gpu_ctx->sink_buffer_lkey = htobe32(sink_buffer_mr->lkey);
     gin_gdaki_gpu_ctx->last_issued_get = gdaki_ctx->last_issued_get + ctx_idx * nranks;
@@ -1235,7 +1448,8 @@ ncclResult_t ncclGinGdakiCreateContext(void* collComm, ncclGinConfig_t* config, 
                                               gin_gdaki_gpu_ctx->gdqp, gin_gdaki_gpu_ctx->companion_gdqp,
                                               gin_gdaki_gpu_ctx->counters_table, gin_gdaki_gpu_ctx->signals_table,
                                               gin_gdaki_gpu_ctx->sink_buffer_lkey, gin_gdaki_gpu_ctx->last_issued_get,
-                                              gin_gdaki_gpu_ctx->last_visible_get, use_mcst),
+                                              gin_gdaki_gpu_ctx->last_visible_get, use_mcst, enable_signal_small,
+                                              gin_gdaki_gpu_ctx->signal_reset_queue),
                   status, out);
   }
 
@@ -1245,7 +1459,7 @@ ncclResult_t ncclGinGdakiCreateContext(void* collComm, ncclGinConfig_t* config, 
   devHandle->netDeviceVersion = NCCL_GIN_GDAKI_VERSION;
   devHandle->handle = (void*)gin_gdaki_gpu_ctx_hd_mhandle->gpu_buf;
   devHandle->size = 0;
-  devHandle->needsProxyProgress = need_cpu_proxy;
+  devHandle->needsProxyProgress = need_cpu_proxy || gdaki_ctx->signalMaps != nullptr;
 
   gdaki_ctx->counters_table = counters_table;
   gdaki_ctx->signals_table = signals_table;
@@ -1256,7 +1470,6 @@ ncclResult_t ncclGinGdakiCreateContext(void* collComm, ncclGinConfig_t* config, 
   gdaki_ctx->sink_buffer.mhandle = sink_buffer_mhandle;
   gdaki_ctx->collComm = cComm;
   gdaki_ctx->devHandle = devHandle;
-  gdaki_ctx->nContexts = ncontexts;
 
   *outDevHandle = devHandle;
   *outGinCtx = gdaki_ctx;
@@ -1264,10 +1477,8 @@ ncclResult_t ncclGinGdakiCreateContext(void* collComm, ncclGinConfig_t* config, 
 out:
   if (status != ncclSuccess) {
     if (gdaki_ctx) {
-      if (gdaki_ctx->docaEvent) {
-        doca_verbs_comp_channel_destroy(gdaki_ctx->docaEvent);
-        gdaki_ctx->docaEvent = nullptr;
-      }
+      // Before signals_table is freed: the maps hold its slots.
+      gdakiSignalMapsDestroy(gdaki_ctx);
       // Clean up any allocated GPU memory
       if (gdaki_ctx->gin_gdaki_gpu_ctx_host_staging) {
         for (int ctx_idx = 0; ctx_idx < ncontexts; ctx_idx++) {
@@ -1309,11 +1520,22 @@ out:
         gdaki_ctx->self_companion_gqp_list = nullptr;
       }
 
+      // The completion channel must outlive all QPs and their CQs.
+      if (gdaki_ctx->docaEvent) {
+        doca_error_t err = doca_verbs_comp_channel_destroy(gdaki_ctx->docaEvent);
+        if (err != DOCA_SUCCESS) {
+          WARN("GIN/GDAKI: failed to destroy completion channel during rollback: %d", err);
+        } else {
+          gdaki_ctx->docaEvent = nullptr;
+        }
+      }
+
       if (gdaki_ctx->gqp_groups) free(gdaki_ctx->gqp_groups);
       if (gdaki_ctx->gqps) free(gdaki_ctx->gqps);
       if (gdaki_ctx->companion_gqps) free(gdaki_ctx->companion_gqps);
 
       if (gdaki_ctx->ginQCounter) wrap_mlx5dv_devx_obj_destroy(gdaki_ctx->ginQCounter);
+      gdakiQCounterBorrowRelease(gdaki_ctx);
 
       if (gdaki_ctx->ndev) {
         doca_verbs_dev_close(gdaki_ctx->ndev);
@@ -1360,10 +1582,8 @@ ncclResult_t ncclGinGdakiDestroyContext(void* ginCtx) {
   const int nranks = cComm->nranks;
   const int ncontexts = gdaki_ctx->nContexts;
 
-  if (gdaki_ctx->docaEvent) {
-    doca_verbs_comp_channel_destroy(gdaki_ctx->docaEvent);
-    gdaki_ctx->docaEvent = nullptr;
-  }
+  // Before signals_table is freed: the maps hold its slots.
+  gdakiSignalMapsDestroy(gdaki_ctx);
 
   if (gdaki_ctx->gin_gdaki_gpu_ctx_host_staging) {
     struct doca_gpu_verbs_qp** gverbs_qps =
@@ -1415,11 +1635,18 @@ ncclResult_t ncclGinGdakiDestroyContext(void* ginCtx) {
     gdaki_ctx->self_companion_gqp_list = nullptr;
   }
 
+  // The completion channel must outlive all QPs and their CQs.
+  if (gdaki_ctx->docaEvent) {
+    DOCACHECK(doca_verbs_comp_channel_destroy(gdaki_ctx->docaEvent));
+    gdaki_ctx->docaEvent = nullptr;
+  }
+
   if (gdaki_ctx->gqp_groups) free(gdaki_ctx->gqp_groups);
   if (gdaki_ctx->gqps) free(gdaki_ctx->gqps);
   if (gdaki_ctx->companion_gqps) free(gdaki_ctx->companion_gqps);
 
   if (gdaki_ctx->ginQCounter) wrap_mlx5dv_devx_obj_destroy(gdaki_ctx->ginQCounter);
+  NCCLCHECK(gdakiQCounterBorrowRelease(gdaki_ctx));
 
   if (gdaki_ctx->counters_table) {
     NCCLCHECK(gdaki_ctx->counters_table->deregister_mr());
@@ -1535,27 +1762,60 @@ ncclResult_t ncclGinGdakiProgress(void* ctx) {
   const int nranks = gdakiCtx->collComm->nranks;
   const int nqpsPerRank = ncontexts;
   const int nqpsForComm = nqpsPerRank * nranks;  // Number of QPs for communication
-  bool has_progressed = true;
+  const int nqps = nqpsPerRank * (nranks + 1);   // Plus the self-loop responders
   bool progressed;
 
-  while (has_progressed) {
-    has_progressed = false;
+  int cpuProxyRounds = 0;
+  bool cpuProxyProgressed;
+  do {
+    cpuProxyProgressed = false;
     for (int qpIdx = 0; qpIdx < nqpsForComm; qpIdx++) {
       if (gdakiCtx->gqps[qpIdx] == nullptr) continue;
       struct doca_gpu_verbs_qp* qp = gdakiCtx->gqps[qpIdx]->qp_gverbs;
       if (gdakiQpNeedsProxyProgress(qp)) {
         DOCACHECK(doca_gpu_verbs_cpu_proxy_progress(qp, &progressed));
-        has_progressed |= progressed;
+        cpuProxyProgressed |= progressed;
       }
 
       if (gdakiCtx->companion_gqps) {
         qp = gdakiCtx->companion_gqps[qpIdx]->qp_gverbs;
         if (gdakiQpNeedsProxyProgress(qp)) {
           DOCACHECK(doca_gpu_verbs_cpu_proxy_progress(qp, &progressed));
-          has_progressed |= progressed;
+          cpuProxyProgressed |= progressed;
         }
       }
     }
+    ++cpuProxyRounds;
+  } while (cpuProxyProgressed && cpuProxyRounds < GDAKI_CPU_PROXY_MAX_ROUNDS_PER_SWEEP);
+
+  if (gdakiCtx->signalMaps == nullptr) return ncclSuccess;
+
+  // The self-loop responders at gqps[nqpsForComm + c] receive a rank's signals to itself.
+  int rqRounds = 0;
+  bool rqProgressed;
+  bool rqSweepProgressed = false;
+  do {
+    rqProgressed = false;
+    for (int qpIdx = 0; qpIdx < nqps; qpIdx++) {
+      if (gdakiCtx->gqps[qpIdx] == nullptr) continue;
+      struct doca_gpu_verbs_qp* qp = gdakiCtx->gqps[qpIdx]->qp_gverbs;
+      const int ctxIdx = qpIdx < nqpsForComm ? qpIdx / nranks : qpIdx - nqpsForComm;
+      doca_error_t err = doca_gpu_verbs_rq_progress(qp, gdakiCtx->signalMaps[ctxIdx], &progressed);
+      if (err != DOCA_SUCCESS) {
+        WARN("GIN/GDAKI: RQ progress failed on qp_idx=%d: DOCA error %d", qpIdx, err);
+        return ncclInternalError;
+      }
+      rqProgressed |= progressed;
+    }
+    rqSweepProgressed |= rqProgressed;
+    ++rqRounds;
+  } while (rqProgressed && rqRounds < GDAKI_RQ_MAX_ROUNDS_PER_SWEEP);
+
+  if (rqSweepProgressed) {
+    for (int qpIdx = 0; qpIdx < nqps; qpIdx++)
+      if (gdakiCtx->gqps[qpIdx]) doca_gpu_verbs_rq_commit_dbr(gdakiCtx->gqps[qpIdx]->qp_gverbs);
+    // NCCL never mixes data-direct and legacy mappings within a context, so a WC fence is sufficient.
+    doca_gpu_verbs_rq_commit_fence(false);
   }
 
   return ncclSuccess;

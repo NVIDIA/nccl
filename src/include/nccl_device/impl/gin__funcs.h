@@ -11,7 +11,6 @@
 #include "ptr__types.h"
 #ifdef __CUDACC__
 #include "nccl_device/gin/gin_device_api.h"
-#include <new>
 
 namespace nccl {
 namespace gin {
@@ -81,8 +80,10 @@ NCCL_DEVICE_INLINE void advanceSegmentCursor(int* seg, size_t* segOffset, size_t
   }
 }
 
-template <bool EnableTimeout>
-NCCL_DEVICE_INLINE ncclResult_t waitRollingLessEq(ncclGinOffsetPtr ref, uint64_t least, int bits,
+// ctx is passed to ncclGinApi_Progress on every spin, so a backend whose device code must run to
+// advance the value (see ncclGinApi_Progress) makes progress while waiting.
+template <bool EnableTimeout, typename CtxT>
+NCCL_DEVICE_INLINE ncclResult_t waitRollingLessEq(CtxT ctx, ncclGinOffsetPtr ref, uint64_t least, int bits,
                                                   cuda::memory_order ord, uint32_t* abortFlag, uint64_t timeoutCycles) {
   using nccl::utility::testAbort;
   uint32_t steps = 0;
@@ -93,6 +94,7 @@ NCCL_DEVICE_INLINE ncclResult_t waitRollingLessEq(ncclGinOffsetPtr ref, uint64_t
   least += ref.offset;
   NVCC_PRAGMA_UNROLL_DISABLED
   while (true) {
+    ncclGinCall<ncclGinApi_Progress>(ctx);
     uint64_t got = cuda::atomic_ref<uint64_t>{*ref.ptr}.load(ord);
     if (nccl::utility::rollingLessEq(least, got, bits)) return ncclSuccess;
     if NCCL_IF_CONSTEXPR (EnableTimeout) {
@@ -108,32 +110,26 @@ NCCL_DEVICE_INLINE ncclResult_t waitRollingLessEq(ncclGinOffsetPtr ref, uint64_t
 #endif // __CUDACC__
 
 #ifdef __CUDACC__
-// Common initialization helper for GIN backend
-template <typename GinType>
-NCCL_DEVICE_INLINE void ncclGinInitCommon(GinType* gin, ncclDevComm const& comm, int contextIndex) {
-  gin->nConnections = comm.ginConnectionCount;
-
-  static_assert(NCCL_GIN_MAX_CONNECTIONS == 4, "Required for following modulo hack to work.");
-  // this->connectionId = contextIndex % comm.ginConnectionCount;
-  gin->connectionId = comm.ginConnectionCount == 3 ? uint32_t(contextIndex) % 3 // 3 is only non power of 2
-                                                     :
-                                                     contextIndex & (comm.ginConnectionCount - 1); // powers of 2
-  // gin->contextId = contextIndex / comm.ginConnectionCount;
-  gin->contextId = comm.ginConnectionCount == 3 ?
-                     uint32_t(contextIndex) / 3 // 3 is only non power of 2
-                     :
-                     contextIndex >> (comm.ginConnectionCount == 4 ? 2 : comm.ginConnectionCount - 1); // powers of 2
-
-  gin->_ginBackend = comm.ginNetDeviceTypes[gin->connectionId];
-  gin->_ginHandle = comm.ginHandles[gin->connectionId];
-  gin->_signalShadows = comm.ginSignalShadows + contextIndex * comm.ginSignalCount;
-}
-
 template <unsigned beMask>
 NCCL_DEVICE_INLINE ncclGin_BackendMask<beMask>::ncclGin_BackendMask(ncclDevComm const& comm, int contextIndex,
                                                                     ncclGinResourceSharingMode resourceSharingMode_)
   : comm(comm), resourceSharingMode(resourceSharingMode_) {
-  ncclGinInitCommon(this, comm, contextIndex);
+  this->nConnections = comm.ginConnectionCount;
+
+  static_assert(NCCL_GIN_MAX_CONNECTIONS == 4, "Required for following modulo hack to work.");
+  // this->connectionId = contextIndex % comm.ginConnectionCount;
+  this->connectionId = comm.ginConnectionCount == 3 ? uint32_t(contextIndex) % 3 // 3 is only non power of 2
+                                                      :
+                                                      contextIndex & (comm.ginConnectionCount - 1); // powers of 2
+  // this->contextId = contextIndex / comm.ginConnectionCount;
+  this->contextId = comm.ginConnectionCount == 3 ?
+                      uint32_t(contextIndex) / 3 // 3 is only non power of 2
+                      :
+                      contextIndex >> (comm.ginConnectionCount == 4 ? 2 : comm.ginConnectionCount - 1); // powers of 2
+
+  this->_ginBackend = comm.ginNetDeviceTypes[this->connectionId];
+  this->_ginHandle = comm.ginHandles[this->connectionId];
+  this->_signalShadows = comm.ginSignalShadows + contextIndex * comm.ginSignalCount;
 }
 
 #endif
@@ -154,6 +150,7 @@ NCCL_DEVICE_INLINE ncclGinCtx_M<beMask> ncclGin_BackendMask<beMask>::_makeCtx() 
   ans.handle = _ginHandle;
   ans.contextId = contextId;
   ans.resourceSharingMode = (uint8_t)this->resourceSharingMode;
+  ans.abortFlag = comm.abortFlag;
   return ans;
 }
 
@@ -305,6 +302,44 @@ NCCL_DEVICE_INLINE constexpr ncclGinSignalOp_t ncclGin_getSignalOp(ncclGin_WeakS
   return ncclGinSignalAdd;
 }
 NCCL_DEVICE_INLINE constexpr uint64_t ncclGin_getSignalOpArg(ncclGin_WeakSignalAdd arg) {
+  return arg.value;
+}
+#endif
+
+#ifdef __CUDACC__
+template <unsigned beMask>
+NCCL_DEVICE_INLINE constexpr ncclGinSignalDescriptor ncclGin_getSignalDescriptor(ncclGin_BackendMask<beMask> const& net,
+                                                                                 ncclGin_StrongSignalAddSmall arg) {
+  ncclGinSignalDescriptor desc{};
+  desc.type = NCCL_GIN_SIGNAL_TYPE_INDEXED;
+  desc.indexedSignal.signalId = arg.signal;
+  desc.isStrong = true;
+  desc.isSmall = true;
+  return desc;
+}
+NCCL_DEVICE_INLINE constexpr ncclGinSignalOp_t ncclGin_getSignalOp(ncclGin_StrongSignalAddSmall) {
+  return ncclGinSignalAdd;
+}
+NCCL_DEVICE_INLINE constexpr uint64_t ncclGin_getSignalOpArg(ncclGin_StrongSignalAddSmall arg) {
+  return arg.value;
+}
+#endif
+
+#ifdef __CUDACC__
+template <unsigned beMask>
+NCCL_DEVICE_INLINE constexpr ncclGinSignalDescriptor ncclGin_getSignalDescriptor(ncclGin_BackendMask<beMask> const& net,
+                                                                                 ncclGin_WeakSignalAddSmall arg) {
+  ncclGinSignalDescriptor desc{};
+  desc.type = NCCL_GIN_SIGNAL_TYPE_INDEXED;
+  desc.indexedSignal.signalId = arg.signal;
+  desc.isStrong = false;
+  desc.isSmall = true;
+  return desc;
+}
+NCCL_DEVICE_INLINE constexpr ncclGinSignalOp_t ncclGin_getSignalOp(ncclGin_WeakSignalAddSmall) {
+  return ncclGinSignalAdd;
+}
+NCCL_DEVICE_INLINE constexpr uint64_t ncclGin_getSignalOpArg(ncclGin_WeakSignalAddSmall arg) {
   return arg.value;
 }
 #endif
@@ -486,6 +521,30 @@ NCCL_DEVICE_INLINE constexpr bool ncclGin_isDeviceOnly(ncclGin_SegmentMixed) {
 NCCL_DEVICE_INLINE constexpr bool ncclGin_isDeviceOnly(ncclGin_SegmentHostNuma) {
   return false;
 }
+
+NCCL_DEVICE_INLINE bool ncclGin_fitsOneSegment(ncclWindow_t win, size_t offset, size_t bytes) {
+  int seg;
+  size_t segOffset;
+  nccl::gin::internal::findSegmentFromWindow(win, offset, &seg, &segOffset);
+  return segOffset + bytes <= win->ginMultiSegmentWins[seg].segmentSize;
+}
+
+template <typename Coop, typename SegmentType>
+NCCL_DEVICE_INLINE uint32_t ncclGin_resolveWarpFlag(uint32_t optFlags, SegmentType bufType, ncclWindow_t win0,
+                                                    size_t off0, ncclWindow_t win1, size_t off1, size_t bytes) {
+  if (!(optFlags & ncclGinOptFlagWarp)) return optFlags;
+  if NCCL_IF_CONSTEXPR (!std::is_same<Coop, ncclCoopThread>::value) {
+    return optFlags & ~uint32_t(ncclGinOptFlagWarp);
+  } else {
+    if (ncclGin_isDeviceOnly(bufType)) return optFlags;
+    const bool multi = win0->numSegments != 1 || win1->numSegments != 1;
+    const bool fits =
+      !multi || (ncclGin_fitsOneSegment(win0, off0, bytes) && ncclGin_fitsOneSegment(win1, off1, bytes));
+    const bool samePath = __all_sync(~0u, multi) || !__any_sync(~0u, multi);
+    if (!__all_sync(~0u, fits) || !samePath) return optFlags & ~uint32_t(ncclGinOptFlagWarp);
+    return optFlags;
+  }
+}
 #endif
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -504,6 +563,11 @@ NCCL_DEVICE_INLINE void ncclGin_BackendMask<beMask>::put(
   using nccl::utility::loadConst;
   using nccl::gin::internal::teamRankToGinRank;
   ncclGinCtx_M<beMask> ctx = this->_makeCtx();
+  if (ncclGin_isCounter(localAction) ||
+      ncclGin_getSignalDescriptor(*this, remoteAction).type != NCCL_GIN_SIGNAL_TYPE_NONE) {
+    optFlags &= ~uint32_t(ncclGinOptFlagWarp);
+  }
+  optFlags = ncclGin_resolveWarpFlag<Coop>(optFlags, bufType, dstWin, dstOffset, srcWin, srcOffset, bytes);
   coop.sync();
   if (coop.thread_rank() == 0) {
     if (ncclGin_isDeviceOnly(bufType)) {
@@ -541,8 +605,9 @@ NCCL_DEVICE_INLINE void ncclGin_BackendMask<beMask>::put(
         bool doneSysmemFence = false;
         size_t remaining = bytes;
         cuda::thread_scope localRequiredRelease = requiredRelease;
+        const bool oneCall = optFlags & ncclGinOptFlagWarp;
 
-        while (remaining > 0) {
+        while (remaining > 0 || oneCall) {
           struct ncclSegmentWindow const& dstSegmentWindow = dstWin->ginMultiSegmentWins[dstSeg];
           struct ncclSegmentWindow const& srcSegmentWindow = srcWin->ginMultiSegmentWins[srcSeg];
           if (!doneSysmemFence && srcSegmentWindow.memType == CU_MEM_LOCATION_TYPE_HOST_NUMA) {
@@ -572,6 +637,7 @@ NCCL_DEVICE_INLINE void ncclGin_BackendMask<beMask>::put(
           nccl::gin::internal::advanceSegmentCursor(&srcSeg, &srcSegOffset, putSize, srcSegmentWindow.segmentSize);
           nccl::gin::internal::advanceSegmentCursor(&dstSeg, &dstSegOffset, putSize, dstSegmentWindow.segmentSize);
           localRequiredRelease = cuda::thread_scope_thread;
+          if (oneCall) break;
         }
       }
     }
@@ -599,6 +665,45 @@ NCCL_DEVICE_INLINE void ncclGin_BackendMask<beMask>::put(
   cuda::thread_scope requiredRelease, uint32_t optFlags, SegmentType bufType) const {
   this->put(team, peer, dstElts.window, dstElts.offset, srcElts.window, srcElts.offset, nElts * sizeof(T), remoteAction,
             localAction, coop, descriptor, givenRelease, requiredRelease, optFlags, bufType);
+}
+#endif
+
+#ifdef __CUDACC__
+template <unsigned beMask>
+template <typename Coop, typename RemoteAction, typename LocalAction>
+NCCL_DEVICE_INLINE void ncclGin_BackendMask<beMask>::multicast(
+  Coop coop, bool valid, ncclTeam team, int peer, ncclWindow_t dstWin, size_t dstOffset, ncclWindow_t srcWin,
+  size_t srcOffset, size_t bytes, RemoteAction remoteAction, LocalAction localAction, cuda::thread_scope givenRelease,
+  cuda::thread_scope requiredRelease, uint32_t optFlags) const {
+  using nccl::utility::loadConst;
+  using nccl::gin::internal::teamRankToGinRank;
+  // Only the valid threads post, so the backend must not assume the whole warp does. Each posts to its own peer, so a
+  // deferred doorbell would need a later unaggregated request to every one of those peers.
+  optFlags &= ~uint32_t(ncclGinOptFlagWarp | ncclGinOptFlagsAggregateRequests);
+  coop.sync();
+  ncclGinCall<ncclGinApi_Multicast>(
+    this->_makeCtx(), coop, valid, valid ? teamRankToGinRank(this->comm, team, peer) : 0,
+    nccl::gin::internal::getGinWindow(dstWin, this->comm.backendIndex, this->connectionId),
+    4096 * size_t(loadConst(&dstWin->ginOffset4K)) + dstOffset,
+    nccl::gin::internal::getGinWindow(srcWin, this->comm.backendIndex, this->connectionId),
+    4096 * size_t(loadConst(&srcWin->ginOffset4K)) + srcOffset, bytes,
+    // A thread without a destination may pass a VA signal with an unset window, so only valid threads convert theirs.
+    valid ? ncclGin_getSignalDescriptor(*this, remoteAction) : ncclGin_getSignalDescriptor(*this, ncclGin_None{}),
+    ncclGin_getSignalOp(remoteAction), ncclGin_getSignalOpArg(remoteAction), ncclGin_isCounter(localAction),
+    ncclGin_getCounterId(*this, localAction), requiredRelease, givenRelease, optFlags);
+  coop.sync();
+}
+#endif
+
+#ifdef __CUDACC__
+template <unsigned beMask>
+template <typename T, typename Coop, typename RemoteAction, typename LocalAction>
+NCCL_DEVICE_INLINE void ncclGin_BackendMask<beMask>::multicast(
+  Coop coop, bool valid, ncclTeam team, int peer, ncclSymPtr<T> dstElts, ncclSymPtr<T> srcElts, size_t nElts,
+  RemoteAction remoteAction, LocalAction localAction, cuda::thread_scope givenRelease,
+  cuda::thread_scope requiredRelease, uint32_t optFlags) const {
+  this->multicast(coop, valid, team, peer, dstElts.window, dstElts.offset, srcElts.window, srcElts.offset,
+                  nElts * sizeof(T), remoteAction, localAction, givenRelease, requiredRelease, optFlags);
 }
 #endif
 
@@ -711,9 +816,10 @@ NCCL_DEVICE_INLINE void ncclGin_BackendMask<beMask>::waitCounter(Coop coop, nccl
                                                                  int bits, cuda::memory_order ord) const {
   coop.sync();
   if (coop.thread_rank() == 0) {
-    auto ctr = ncclGinCall<ncclGinApi_GetCounterPtr>(this->_makeCtx(), counter);
-    (void)nccl::gin::internal::waitRollingLessEq</*EnableTimeout=*/false>(ctr, least, bits, ord, this->comm.abortFlag,
-                                                                          0ULL);
+    auto ctx = this->_makeCtx();
+    auto ctr = ncclGinCall<ncclGinApi_GetCounterPtr>(ctx, counter);
+    (void)nccl::gin::internal::waitRollingLessEq</*EnableTimeout=*/false>(ctx, ctr, least, bits, ord,
+                                                                          this->comm.abortFlag, 0ULL);
   }
   coop.sync();
 }
@@ -725,9 +831,10 @@ NCCL_DEVICE_INLINE ncclResult_t ncclGin_BackendMask<beMask>::waitCounter(
   ncclResult_t ret = ncclSuccess;
   coop.sync();
   if (coop.thread_rank() == 0) {
-    auto ctr = ncclGinCall<ncclGinApi_GetCounterPtr>(this->_makeCtx(), counter);
-    ret = nccl::gin::internal::waitRollingLessEq</*EnableTimeout=*/true>(ctr, least, bits, ord, this->comm.abortFlag,
-                                                                         timeoutCycles);
+    auto ctx = this->_makeCtx();
+    auto ctr = ncclGinCall<ncclGinApi_GetCounterPtr>(ctx, counter);
+    ret = nccl::gin::internal::waitRollingLessEq</*EnableTimeout=*/true>(ctx, ctr, least, bits, ord,
+                                                                         this->comm.abortFlag, timeoutCycles);
   }
   coop.sync();
   return ret;
@@ -739,8 +846,10 @@ NCCL_DEVICE_INLINE ncclResult_t ncclGin_BackendMask<beMask>::waitCounter(
 template <unsigned beMask>
 NCCL_DEVICE_INLINE uint64_t ncclGin_BackendMask<beMask>::readCounter(ncclGinCounter_t counter, int bits,
                                                                      cuda::memory_order ord) const {
-  auto ctr = ncclGinCall<ncclGinApi_GetCounterPtr>(this->_makeCtx(), counter);
+  auto ctx = this->_makeCtx();
+  auto ctr = ncclGinCall<ncclGinApi_GetCounterPtr>(ctx, counter);
   uint64_t mask = uint64_t(-1) >> (64 - bits);
+  ncclGinCall<ncclGinApi_Progress>(ctx);
   uint64_t raw = cuda::atomic_ref<uint64_t>{*ctr.ptr}.load(ord);
   return (raw - ctr.offset) & mask;
 }
@@ -768,8 +877,10 @@ NCCL_DEVICE_INLINE void ncclGin_BackendMask<beMask>::increaseSignalShadow(ncclGi
 template <unsigned beMask>
 NCCL_DEVICE_INLINE uint64_t ncclGin_BackendMask<beMask>::readSignal(ncclGinSignal_t signal, int bits,
                                                                     cuda::memory_order ord) const {
-  auto sig = ncclGinCall<ncclGinApi_GetSignalPtr>(this->_makeCtx(), signal);
+  auto ctx = this->_makeCtx();
+  auto sig = ncclGinCall<ncclGinApi_GetSignalPtr>(ctx, signal);
   uint64_t mask = uint64_t(-1) >> (64 - bits);
+  ncclGinCall<ncclGinApi_Progress>(ctx);
   uint64_t raw = cuda::atomic_ref<uint64_t>{*sig.ptr}.load(ord);
   return (raw - sig.offset) & mask;
 }
@@ -836,6 +947,7 @@ NCCL_DEVICE_INLINE void ncclGin_BackendMask<beMask>::get(ncclTeam team, int peer
   using nccl::utility::loadConst;
   using nccl::gin::internal::teamRankToGinRank;
   ncclGinCtx_M<beMask> ctx = this->_makeCtx();
+  optFlags = ncclGin_resolveWarpFlag<Coop>(optFlags, bufType, remoteWnd, remoteOffset, localWnd, localOffset, bytes);
   coop.sync();
   if (ncclGin_isDeviceOnly(bufType)) {
     ncclGinCall<ncclGinApi_Get>(
@@ -860,8 +972,9 @@ NCCL_DEVICE_INLINE void ncclGin_BackendMask<beMask>::get(ncclTeam team, int peer
       size_t remoteSegOffset, localSegOffset;
       nccl::gin::internal::findSegmentFromWindow(remoteWnd, remoteOffset, &remoteSeg, &remoteSegOffset);
       nccl::gin::internal::findSegmentFromWindow(localWnd, localOffset, &localSeg, &localSegOffset);
+      const bool oneCall = optFlags & ncclGinOptFlagWarp;
       size_t remaining = bytes;
-      while (remaining > 0) {
+      while (remaining > 0 || oneCall) {
         struct ncclSegmentWindow const& remoteSegmentWindow = remoteWnd->ginMultiSegmentWins[remoteSeg];
         struct ncclSegmentWindow const& localSegmentWindow = localWnd->ginMultiSegmentWins[localSeg];
         const size_t remoteRemaining = remoteSegmentWindow.segmentSize - remoteSegOffset;
@@ -879,6 +992,7 @@ NCCL_DEVICE_INLINE void ncclGin_BackendMask<beMask>::get(ncclTeam team, int peer
         nccl::gin::internal::advanceSegmentCursor(&remoteSeg, &remoteSegOffset, getSize,
                                                   remoteSegmentWindow.segmentSize);
         nccl::gin::internal::advanceSegmentCursor(&localSeg, &localSegOffset, getSize, localSegmentWindow.segmentSize);
+        if (oneCall) break;
       }
     }
   }
@@ -894,9 +1008,10 @@ NCCL_DEVICE_INLINE void ncclGin_BackendMask<beMask>::waitSignal(Coop coop, ncclG
                                                                 int bits, cuda::memory_order ord) const {
   coop.sync();
   if (coop.thread_rank() == 0) {
-    auto sig = ncclGinCall<ncclGinApi_GetSignalPtr>(this->_makeCtx(), signal);
-    (void)nccl::gin::internal::waitRollingLessEq</*EnableTimeout=*/false>(sig, least, bits, ord, this->comm.abortFlag,
-                                                                          0ULL);
+    auto ctx = this->_makeCtx();
+    auto sig = ncclGinCall<ncclGinApi_GetSignalPtr>(ctx, signal);
+    (void)nccl::gin::internal::waitRollingLessEq</*EnableTimeout=*/false>(ctx, sig, least, bits, ord,
+                                                                          this->comm.abortFlag, 0ULL);
   }
   coop.sync();
 }
@@ -908,9 +1023,10 @@ NCCL_DEVICE_INLINE ncclResult_t ncclGin_BackendMask<beMask>::waitSignal(
   ncclResult_t ret = ncclSuccess;
   coop.sync();
   if (coop.thread_rank() == 0) {
-    auto sig = ncclGinCall<ncclGinApi_GetSignalPtr>(this->_makeCtx(), signal);
-    ret = nccl::gin::internal::waitRollingLessEq</*EnableTimeout=*/true>(sig, least, bits, ord, this->comm.abortFlag,
-                                                                         timeoutCycles);
+    auto ctx = this->_makeCtx();
+    auto sig = ncclGinCall<ncclGinApi_GetSignalPtr>(ctx, signal);
+    ret = nccl::gin::internal::waitRollingLessEq</*EnableTimeout=*/true>(ctx, sig, least, bits, ord,
+                                                                         this->comm.abortFlag, timeoutCycles);
   }
   coop.sync();
   return ret;
@@ -923,7 +1039,7 @@ NCCL_DEVICE_INLINE void ncclGin_BackendMask<beMask>::waitSignal(
   coop.sync();
   if (coop.thread_rank() == 0) {
     uint64_t* ptr = (uint64_t*)ncclGetLocalPointer(signalWindow, signalOffset);
-    (void)nccl::gin::internal::waitRollingLessEq</*EnableTimeout=*/false>({ptr, 0}, least, bits, ord,
+    (void)nccl::gin::internal::waitRollingLessEq</*EnableTimeout=*/false>(this->_makeCtx(), {ptr, 0}, least, bits, ord,
                                                                           this->comm.abortFlag, 0ULL);
   }
   coop.sync();
@@ -939,7 +1055,7 @@ NCCL_DEVICE_INLINE ncclResult_t ncclGin_BackendMask<beMask>::waitSignal(Coop coo
   coop.sync();
   if (coop.thread_rank() == 0) {
     uint64_t* ptr = (uint64_t*)ncclGetLocalPointer(signalWindow, signalOffset);
-    ret = nccl::gin::internal::waitRollingLessEq</*EnableTimeout=*/true>({ptr, 0}, least, bits, ord,
+    ret = nccl::gin::internal::waitRollingLessEq</*EnableTimeout=*/true>(this->_makeCtx(), {ptr, 0}, least, bits, ord,
                                                                          this->comm.abortFlag, timeoutCycles);
   }
   coop.sync();
@@ -955,9 +1071,10 @@ NCCL_DEVICE_INLINE void ncclGin_BackendMask<beMask>::waitSignalMeetShadow(Coop c
                                                                           cuda::memory_order ord) const {
   coop.sync();
   if (coop.thread_rank() == 0) {
-    auto sig = ncclGinCall<ncclGinApi_GetSignalPtr>(this->_makeCtx(), signal);
-    (void)nccl::gin::internal::waitRollingLessEq</*EnableTimeout=*/false>(sig, this->_signalShadows[signal], bits, ord,
-                                                                          this->comm.abortFlag, 0ULL);
+    auto ctx = this->_makeCtx();
+    auto sig = ncclGinCall<ncclGinApi_GetSignalPtr>(ctx, signal);
+    (void)nccl::gin::internal::waitRollingLessEq</*EnableTimeout=*/false>(ctx, sig, this->_signalShadows[signal], bits,
+                                                                          ord, this->comm.abortFlag, 0ULL);
   }
   coop.sync();
 }
@@ -976,12 +1093,15 @@ NCCL_DEVICE_INLINE void ncclGin_BackendMask<beMask>::waitSignalFollowShadow(Coop
   uint64_t before64 = this->_signalShadows[signal];
   uint64_t after64;
   if (coop.thread_rank() == 0) {
-    auto sig = ncclGinCall<ncclGinApi_GetSignalPtr>(this->_makeCtx(), signal);
+    auto ctx = this->_makeCtx();
+    auto sig = ncclGinCall<ncclGinApi_GetSignalPtr>(ctx, signal);
     uint64_t offset = sig.offset;
     uint64_t least = before64 + leastDelta + offset;
     NVCC_PRAGMA_UNROLL_DISABLED
-    do after64 = cuda::atomic_ref<uint64_t>{*sig.ptr}.load(ord);
-    while (!nccl::utility::rollingLessEq(least, after64, bits) && !testAbort(this->comm.abortFlag, steps));
+    do {
+      ncclGinCall<ncclGinApi_Progress>(ctx);
+      after64 = cuda::atomic_ref<uint64_t>{*sig.ptr}.load(ord);
+    } while (!nccl::utility::rollingLessEq(least, after64, bits) && !testAbort(this->comm.abortFlag, steps));
     // Convert NIC value back to logical space for shadow
     after64 = after64 - offset;
     this->_signalShadows[signal] = after64;

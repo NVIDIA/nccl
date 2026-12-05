@@ -62,10 +62,11 @@ NCCL_DEVICE_INLINE int ncclFlowBase<Backend, SlicesPerChunk, MaxPeers>::roleType
 template <typename Backend, int SlicesPerChunk, int MaxPeers>
 NCCL_DEVICE_INLINE ncclFlowBase<Backend, SlicesPerChunk, MaxPeers>::ncclFlowBase(
   uint32_t* abortFlag_, size_t stepSize_, int nSlices_, int nWorkerWarps_, int nSendPeers_, int nRecvPeers_,
-  int nParts_, int part_, int const* sendIndices, int const* recvIndices, ncclFlowShmem& shmem,
-  int const* partWorkerWarps)
-  : role(RoleIdle), rolePeer(-1), roleIndex(-1), nSendPeers(nSendPeers_), nRecvPeers(nRecvPeers_),
-    abortFlag(abortFlag_), stepSize(stepSize_), nSlices(nSlices_), partShmem(&shmem.parts[part_]),
+  int nParts_, int part_, ncclFlowConnIndex const* sendIndices, ncclFlowConnIndex const* recvIndices,
+  ncclFlowShmem& shmem, int const* partWorkerWarps)
+  : role(RoleIdle), rolePeer(-1), roleLocalIndex(-1), rolePeerIndex(-1), nSendPeers(nSendPeers_),
+    nRecvPeers(nRecvPeers_), abortFlag(abortFlag_), stepSize(stepSize_), nSlices(nSlices_),
+    partShmem(&shmem.parts[part_]),
     workers(/*warp0=*/ncclFlowPartWorkerWarp0(nWorkerWarps_, nParts_, part_, partWorkerWarps,
                                               ncclFlowGetSignalWarpsPerPart(Backend::Protocol)),
             /*nWarps=*/ncclFlowPartWorkerWarps(nWorkerWarps_, nParts_, part_, partWorkerWarps),
@@ -88,11 +89,16 @@ NCCL_DEVICE_INLINE ncclFlowBase<Backend, SlicesPerChunk, MaxPeers>::ncclFlowBase
   assert(0 <= nRecvPeers && nRecvPeers <= MaxPeers);
   assert(0 < stepSize);
   role = threadRole(nWorkerWarps_, nSendPeers, nRecvPeers, nParts_, part_, partWorkerWarps, &rolePeer);
-  if (role == RoleSendWait || role == RoleSendPost)
-    roleIndex = sendIndices == nullptr ? rolePeer : sendIndices[rolePeer];
-  if (role == RoleRecvWait || role == RoleRecvPost)
-    roleIndex = recvIndices == nullptr ? rolePeer : recvIndices[rolePeer];
-  assert(roleIndex == -1 || 0 <= roleIndex && roleIndex < MaxPeers);
+  if (role == RoleSendWait || role == RoleSendPost) {
+    roleLocalIndex = sendIndices == nullptr ? rolePeer : sendIndices[rolePeer].local;
+    rolePeerIndex = sendIndices == nullptr ? rolePeer : sendIndices[rolePeer].peer;
+  }
+  if (role == RoleRecvWait || role == RoleRecvPost) {
+    roleLocalIndex = recvIndices == nullptr ? rolePeer : recvIndices[rolePeer].local;
+    rolePeerIndex = recvIndices == nullptr ? rolePeer : recvIndices[rolePeer].peer;
+  }
+  assert(roleLocalIndex == -1 || 0 <= roleLocalIndex && roleLocalIndex < nParts_ * MaxPeers);
+  assert(rolePeerIndex == -1 || 0 <= rolePeerIndex && rolePeerIndex < nParts_ * MaxPeers);
 }
 
 template <typename Backend, int SlicesPerChunk, int MaxPeers>
@@ -130,19 +136,20 @@ NCCL_DEVICE_INLINE void ncclFlowBase<Backend, SlicesPerChunk, MaxPeers>::process
 
 template <ncclFlowProtocol Protocol>
 NCCL_DEVICE_INLINE void ncclFlowConnection<0, Protocol>::construct(
-  ncclDevComm const& comm, ncclFlowConfig<0> const& config, int peer, int connectionIndex, int maxPeers, int channelId,
-  int nParts, int part, int type, bool /*waitRole*/, bool recvPost) {
+  ncclDevComm const& comm, ncclFlowConfig<0> const& config, int peer, int localIndex, int peerIndex, int maxPeers,
+  int channelId, int nParts, int type, bool /*waitRole*/, bool recvPost) {
   int const nSlices = config.nSlices;
   assert(config.channelSize % (ncclFlowFifoSlots * nParts * maxPeers) == 0);
   size_t const stepSize = config.channelSize / (ncclFlowFifoSlots * nParts * maxPeers);
-  size_t const fifoOffset =
-    (size_t)channelId * config.channelSize + ((size_t)part * maxPeers + connectionIndex) * ncclFlowFifoSlots * stepSize;
-  int const partConnectionIndex = part * maxPeers + connectionIndex;
-  assert(partConnectionIndex < config.connStatesPerChannel);
-  size_t const stateIndex = (size_t)channelId * config.connStatesPerChannel + partConnectionIndex;
-  ncclSymPtr<char> recvFifo = config.recvBuffer + fifoOffset;
-  ncclSymPtr<ncclFlowConnState> state = config.connState + stateIndex;
-  ::new (&storage.lsa) ncclLsaFlowConn<Protocol>(comm, recvFifo, state, peer, nSlices, stepSize, type, recvPost);
+  size_t const channelOffset = (size_t)channelId * config.channelSize;
+  size_t const localFifoOffset = channelOffset + (size_t)localIndex * ncclFlowFifoSlots * stepSize;
+  size_t const peerFifoOffset = channelOffset + (size_t)peerIndex * ncclFlowFifoSlots * stepSize;
+  assert(localIndex < config.connStatesPerChannel && peerIndex < config.connStatesPerChannel);
+  size_t const stateBase = (size_t)channelId * config.connStatesPerChannel;
+  ::new (&storage.lsa)
+    ncclLsaFlowConn<Protocol>(comm, config.recvBuffer + localFifoOffset, config.recvBuffer + peerFifoOffset,
+                              config.connState + stateBase + localIndex, config.connState + stateBase + peerIndex, peer,
+                              nSlices, stepSize, type, recvPost);
 }
 
 template <ncclFlowProtocol Protocol>
@@ -199,18 +206,19 @@ NCCL_DEVICE_INLINE bool ncclFlowConnection<0, Protocol>::usesGin() const {
 #if !defined(NCCL_OS_WINDOWS)
 template <unsigned GinBackendMask, ncclFlowProtocol Protocol>
 NCCL_DEVICE_INLINE void ncclFlowConnection<GinBackendMask, Protocol>::construct(
-  ncclDevComm const& comm, ncclFlowConfig<GinBackendMask> const& config, int peer, int connectionIndex, int maxPeers,
-  int channelId, int nParts, int part, int type, bool waitRole, bool recvPost) {
+  ncclDevComm const& comm, ncclFlowConfig<GinBackendMask> const& config, int peer, int localIndex, int peerIndex,
+  int maxPeers, int channelId, int nParts, int type, bool waitRole, bool recvPost) {
   int const nSlices = config.nSlices;
   assert(config.channelSize % (ncclFlowFifoSlots * nParts * maxPeers) == 0);
   size_t const stepSize = config.channelSize / (ncclFlowFifoSlots * nParts * maxPeers);
-  size_t const connectionOffset = ((size_t)part * maxPeers + connectionIndex) * ncclFlowFifoSlots * stepSize;
-  size_t const fifoOffset = (size_t)channelId * config.channelSize + connectionOffset;
-  int const partConnectionIndex = part * maxPeers + connectionIndex;
-  assert(partConnectionIndex < config.connStatesPerChannel);
-  size_t const stateIndex = (size_t)channelId * config.connStatesPerChannel + partConnectionIndex;
-  ncclSymPtr<char> recvFifo = config.recvBuffer + fifoOffset;
-  ncclSymPtr<ncclFlowConnState> state = config.connState + stateIndex;
+  size_t const localOffset = (size_t)localIndex * ncclFlowFifoSlots * stepSize;
+  size_t const peerOffset = (size_t)peerIndex * ncclFlowFifoSlots * stepSize;
+  size_t const channelOffset = (size_t)channelId * config.channelSize;
+  assert(localIndex < config.connStatesPerChannel && peerIndex < config.connStatesPerChannel);
+  size_t const stateBase = (size_t)channelId * config.connStatesPerChannel;
+  ncclSymPtr<char> localFifo = config.recvBuffer + channelOffset + localOffset;
+  ncclSymPtr<char> peerFifo = config.recvBuffer + channelOffset + peerOffset;
+  ncclSymPtr<ncclFlowConnState> state = config.connState + stateBase + localIndex;
 
   ncclTeam const world = ncclTeamWorld(comm);
   useGin = !ncclDevCommCanGetPeerPointer(comm, peer);
@@ -220,14 +228,17 @@ NCCL_DEVICE_INLINE void ncclFlowConnection<GinBackendMask, Protocol>::construct(
     ncclSymPtr<char> sendFifo;
     if (type == ncclFlowTypeSend) {
       assert(config.ginBuffer.window != nullptr);
-      sendFifo = config.ginBuffer + connectionOffset;
+      sendFifo = config.ginBuffer + localOffset;
     }
     int const contextId = config.ginContextIndex % comm.ginContextCount;
-    ::new (&storage.gin) ncclGinFlowConn<GinBackendMask, Protocol>(comm, contextId, config.ginTeam, ginPeer, recvFifo,
-                                                                   sendFifo, state, config.ginSignal0, stateIndex,
-                                                                   nSlices, stepSize, type, waitRole, recvPost);
+    ::new (&storage.gin)
+      ncclGinFlowConn<GinBackendMask, Protocol>(comm, contextId, config.ginTeam, ginPeer, localFifo, peerFifo, sendFifo,
+                                                state, config.ginSignal0, stateBase + localIndex, stateBase + peerIndex,
+                                                nSlices, stepSize, type, waitRole, recvPost);
   } else {
-    ::new (&storage.lsa) ncclLsaFlowConn<Protocol>(comm, recvFifo, state, peer, nSlices, stepSize, type, recvPost);
+    ::new (&storage.lsa)
+      ncclLsaFlowConn<Protocol>(comm, localFifo, peerFifo, state, config.connState + stateBase + peerIndex, peer,
+                                nSlices, stepSize, type, recvPost);
   }
 }
 
@@ -297,7 +308,7 @@ template <unsigned GinBackendMask, int SlicesPerChunk, int MaxPeers, ncclFlowPro
 NCCL_DEVICE_INLINE ncclFlowProcessor<GinBackendMask, SlicesPerChunk, MaxPeers, Protocol, FlowOps>::ncclFlowProcessor(
   FlowOps const& ops, ncclDevComm const& comm, ncclFlowConfig<GinBackendMask> const& config, int const* sendPeers,
   int nSendPeers, int const* recvPeers, int nRecvPeers, int channelId, int nWorkerWarps, ncclFlowShmem& shmem,
-  int nParts, int sendPart, int recvPart, int const* sendIndices, int const* recvIndices, int const* partWorkerWarps)
+  int nParts, ncclFlowConnIndex const* sendIndices, ncclFlowConnIndex const* recvIndices, int const* partWorkerWarps)
   : Base(comm.abortFlag, config.channelSize / ((size_t)ncclFlowFifoSlots * nParts * MaxPeers), config.nSlices,
          nWorkerWarps, nSendPeers, nRecvPeers, nParts,
          ncclFlowThreadPart(nWorkerWarps, nParts, partWorkerWarps, ncclFlowGetSignalWarpsPerPart(Protocol)),
@@ -307,18 +318,15 @@ NCCL_DEVICE_INLINE ncclFlowProcessor<GinBackendMask, SlicesPerChunk, MaxPeers, P
   assert(SlicesPerChunk <= config.nSlices);
   assert(0 < nParts && nParts <= NCCL_FLOW_MAX_PARTS);
   assert(config.channelSize % ((size_t)ncclFlowFifoSlots * nParts * MaxPeers) == 0);
-  assert(0 <= sendPart && sendPart < nParts);
-  assert(0 <= recvPart && recvPart < nParts);
   assert(nSendPeers == 0 || sendPeers != nullptr);
   assert(nRecvPeers == 0 || recvPeers != nullptr);
   int const type = this->roleType(this->role);
   if (type != ncclFlowTypeNone) {
     bool const send = type == ncclFlowTypeSend;
     int const peer = send ? sendPeers[this->rolePeer] : recvPeers[this->rolePeer];
-    int const peerPart = send ? sendPart : recvPart;
     bool const waitRole = this->role == Base::RoleSendWait || this->role == Base::RoleRecvWait;
-    conn.construct(comm, config, peer, this->roleIndex, MaxPeers, channelId, nParts, peerPart, type, waitRole,
-                   this->role == Base::RoleRecvPost);
+    conn.construct(comm, config, peer, this->roleLocalIndex, this->rolePeerIndex, MaxPeers, channelId, nParts, type,
+                   waitRole, this->role == Base::RoleRecvPost);
   }
   this->initShmem();
 }

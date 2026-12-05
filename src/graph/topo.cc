@@ -1016,6 +1016,9 @@ ncclResult_t ncclTopoAddPciLinks(struct ncclXmlNode* node, struct ncclTopoSystem
   return ncclSuccess;
 }
 
+NCCL_PARAM(TopoC2cMaxBw, "TOPO_C2C_MAX_BW", -1);
+#define NCCL_TOPO_RUBIN_C2C_MAX_BW 40600
+
 ncclResult_t ncclTopoAddC2c(struct ncclXmlNode* node, struct ncclTopoSystem* system, const char* parentBusId,
                             int systemId) {
   if (strcmp(node->name, "c2c") == 0) {
@@ -1034,6 +1037,9 @@ ncclResult_t ncclTopoAddC2c(struct ncclXmlNode* node, struct ncclTopoSystem* sys
     int linkCount = 0, bw = 0;
     NCCLCHECK(xmlGetAttrInt(node, "count", &linkCount));
     NCCLCHECK(xmlGetAttrInt(node, "bw", &bw));
+    int maxBw = ncclParamTopoC2cMaxBw();
+    if (maxBw <= 0) maxBw = RUBIN_AND_LATER(devNode->dev.cudaCompCap) ? NCCL_TOPO_RUBIN_C2C_MAX_BW : INT_MAX;
+    bw = std::min(bw, maxBw);
     float c2cBw = (bw * linkCount) / 1000.0;
     struct ncclTopoNode* cpu = NULL;
     NCCLCHECK(findLocalCpu(devNode, &cpu, NULL));
@@ -1256,9 +1262,6 @@ ncclResult_t ncclTopoGetPath(ncclXmlNode** nodes, int nNodes, int* path, ncclXml
 
     if (c) {
       common = temp;
-      if (common == NULL) {
-        TRACE(NCCL_GRAPH, "COMMON IS NULL");
-      }
       for (int i = 0; i < nNodes; i++) {
         parents[i].pop();
       }
@@ -1482,7 +1485,7 @@ ncclResult_t ncclTopoAutoMerge(struct ncclXml* xml, struct ncclTopoNetInfo* netI
   // Compute the path type between each device
   int* paths = NULL;
   ncclResult_t res = ncclSuccess;
-  ncclCalloc(&paths, nPhysDevs * nPhysDevs);
+  NCCLCHECKGOTO(ncclCalloc(&paths, nPhysDevs * nPhysDevs), res, out);
   TRACE(NCCL_GRAPH, "Allocated %d paths", nPhysDevs * nPhysDevs);
   for (int i = 0; i < nPhysDevs; i++) {
     for (int j = 0; j < nPhysDevs; j++) {
@@ -1520,14 +1523,15 @@ ncclResult_t ncclTopoAutoMerge(struct ncclXml* xml, struct ncclTopoNetInfo* netI
 
       if (vProps.ndevs > netInfo->maxDevsPerNic) {
         WARN("TOPO/NET : Tried to merge too many NICs. %d > %d", vProps.ndevs, netInfo->maxDevsPerNic);
-        return ncclInternalError;
+        res = ncclInternalError;
+        goto out;
       }
 
       ncclResult_t ret = ncclTopoMakeVnic(xml, netInfo, &vProps, physNetNodes);
 
       // Merging failed.
       // Mark all as unplaced and increase their distance to disconnected (PATH_DIS)
-      // Set i to 0 to restart the automatic merging process and ensure all are placed
+      // Set i to -1 so the loop restarts the automatic merging at 0 and ensures all are placed
       if (ret != ncclSuccess) {
         INFO(NCCL_GRAPH | NCCL_INIT | NCCL_NET,
              "Marking physical devices as unplaced, increasing distance and restarting search.");
@@ -1540,7 +1544,7 @@ ncclResult_t ncclTopoAutoMerge(struct ncclXml* xml, struct ncclTopoNetInfo* netI
           paths[dev * nPhysDevs + i] = PATH_DIS;
           TRACE(NCCL_GRAPH, "Setting dev %d as unplaced, setting distance -> %d as PATH_DIS", dev, i);
         }
-        i = 0;
+        i = -1;
       }
     }
   }
@@ -1774,7 +1778,7 @@ static ncclResult_t ncclTopoPopulateNics(ncclXml* xml, int startIndex, int endIn
     }
 
     NCCLCHECK(xmlSetAttrInt(netNode, "dev", n));
-    NCCLCHECK(xmlInitAttrInt(netNode, "latency", props.latency));
+    NCCLCHECK(xmlInitAttrFloat(netNode, "latency", props.latency));
     NCCLCHECK(xmlInitAttrInt(netNode, "speed", props.speed));
     NCCLCHECK(xmlInitAttrInt(netNode, "port", props.port));
     // Overwrite stale GUID from topo injection if it exists
@@ -1914,7 +1918,7 @@ ncclResult_t ncclTopoGetFusionEnv(int* mergeLevel, const char** forceMerge, int 
   return ncclSuccess;
 }
 
-static ncclResult_t ncclTopoGetMergePolicy(int* mergePolicy, int cudaCompCap, int cpuArch) {
+ncclResult_t ncclTopoGetMergePolicy(int* mergePolicy, int cudaCompCap, int cpuArch) {
   *mergePolicy = ncclTopoIsVeraRubin(cudaCompCap, cpuArch) ? NCCL_NET_MERGE_POLICY_RAIL : NCCL_NET_MERGE_POLICY_ALL;
   const char* env = ncclGetEnv("NCCL_NET_MERGE_POLICY");
   if (env) {
@@ -1933,49 +1937,41 @@ static ncclResult_t ncclTopoGetMergePolicy(int* mergePolicy, int cudaCompCap, in
 
 static std::mutex netMutex;
 
-ncclResult_t ncclTopoGetNetPropertiesSnapshot(struct ncclComm* comm, bool requireCommInitialized,
-                                              struct ncclTopoNetPropertiesSnapshot** snapshots, int* nSnapshots) {
-  ncclResult_t ret = ncclSuccess;
+ncclResult_t ncclTopoGetPluginPropertiesSnapshot(ncclResult_t (*devices)(int*),
+                                                 ncclResult_t (*getProperties)(int, ncclNetProperties_t*),
+                                                 struct ncclTopoNetPropertiesSnapshot** snapshots, int* nSnapshots) {
   int count = 0;
-
-  if (comm == nullptr || snapshots == nullptr || nSnapshots == nullptr) {
-    WARN("invalid arguments for network properties snapshot");
-    return ncclInvalidArgument;
-  }
+  if (snapshots == nullptr || nSnapshots == nullptr) return ncclInvalidArgument;
   *snapshots = nullptr;
   *nSnapshots = 0;
 
+  // Share the lock with topology's virtual-device creation.
   std::lock_guard<std::mutex> lock(netMutex);
-  if (requireCommInitialized) {
-    ncclResult_t initState = COMPILER_ATOMIC_LOAD(&comm->initState, std::memory_order_acquire);
-    if (initState != ncclSuccess) return initState;
-  }
-
-  ncclNet_t* net = comm->ncclNet;
-  if (net == nullptr) return ncclSuccess;
-  if (net->devices == nullptr || net->getProperties == nullptr) {
-    WARN("network plugin has invalid properties callbacks");
-    return ncclInvalidArgument;
-  }
-  NCCLCHECKGOTO(net->devices(&count), ret, exit);
+  if (devices == nullptr) return ncclInvalidArgument;
+  NCCLCHECK(devices(&count));
   if (count < 0) {
     WARN("network plugin returned invalid device count %d", count);
-    ret = ncclInternalError;
-    goto exit;
+    return ncclInternalError;
   }
-  if (count == 0) goto exit;
+  if (count == 0) return ncclSuccess;
+  if (getProperties == nullptr) return ncclInvalidArgument;
 
-  NCCLCHECKGOTO(ncclCalloc(snapshots, count), ret, exit);
-  for (int dev = 0; dev < count; dev++) {
-    struct ncclTopoNetPropertiesSnapshot* snapshot = *snapshots + dev;
+  NCCLCHECK(ncclCalloc(snapshots, count));
+  for (int pluginDev = 0; pluginDev < count; pluginDev++) {
+    struct ncclTopoNetPropertiesSnapshot* snapshot = *snapshots + pluginDev;
     ncclNetProperties_t properties = {};
+    properties.planeId = NCCL_NET_ID_UNDEF;
+    snapshot->planeId = NCCL_NET_ID_UNDEF;
 
-    if (net->getProperties(dev, &properties) != ncclSuccess) continue;
+    if (getProperties(pluginDev, &properties) != ncclSuccess) continue;
     snapshot->propertiesValid = true;
     snapshot->vProps = properties.vProps;
     snapshot->speed = properties.speed;
     snapshot->port = properties.port;
+    snapshot->railId = properties.railId;
+    snapshot->planeId = properties.planeId;
     snapshot->netDeviceType = properties.netDeviceType;
+    snapshot->ptrSupport = properties.ptrSupport;
     if (properties.name != nullptr) {
       int n = snprintf(snapshot->name, sizeof(snapshot->name), "%s", properties.name);
       if (n < 0 || (size_t)n >= sizeof(snapshot->name)) snapshot->name[0] = '\0';
@@ -1986,9 +1982,7 @@ ncclResult_t ncclTopoGetNetPropertiesSnapshot(struct ncclComm* comm, bool requir
     }
   }
   *nSnapshots = count;
-
-exit:
-  return ret;
+  return ncclSuccess;
 }
 
 ncclResult_t ncclTopoGetSystem(struct ncclComm* comm, struct ncclTopoSystem** system, const char* dumpXmlFile) {
@@ -2137,33 +2131,35 @@ ncclResult_t ncclTopoGetSystem(struct ncclComm* comm, struct ncclTopoSystem** sy
       }
     }
   }
-  NCCLCHECKGOTO(ncclCalloc(&mem, nLocalRanks * xmlMemSize(NCCL_TOPO_XML_MAX_NODES)), ret, fail);
-  rankXml = (struct ncclXml*)(mem + xmlMemSize(NCCL_TOPO_XML_MAX_NODES) * localRank);
-  memcpy(rankXml, xml, xmlMemSize(NCCL_TOPO_XML_MAX_NODES));
-  NCCLCHECKGOTO(ncclTopoConvertXml(rankXml, (uintptr_t)xml->nodes, 1), ret, fail);
-  // nLocalRanks can't actually be 0, or we wouldn't be running at all...
-  // coverity[divide_by_zero]
-  NCCLCHECKGOTO(bootstrapIntraNodeAllGather(comm->bootstrap, localRanks, localRank, nLocalRanks, mem,
-                                            xmlMemSize(NCCL_TOPO_XML_MAX_NODES)),
-                ret, fail);
-  // ncclTopoFuseXml only copies existing source nodes into dst (never adds new
-  // ones), so fusedMaxNodes is a true upper bound on the fused node count.
-  for (int i = 0; i < nLocalRanks; i++) {
-    struct ncclXml* peerXml = (struct ncclXml*)(mem + xmlMemSize(NCCL_TOPO_XML_MAX_NODES) * i);
-    fusedMaxNodes += peerXml->maxIndex;
-  }
-  if (fusedMaxNodes > xml->maxNodes) {
-    free(xml);
-    xml = NULL;
-    NCCLCHECKGOTO(xmlAlloc(&xml, fusedMaxNodes), ret, fail);
-  } else {
-    // The original topology is preserved in mem, so reuse this allocation as the empty fusion destination.
-    xml->maxIndex = 0;
-  }
-  for (int i = 0; i < nLocalRanks; i++) {
-    struct ncclXml* peerXml = (struct ncclXml*)(mem + xmlMemSize(NCCL_TOPO_XML_MAX_NODES) * i);
-    NCCLCHECKGOTO(ncclTopoConvertXml(peerXml, (uintptr_t)peerXml->nodes, 0), ret, fail);
-    NCCLCHECKGOTO(ncclTopoFuseXml(xml, peerXml), ret, fail);
+  if (comm->nRanks > 1) {
+    NCCLCHECKGOTO(ncclCalloc(&mem, nLocalRanks * xmlMemSize(NCCL_TOPO_XML_MAX_NODES)), ret, fail);
+    rankXml = (struct ncclXml*)(mem + xmlMemSize(NCCL_TOPO_XML_MAX_NODES) * localRank);
+    memcpy(rankXml, xml, xmlMemSize(NCCL_TOPO_XML_MAX_NODES));
+    NCCLCHECKGOTO(ncclTopoConvertXml(rankXml, (uintptr_t)xml->nodes, 1), ret, fail);
+    // nLocalRanks can't actually be 0, or we wouldn't be running at all...
+    // coverity[divide_by_zero]
+    NCCLCHECKGOTO(bootstrapIntraNodeAllGather(comm->bootstrap, localRanks, localRank, nLocalRanks, mem,
+                                              xmlMemSize(NCCL_TOPO_XML_MAX_NODES)),
+                  ret, fail);
+    // ncclTopoFuseXml only copies existing source nodes into dst (never adds new
+    // ones), so fusedMaxNodes is a true upper bound on the fused node count.
+    for (int i = 0; i < nLocalRanks; i++) {
+      struct ncclXml* peerXml = (struct ncclXml*)(mem + xmlMemSize(NCCL_TOPO_XML_MAX_NODES) * i);
+      fusedMaxNodes += peerXml->maxIndex;
+    }
+    if (fusedMaxNodes > xml->maxNodes) {
+      free(xml);
+      xml = NULL;
+      NCCLCHECKGOTO(xmlAlloc(&xml, fusedMaxNodes), ret, fail);
+    } else {
+      // The original topology is preserved in mem, so reuse this allocation as the empty fusion destination.
+      xml->maxIndex = 0;
+    }
+    for (int i = 0; i < nLocalRanks; i++) {
+      struct ncclXml* peerXml = (struct ncclXml*)(mem + xmlMemSize(NCCL_TOPO_XML_MAX_NODES) * i);
+      NCCLCHECKGOTO(ncclTopoConvertXml(peerXml, (uintptr_t)peerXml->nodes, 0), ret, fail);
+      NCCLCHECKGOTO(ncclTopoFuseXml(xml, peerXml), ret, fail);
+    }
   }
 
   if (dumpXmlFile && comm->rank == ncclParamTopoDumpFileRank()) {
@@ -2188,6 +2184,18 @@ fail:
   goto exit;
 }
 
+NCCL_PARAM(TopoNetSelectByDistance, "TOPO_NET_SELECT_BY_DISTANCE", -1);
+
+// Select NICs by distance rather than bandwidth. Default on for VR and later.
+static bool ncclTopoNetSelectByDistance(struct ncclTopoSystem* system, int resultType) {
+  if (resultType != NET && resultType != GIN && resultType != RMA) return false;
+  int64_t param = ncclParamTopoNetSelectByDistance();
+  if (param != -1) return param != 0;
+  int ccMin;
+  if (ncclTopoGetCompCap(system, &ccMin, NULL) != ncclSuccess) return false;
+  return ncclTopoIsVeraRubin(ccMin, system->nodes[CPU].nodes[0].cpu.arch);
+}
+
 ncclResult_t ncclTopoGetLocal(struct ncclTopoSystem* system, int type, int index, int resultType,
                               int locals[NCCL_TOPO_MAX_NODES], int* localCount, int* pathType) {
   int minType = PATH_DIS;
@@ -2198,14 +2206,15 @@ ncclResult_t ncclTopoGetLocal(struct ncclTopoSystem* system, int type, int index
     *localCount = 0;
     return ncclSuccess;
   }
+  bool byDistance = ncclTopoNetSelectByDistance(system, resultType);
   for (int i = 0; i < system->nodes[resultType].count; i++) {
-    if (paths[i].bw > maxBw || (paths[i].bw == maxBw && paths[i].type < minType)) {
+    if ((!byDistance && paths[i].bw > maxBw) || ((byDistance || paths[i].bw == maxBw) && paths[i].type < minType)) {
       maxBw = paths[i].bw;
       minType = paths[i].type;
       if (pathType) *pathType = minType;
       count = 0;
     }
-    if (paths[i].bw == maxBw && paths[i].type == minType) {
+    if ((byDistance || paths[i].bw == maxBw) && paths[i].type == minType) {
       if (count == NCCL_TOPO_MAX_NODES) {
         WARN("Error : ran out of room to store found nodes in ncclTopoGetLocal."
              " Filled %d of type %d, starting from index %d of type %d.",
@@ -2415,7 +2424,8 @@ ncclResult_t ncclTopoGetLocalRmaDevs(struct ncclComm* comm, int* localRmaDevs, i
   return ncclSuccess;
 }
 
-ncclResult_t ncclTopoGetLocalGpu(struct ncclTopoSystem* system, int64_t netId, int* gpuIndex) {
+static ncclResult_t ncclTopoFindLocalGpu(struct ncclTopoSystem* system, int64_t netId, int maxChannels, int skipGpu,
+                                         int* gpuIndex) {
   ncclResult_t ret = ncclSuccess;
   int netIndex;
   NCCLCHECK(ncclTopoIdToIndex(system, NET, netId, &netIndex));
@@ -2425,10 +2435,11 @@ ncclResult_t ncclTopoGetLocalGpu(struct ncclTopoSystem* system, int64_t netId, i
   NCCLCHECK(ncclTopoGetLocal(system, NET, netIndex, GPU, localGpus, &localGpuCount, NULL));
 
   int foundGpu = -1;
-  for (int c = 0; c < MAXCHANNELS; c++) {
+  for (int c = 0; c < maxChannels; c++) {
     for (int lg = 0; lg < localGpuCount; lg++) {
       int g = localGpus[lg];
       struct ncclTopoNode* gpu = system->nodes[GPU].nodes + g;
+      if (skipGpu != -1 && gpu->gpu.dev == system->nodes[GPU].nodes[skipGpu].gpu.dev) continue;
       int64_t id;
       NCCLCHECK(ncclTopoGetLocalNet(system, gpu->gpu.rank, c, &id, NULL));
       if (netId == id) {
@@ -2440,6 +2451,22 @@ ncclResult_t ncclTopoGetLocalGpu(struct ncclTopoSystem* system, int64_t netId, i
 exit:
   *gpuIndex = foundGpu;
   return ret;
+}
+
+ncclResult_t ncclTopoGetLocalGpu(struct ncclTopoSystem* system, int64_t netId, int* gpuIndex) {
+  return ncclTopoFindLocalGpu(system, netId, MAXCHANNELS, -1, gpuIndex);
+}
+
+NCCL_PARAM(TopoNetLocalGpus, "TOPO_NET_LOCAL_GPUS", 2);
+
+ncclResult_t ncclTopoGetLocalGpus(struct ncclTopoSystem* system, int64_t netId, int gpus[NCCL_TOPO_MAX_NET_LOCAL_GPUS],
+                                  int* gpuCount) {
+  NCCLCHECK(ncclTopoGetLocalGpu(system, netId, gpus));
+  *gpuCount = 1;
+  if (gpus[0] == -1 || ncclParamTopoNetLocalGpus() < 2) return ncclSuccess;
+  NCCLCHECK(ncclTopoFindLocalGpu(system, netId, 1, gpus[0], gpus + 1));
+  if (gpus[1] != -1) *gpuCount = 2;
+  return ncclSuccess;
 }
 
 /****************************/

@@ -6,6 +6,7 @@
 """Opaque CuTeDSL view over a host-initialized device communicator."""
 
 from enum import IntEnum
+from typing import Self
 
 import cutlass
 from cutlass import cute
@@ -26,20 +27,44 @@ __all__ = [
 
 
 class CftTeamMode(IntEnum):
-    """Team layout selected by :meth:`DevComm.team_cft`."""
+    """Team layout selected by :py:meth:`DevComm.team_cft`.
 
-    FLAT = _ir._NCCL_CFT_TEAM_FLAT  # every rank in the CFT unicast group
-    # Same index across multicast CFT groups.
+    Mirrors :c:type:`ncclCftTeamMode_t`.
+
+    See Also:
+        :cpp:func:`ncclTeamCft`
+    """
+
+    FLAT = _ir._NCCL_CFT_TEAM_FLAT
+    """Every rank in the CFT unicast group, with stride 1."""
     HIER_MULTIMEM = _ir._NCCL_CFT_TEAM_HIER_MULTIMEM
-    HIER_LSA = _ir._NCCL_CFT_TEAM_HIER_LSA  # same index across LSA groups
+    """Same index across multicast CFT groups; stride is the multimem group
+    size."""
+    HIER_LSA = _ir._NCCL_CFT_TEAM_HIER_LSA
+    """Same index across LSA groups; stride is the LSA team size."""
 
 
 class DevComm:
     """CuTeDSL view over a host-owned device communicator.
 
-    Construct from a host ``DevCommResource`` with ``runtime.to_cute(resource)``
-    or ``DevComm(resource)``. Keep the resource open until device work completes.
-    Queries and operations are available inside CuTeDSL code.
+    It views a :py:class:`~nccl.core.DevCommResource`, which the host creates
+    with :py:meth:`nccl.core.Communicator.create_dev_comm`, and gives kernels
+    the communicator's ranks, teams, GIN contexts, and resource buffers.
+    The view does not own the communicator: keep the resource open until all
+    device work using it has completed. Its queries and the objects it creates
+    (teams, GIN views, pointers) are only valid inside the device function that
+    creates them.
+
+    Args:
+        resource: The host :py:class:`~nccl.core.DevCommResource` to view.
+
+    Raises:
+        TypeError: If ``resource`` is not a
+            :py:class:`~nccl.core.DevCommResource`.
+
+    See Also:
+        :c:type:`ncclDevComm`, :ref:`devapi_teams`,
+        :ref:`device_api_resource_buffer`, :ref:`device_api_gin`
     """
 
     def __init__(self, resource: DevCommResource) -> None:
@@ -66,14 +91,15 @@ class DevComm:
             return None
         return self._value.__extract_mlir_values__()
 
-    def __new_from_mlir_values__(self, values: list[ir.Value]) -> "DevComm":
+    def __new_from_mlir_values__(self, values: list[ir.Value]) -> Self:
         obj = object.__new__(type(self))
         obj._resource = None
         obj._value = _ir._NcclIrDevComm(values[0])
         return obj
 
     def _to_ptr(self, *, at_entry: bool = False) -> ir.Value:
-        """Materialize storage, optionally at entry for calls that do not retain it."""
+        """Materialize storage, optionally at entry for calls that do not retain
+        it."""
         if self._value is None:
             raise cutlass.DSLRuntimeError("DevComm device storage is only available inside JIT")
         ptr = _ir._NcclIrDevComm._allocate(at_entry=at_entry)
@@ -130,10 +156,14 @@ class DevComm:
         self,
         mode: CftTeamMode = CftTeamMode.FLAT,
     ) -> Team:
-        """The CFT team, in the requested layout.
+        """Return the CFT team of the calling rank, in the requested layout.
 
         Args:
             mode: Team layout. Defaults to :py:attr:`CftTeamMode.FLAT`.
+
+        Returns:
+            The :py:class:`Team` for ``mode``. A value of ``mode`` outside
+            :py:class:`CftTeamMode` yields an empty team (all fields zero).
         """
         out_team_ptr = _ir._NcclTeam._allocate(at_entry=True)
         _ir._nccl_ir_team_cft(
@@ -143,7 +173,8 @@ class DevComm:
 
     @property
     def team_cft_multimem(self) -> Team:
-        """The CFT multimem team."""
+        """The CFT multimem team, containing every rank in the calling rank's
+        CFT multicast group."""
         out_team_ptr = _ir._NcclTeam._allocate(at_entry=True)
         _ir._nccl_ir_team_cft_multimem(self._to_ptr(at_entry=True), out_team_ptr)
         return Team._from_ptr(out_team_ptr)
@@ -155,12 +186,16 @@ class DevComm:
     ) -> cutlass.Int32:
         """Translate ``rank`` within ``team`` to its world rank.
 
+        ``team`` must be a team that contains the calling rank; the result is
+        computed from the calling rank's position in ``team`` and ``team``'s
+        stride.
+
         Args:
-            team: team the rank is expressed in.
-            rank: peer rank within ``team``.
+            team: Team the rank is expressed in.
+            rank: Rank within ``team``.
 
         Returns:
-            Corresponding rank in the world team.
+            The corresponding rank in the world team.
         """
         return cutlass.Int32(
             _ir._nccl_ir_team_rank_to_world(
@@ -176,15 +211,16 @@ class DevComm:
         """Translate ``rank`` within ``team`` to its LSA rank.
 
         ``rank`` must identify a member of this communicator's local LSA team.
-        NCCL does not validate membership; a rank outside the local LSA
-        produces an out-of-range result.
+        Membership is not checked; a rank outside the local LSA team produces
+        an out-of-range result.
 
         Args:
-            team: team the rank is expressed in.
-            rank: peer rank within ``team``.
+            team: Team the rank is expressed in; it must contain the calling
+                rank.
+            rank: Rank within ``team``.
 
         Returns:
-            Corresponding rank in the LSA team.
+            The corresponding rank in the local LSA team.
         """
         return cutlass.Int32(
             _ir._nccl_ir_team_rank_to_lsa(
@@ -198,11 +234,24 @@ class DevComm:
         dtype: type[cutlass.Numeric],
         handle: int | cutlass.Integer,
     ) -> cute.Pointer:
-        """Return a typed pointer to the local resource buffer.
+        """Return a typed pointer to the calling rank's copy of a resource
+        buffer.
 
         Args:
             dtype: Element type of the returned pointer.
-            handle: ``ncclDevResourceHandle`` from ``DevCommResource``.
+            handle: Resource-buffer handle (``ncclDevResourceHandle``), such as
+                the ``buf_handle`` of a host resource handle from
+                :py:attr:`~nccl.core.DevCommResource.resource_handles`. It is
+                the offset, in 128-byte units, of an allocation in the device
+                communicator's resource buffer.
+
+        Returns:
+            A ``cute.Pointer`` to ``dtype`` elements at the start of the
+            allocation.
+
+        Note:
+            Barrier and other resources keep live state in this buffer; do not
+            write through the pointer unless you own the resource.
         """
         ptr = _ir._nccl_ir_get_resource_buffer_local_pointer(
             self._to_ptr(at_entry=True), _ir._NcclDevResourceHandle(handle)
@@ -215,12 +264,18 @@ class DevComm:
         handle: int | cutlass.Integer,
         peer: int | cutlass.Integer,
     ) -> cute.Pointer:
-        """Return a typed pointer to ``peer``'s LSA resource buffer.
+        """Return a typed pointer to a resource buffer on an LSA-team peer.
 
         Args:
             dtype: Element type of the returned pointer.
-            handle: ``ncclDevResourceHandle`` from ``DevCommResource``.
-            peer: LSA-team peer rank.
+            handle: Resource-buffer handle (``ncclDevResourceHandle``); see
+                :py:meth:`resource_buffer_local_pointer`.
+            peer: Rank of the peer within the local LSA team, in
+                ``[0, lsa_size)``. The range is not checked.
+
+        Returns:
+            A ``cute.Pointer`` to ``dtype`` elements at the start of ``peer``'s
+            copy of the allocation.
         """
         ptr = _ir._nccl_ir_get_resource_buffer_lsa_pointer(
             self._to_ptr(at_entry=True),
@@ -236,16 +291,23 @@ class DevComm:
         team: Team,
         peer: int | cutlass.Integer,
     ) -> cute.Pointer:
-        """Return a typed pointer to ``peer``'s resource buffer.
+        """Return a typed pointer to a peer's resource buffer, addressed by a
+        team rank.
 
         The peer must be accessible through the resource window's LSA mapping.
         An unsupported peer can produce an invalid, non-null address.
 
         Args:
             dtype: Element type of the returned pointer.
-            handle: ``ncclDevResourceHandle`` from ``DevCommResource``.
-            team: Team to address within.
+            handle: Resource-buffer handle (``ncclDevResourceHandle``); see
+                :py:meth:`resource_buffer_local_pointer`.
+            team: Team that ``peer`` is expressed in; it must contain the
+                calling rank.
             peer: Rank within ``team``.
+
+        Returns:
+            A ``cute.Pointer`` to ``dtype`` elements at the start of the peer's
+            copy of the allocation.
         """
         ptr = _ir._nccl_ir_get_resource_buffer_peer_pointer(
             self._to_ptr(at_entry=True),
@@ -261,14 +323,20 @@ class DevComm:
         handle: int | cutlass.Integer,
         mm_handle: MultimemHandle,
     ) -> cute.Pointer:
-        """Return a typed multicast pointer to the resource buffer.
+        """Return a typed multicast pointer to a resource buffer.
 
         Args:
             dtype: Element type of the returned pointer.
-            handle: ``ncclDevResourceHandle`` from ``DevCommResource``.
-            mm_handle: host-passed multimem handle covering the resource
-                window. For the built-in LSA mapping, use
-                :meth:`resource_buffer_lsa_multimem_pointer` instead.
+            handle: Resource-buffer handle (``ncclDevResourceHandle``); see
+                :py:meth:`resource_buffer_local_pointer`.
+            mm_handle: Multimem handle covering the resource window, from
+                :py:meth:`nccl.core.DevCommResource.multimem_handle`. For the
+                built-in LSA mapping, use
+                :py:meth:`resource_buffer_lsa_multimem_pointer` instead.
+
+        Returns:
+            A ``cute.Pointer`` to ``dtype`` elements at the multicast address of
+            the allocation.
         """
         ptr = _ir._nccl_ir_get_resource_buffer_multimem_pointer(
             self._to_ptr(at_entry=True),
@@ -282,11 +350,17 @@ class DevComm:
         dtype: type[cutlass.Numeric],
         handle: int | cutlass.Integer,
     ) -> cute.Pointer:
-        """Return a typed multicast pointer using the resource's LSA mapping.
+        """Return a typed multicast pointer to a resource buffer using the LSA
+        multimem mapping.
 
         Args:
             dtype: Element type of the returned pointer.
-            handle: ``ncclDevResourceHandle`` from ``DevCommResource``.
+            handle: Resource-buffer handle (``ncclDevResourceHandle``); see
+                :py:meth:`resource_buffer_local_pointer`.
+
+        Returns:
+            A ``cute.Pointer`` to ``dtype`` elements at the multicast address of
+            the allocation.
         """
         ptr = _ir._nccl_ir_get_resource_buffer_lsa_multimem_pointer(
             self._to_ptr(at_entry=True), _ir._NcclDevResourceHandle(handle)
@@ -302,14 +376,20 @@ class DevComm:
         handle: int | cutlass.Integer,
         peer_cft: int | cutlass.Integer,
     ) -> CftLeInfo:
-        """Resolve the buffer to the logical endpoint of ``peer_cft``.
+        """Resolve a resource buffer to the logical endpoint of a CFT peer.
+
+        Requires a device communicator created with ``cft_caps`` including
+        :py:attr:`~nccl.core.NcclCftCap.CFT`.
 
         Args:
-            handle: ``ncclDevResourceHandle`` from ``DevCommResource``.
-            peer_cft: Rank within the flat CFT team.
+            handle: ``ncclDevResourceHandle`` of the buffer, from
+                :py:class:`~nccl.core.DevCommResource`.
+            peer_cft: Rank within the flat CFT team
+                (:py:attr:`CftTeamMode.FLAT`).
 
         Returns:
-            The logical endpoint, as a :class:`CftLeInfo`.
+            The logical endpoint as a :py:class:`CftLeInfo`; its ``le_offset``
+            is in bytes.
         """
         le_id = cutlass.Array(_ir._NcclCftLeId, 1)
         le_offset = cutlass.Array(_ir._SizeT, 1)
@@ -327,16 +407,22 @@ class DevComm:
         handle: int | cutlass.Integer,
         peer: int | cutlass.Integer,
     ) -> CftLeInfo:
-        """Resolve the buffer to the logical endpoint of ``peer``.
+        """Resolve a resource buffer to the logical endpoint of a peer given by
+        world rank.
+
+        Requires a device communicator created with ``cft_caps`` including
+        :py:attr:`~nccl.core.NcclCftCap.CFT`.
 
         Args:
-            handle: ``ncclDevResourceHandle`` from ``DevCommResource``.
-            peer: World rank of the peer. Must fall within the flat CFT team;
-                the device API does not check, and a peer outside it yields a
-                meaningless logical endpoint.
+            handle: ``ncclDevResourceHandle`` of the buffer, from
+                :py:class:`~nccl.core.DevCommResource`.
+            peer: World rank of the peer; it must belong to the flat CFT team.
+                Membership is not checked; a peer outside the team yields an
+                invalid logical endpoint.
 
         Returns:
-            The logical endpoint, as a :class:`CftLeInfo`.
+            The logical endpoint as a :py:class:`CftLeInfo`; its ``le_offset``
+            is in bytes.
         """
         le_id = cutlass.Array(_ir._NcclCftLeId, 1)
         le_offset = cutlass.Array(_ir._SizeT, 1)
@@ -353,13 +439,18 @@ class DevComm:
         self,
         handle: int | cutlass.Integer,
     ) -> CftLeInfo:
-        """Resolve the buffer to its multicast logical endpoint.
+        """Resolve a resource buffer to its multicast logical endpoint.
+
+        Requires a device communicator created with ``cft_caps`` including
+        :py:attr:`~nccl.core.NcclCftCap.MULTIMEM`.
 
         Args:
-            handle: ``ncclDevResourceHandle`` from ``DevCommResource``.
+            handle: ``ncclDevResourceHandle`` of the buffer, from
+                :py:class:`~nccl.core.DevCommResource`.
 
         Returns:
-            The logical endpoint, as a :class:`CftLeInfo`.
+            The logical endpoint as a :py:class:`CftLeInfo`; its ``le_offset``
+            is in bytes.
         """
         le_id = cutlass.Array(_ir._NcclCftLeId, 1)
         le_offset = cutlass.Array(_ir._SizeT, 1)
@@ -380,21 +471,27 @@ class DevComm:
     ) -> Gin:
         """Select a GIN context created during host setup.
 
-        Args:
-            context_id: Context index in ``[0, gin_context_count)``. The caller
-                must ensure it is in range, including for DSL integer values.
-            backend_mask: Compile-time backend mask. Only ``ALL`` is supported;
-                other masks raise ``NotImplementedError`` during tracing.
-                ``ALL`` dispatches to the backend configured during host setup.
-            resource_sharing_mode: scope at which GIN network resources are
-                shared: across the GPU, within each CTA, or exclusively by
-                each thread. Defaults to ``GPU``.
-
         Views selecting the same context share its resources; the sharing mode
         promises concurrency limits rather than creating separate partitions.
         This operation neither creates contexts nor fences outstanding work.
         The view and its communicator storage belong to the device function
-        in which this factory is traced.
+        that calls this method.
+
+        Args:
+            context_id: Context index in ``[0, gin_context_count)``. The caller
+                must ensure it is in range, including for DSL integer values.
+            backend_mask: Compile-time backend mask. Only ``ALL`` is supported;
+                ``ALL`` dispatches to the backend configured during host setup.
+            resource_sharing_mode: Scope at which GIN network resources are
+                shared: across the GPU, within each CTA, or exclusively by
+                each thread. Defaults to ``GPU``.
+
+        Returns:
+            A :py:class:`Gin` view of the selected context.
+
+        Raises:
+            NotImplementedError: If ``backend_mask`` is not
+                ``GinBackendMask.ALL``.
         """
         return Gin(
             self,
@@ -407,7 +504,15 @@ class DevComm:
         """Select every GIN context on this communicator for a barrier.
 
         The selector retains the communicator value without creating contexts,
-        allocating device storage, or fencing work.
+        allocating device storage, or fencing work. Pass it to a GIN barrier
+        session to synchronize across all contexts.
+
+        Returns:
+            A :py:class:`GinAllContexts` selector for this communicator.
+
+        Raises:
+            cutlass.DSLRuntimeError: If called outside ``@cute.jit`` /
+                ``@cute.kernel`` code.
         """
         if self._value is None:
             raise cutlass.DSLRuntimeError("DevComm.gin_all_contexts is only available inside JIT")

@@ -110,7 +110,7 @@ static void proxyGinFreeOutstandingOp(struct ginProxyHostGpuCtx* hostGpuCtx, str
   hostGpuCtx->freeOps = op;
 }
 
-static ncclResult_t getDmaBufFd(void* addr, size_t length, int* fd, bool forceNonDataDirect = false) {
+ncclResult_t getDmaBufFd(void* addr, size_t length, int* fd, bool forceNonDataDirect = false) {
   if (ncclParamDmaBufEnable() == 0) return ncclInvalidUsage;
 
 #if CUDA_VERSION >= 11070
@@ -516,7 +516,7 @@ static ncclResult_t ncclGinProxyCreateContext(void* collComm, ncclGinConfig_t* c
     return ncclInternalError;
   }
 
-  if (!ncclGdrCopy) INFO(NCCL_NET, "GIN Proxy will not be using GDRCopy");
+  if (!ncclGdrCopy) INFO(NCCL_NET, "GIN Proxy using host memory for CPU-accessible controls");
 
   NCCLCHECKGOTO(ncclCalloc(&proxyCtx, 1), ret, fail);
 

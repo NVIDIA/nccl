@@ -16,17 +16,44 @@ NCCL tuner plugins provide a way to influence NCCL's automatic algorithm and pro
 NCCL tuner plugins must implement the `ncclTuner_t` interface defined in `nccl_tuner.h` within `nccl/src/include/plugin`. These definitions have been forked to `tuner.h` in each example plugin, and it is expected that any plugin implementor forks the internal NCCL definitions as well. The current interface includes:
 
 ```c
-// Initialize the tuner plugin
-ncclResult_t (*init)(size_t nRanks, size_t nNodes, ncclDebugLogger_t logFunction, void **context);
+// Initialize the tuner plugin for one rank of a communicator
+ncclResult_t (*init)(void** context, uint64_t commId, size_t rank, size_t nRanks, size_t nNodes,
+                     ncclDebugLogger_t logFunction, const ncclOob_t* oob,
+                     ncclNvlDomainInfo_t* nvlDomainInfo, ncclTunerConstants_t* constants);
 
 // Get and modify collective operation cost information
 ncclResult_t (*getCollInfo)(void* context, ncclFunc_t collType, size_t nBytes,
-                           int numPipeOps, float** collCostTable, int numAlgo, int numProto,
-                           int regBuff, int* nChannels);
+                            int numPipeOps, float** collCostTable, int numAlgo, int numProto,
+                            int regBuff, int oobAllowed, int* nChannels);
 
 // Clean up plugin resources
-ncclResult_t (*destroy)(void* context);
+ncclResult_t (*finalize)(void* context);
+
+// Optionally override the chunk size computed by NCCL
+ncclResult_t (*getChunkSize)(void* context, ncclFunc_t collType, size_t nBytes,
+                             int algo, int proto, int nChannels, size_t* chunkSize);
 ```
+
+### Consistent Decisions Across Ranks
+
+NCCL creates one tuner instance per rank of every communicator, and the instances run independently. All ranks
+must make the same algorithm, protocol, channel count and chunk size decisions, otherwise collectives can hang.
+Decisions based only on the arguments NCCL passes, like the collective type, message size or cost table, are
+naturally consistent. Decisions based on rank-local data are not.
+
+To keep such decisions consistent, `init` receives `oob`, a set of out-of-band operations among the ranks of the
+communicator: `allgather`, `barrier`, `broadcast`, `send` and `recv` (see `tuner_v8.h` for their exact semantics).
+The tuner can use them to exchange its local data and apply the same deterministic policy on every rank:
+
+- from `init`;
+- from `getCollInfo`, only when `oobAllowed` is nonzero. NCCL sets it when every rank makes the same call in the same
+  order. It is zero, for example, under `ncclGroupSimulateEnd`, which only runs on the calling rank;
+- from threads the tuner creates, between `init` and `finalize`. Before calling `finalize`, NCCL makes pending and
+  future OOB operations fail, so that `finalize` can join these threads.
+
+OOB operations must not be called from `getChunkSize` or `finalize`. They are blocking, so keep them off the
+critical path when possible, e.g. by synchronizing periodically and reusing the agreed decisions in between.
+If several threads of the tuner use them, every rank must issue the operations in the same order.
 
 ## Development Guidelines
 
@@ -123,16 +150,20 @@ NCCL will automatically discover and load the plugin based on the exported symbo
 
 ### Plugin Versioning
 
-NCCL supports multiple plugin interface versions. Make sure your plugin exports the correct version:
+NCCL supports multiple plugin interface versions, and looks for the newest one first. Make sure your plugin exports
+the version it implements:
 
 ```c
-const ncclTuner_v4_t ncclTunerPlugin_v4 = {
+const ncclTuner_v8_t ncclTunerPlugin_v8 = {
     .name = "YourPluginName",
     .init = yourInitFunction,
     .getCollInfo = yourGetCollInfoFunction,
-    .destroy = yourDestroyFunction
+    .finalize = yourFinalizeFunction,
+    .getChunkSize = yourGetChunkSizeFunction, // or NULL
 };
 ```
+
+A plugin can export several versions to also load with older NCCL releases, as the example plugin does.
 
 ### Multi-GPU and Multi-Node Considerations
 

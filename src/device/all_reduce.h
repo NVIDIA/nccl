@@ -35,7 +35,9 @@ __device__ __forceinline__ void runRing(int tid, int nthreads, struct ncclDevWor
     ssize_t remCount = channelCount - elemOffset;
     ssize_t chunkOffset;
 
-    if (remCount < loopCount) chunkCount = ncclElementAlignedDivUp(remCount, nranks, (ssize_t)sizeof(T), (ssize_t)16);
+    if (remCount < loopCount)
+      chunkCount =
+        ncclElementAlignedDivUp(remCount, nranks, (ssize_t)sizeof(T), (ssize_t)ncclRingAllReduceMinShardingSize);
 
     auto modRanks = [&] __device__(int r) -> int { return r - (r >= nranks ? nranks : 0); };
 
@@ -413,18 +415,25 @@ struct RunWorkColl<ncclFuncAllReduce, T, RedOp, NCCL_ALGO_NVLS, NCCL_PROTO_SIMPL
                       &channelCount, &chunkSize);
       const ssize_t loopCount = nvls->nHeads * chunkSize;
       int remCount = channelCount % (nvls->nHeads * chunkSize);
-      int lastChunkSize = ncclElementAlignedDivUp(remCount, nvls->nHeads, (int)sizeof(T), 16384);
+      int lastChunkSize =
+        ncclElementAlignedDivUp(remCount, nvls->nHeads, (int)sizeof(T), ncclNVLSAllReduceMinShardingSize);
 
       if (tid < tidEndScatter) {
         // Scatter
         using Proto = ProtoSimple<1, 1, COLL_UNROLL>;
-        Primitives<T, RedOp, FanAsymmetric<0, NCCL_MAX_NVLS_ARITY>, /*Direct=*/0, Proto, 0> prims(
-          tid, nThreadsScatter, NULL, nvls->up, work->sendbuff, NULL, work->redOpArg, 0 * Proto::MaxGroupWidth, 1, 1);
-        for (ssize_t elemOffset = 0; elemOffset < channelCount; elemOffset += loopCount) {
-          if (channelCount - elemOffset < loopCount) chunkSize = lastChunkSize;
-          ssize_t offset = gridOffset + elemOffset;
-          int nelem = work->regUsed ? 0 : min(loopCount, channelCount - elemOffset);
-          prims.scatter(offset, nelem, chunkSize, chunkSize, -1, 0);
+        int nThreads = nThreadsScatter;
+#if NCCL_NVLS_TMA_SCATTER_ARCH(__CUDA_ARCH__)
+        if (work->nvlsTmaScatterTileBytes != 0) nThreads = 3 * WARP_SIZE;
+#endif
+        if (tid < nThreads) {
+          Primitives<T, RedOp, FanAsymmetric<0, NCCL_MAX_NVLS_ARITY>, /*Direct=*/0, Proto, 0> prims(
+            tid, nThreads, NULL, nvls->up, work->sendbuff, NULL, work->redOpArg, 0 * Proto::MaxGroupWidth, 1, 1);
+          for (ssize_t elemOffset = 0; elemOffset < channelCount; elemOffset += loopCount) {
+            if (channelCount - elemOffset < loopCount) chunkSize = lastChunkSize;
+            ssize_t offset = gridOffset + elemOffset;
+            int nelem = work->regUsed ? 0 : min(loopCount, channelCount - elemOffset);
+            prims.scatter(offset, nelem, chunkSize, chunkSize, -1, 0, work->nvlsTmaScatterTileBytes);
+          }
         }
       } else if (tid < tidEndGather) {
         // Gather
@@ -543,7 +552,8 @@ struct RunWorkColl<ncclFuncAllReduce, T, RedOp, NCCL_ALGO_NVLS_TREE, NCCL_PROTO_
     ssize_t offset;
     int nelem;
     int remCount = channelCount % (nvls->nHeads * chunkCount);
-    int lastChunkCount = ncclElementAlignedDivUp(remCount, nvls->nHeads, (int)sizeof(T), 16);
+    int lastChunkCount =
+      ncclElementAlignedDivUp(remCount, nvls->nHeads, (int)sizeof(T), ncclNVLSTreeAllReduceMinShardingSize);
 
     const int nThreadsScatter = scatterWarps * WARP_SIZE;
     const int nThreadsGather = gatherWarps * WARP_SIZE;

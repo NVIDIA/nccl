@@ -50,9 +50,34 @@ def lsa_reduce_sum(
     count: int | cutlass.Integer,
     team: Team,
 ) -> None:
-    """Reduce ``count`` contiguous elements from each team rank into local ``dst``.
+    """Sum ``count`` contiguous elements from every team rank into local
+    ``dst``.
 
-    Dtypes must match. The caller ensures valid ranges and synchronization.
+    Each team rank's copy of ``src`` is read through the LSA window mapping and
+    the elementwise sum is written to ``dst``. All threads of ``coop`` must make
+    the call. It is not rank-collective: issue it from one rank per memory
+    region, and synchronize with a barrier session before and after the call.
+    The caller ensures that the ranges are valid and do not overlap unless the
+    operation is exactly in place.
+
+    Element types: any :ref:`ReduceCopy element type <cute_reducecopy>`.
+
+    Args:
+        coop: Cooperative group that executes the reduction.
+        src: Symmetric source, given by a window and a byte offset. Every team
+            rank contributes the elements at the same offset of its window.
+        dst: Local destination ``cute.Pointer`` to ``count`` elements, with the
+            same element type as ``src``.
+        count: Number of elements (not bytes) to reduce.
+        team: LSA-accessible team of ranks whose data is reduced.
+
+    Raises:
+        TypeError: If ``src`` and ``dst`` have different element types.
+
+    See Also:
+        :cpp:func:`ncclLsaReduceSum`
+        (:ref:`window, team <ncclLsaReduceSum-window-team>`,
+        :ref:`symptr, team <ncclLsaReduceSum-symptr-team>`)
     """
     if src.dtype is not dst.dtype:
         raise TypeError("reduction endpoints must have matching dtypes")
@@ -74,11 +99,34 @@ def multimem_reduce_sum(
     dst: cute.Pointer,
     count: int | cutlass.Integer,
 ) -> None:
-    """Reduce ``count`` contiguous elements from multicast ``mc_src`` into local ``dst``.
+    """Sum ``count`` elements across ranks from multicast ``mc_src`` into local
+    ``dst``.
 
-    ``mc_src`` must address a multicast mapping, for example from
-    ``Window.multimem_pointer``. Dtypes must match; the caller ensures valid
-    ranges and synchronization.
+    The reduction is performed on the multicast mapping. All threads of ``coop``
+    must make the call. It is not rank-collective: issue it from one rank per
+    memory region, and synchronize with a barrier session before and after the
+    call. The caller ensures that the ranges are valid and do not overlap unless
+    the operation is exactly in place.
+
+    Element types: any :ref:`ReduceCopy element type <cute_reducecopy>` except
+    8-bit and 16-bit integers.
+
+    Args:
+        coop: Cooperative group that executes the reduction.
+        mc_src: ``cute.Pointer`` to a multicast mapping, for example from
+            :py:meth:`Window.multimem_pointer` or
+            :py:meth:`SymmetricPointer.multimem_pointer`.
+        dst: Local destination ``cute.Pointer`` to ``count`` elements, with the
+            same element type as ``mc_src``.
+        count: Number of elements (not bytes) to reduce.
+
+    Raises:
+        TypeError: If ``mc_src`` and ``dst`` have different element types, or
+            the element type is not supported by the multimem variants.
+
+    See Also:
+        :cpp:func:`ncclMultimemReduceSum`
+        (:ref:`raw pointers <ncclMultimemReduceSum-raw>`)
     """
     if mc_src.dtype is not dst.dtype:
         raise TypeError("reduction endpoints must have matching dtypes")
@@ -100,9 +148,33 @@ def lsa_copy(
     count: int | cutlass.Integer,
     team: Team,
 ) -> None:
-    """Copy ``count`` contiguous elements from local ``src`` to each team rank's ``dst``.
+    """Copy ``count`` contiguous elements from local ``src`` to every team
+    rank's ``dst``.
 
-    Dtypes must match. The caller ensures valid ranges and synchronization.
+    The destination of each team rank is written through the LSA window mapping
+    (broadcast). All threads of ``coop`` must make the call. It is not
+    rank-collective: issue it from one rank per memory region, and synchronize
+    with a barrier session before and after the call. The caller ensures that
+    the ranges are valid and do not overlap unless the operation is exactly in
+    place.
+
+    Element types: any :ref:`ReduceCopy element type <cute_reducecopy>`.
+
+    Args:
+        coop: Cooperative group that executes the copy.
+        src: Local source ``cute.Pointer`` to ``count`` elements.
+        dst: Symmetric destination, given by a window and a byte offset; the
+            elements at the same offset of every team rank's window are written.
+            It must have the same element type as ``src``.
+        count: Number of elements (not bytes) to copy.
+        team: LSA-accessible team of ranks that receive the data.
+
+    Raises:
+        TypeError: If ``src`` and ``dst`` have different element types.
+
+    See Also:
+        :cpp:func:`ncclLsaCopy` (:ref:`window, team <ncclLsaCopy-window-team>`,
+        :ref:`symptr, team <ncclLsaCopy-symptr-team>`)
     """
     if src.dtype is not dst.dtype:
         raise TypeError("copy endpoints must have matching dtypes")
@@ -128,17 +200,52 @@ def lsa_copy_tma(
     smem: cute.Pointer,
     smem_bytes: int | cutlass.Integer,
 ) -> None:
-    """Copy ``count`` contiguous elements to each team rank's ``dst`` via TMA.
+    """Copy ``count`` contiguous elements from local ``src`` to every team
+    rank's ``dst`` via TMA.
 
-    Requires SM100+ kernel and device bitcode, and a thread, warp, or CTA Coop.
-    Source and destination must have matching dtypes, reside in global memory,
-    and be 16-byte aligned. ``count * src.dtype.bytes`` must be a multiple of 16.
-    ``smem`` is shared scratch for the whole Coop, with a pointer alignment
+    Requires an SM100+ compile target (otherwise compilation fails the DSL's
+    architecture check), a ``libnccl_device.bc`` built for SM100+, and a
+    thread, warp, or CTA Coop. Source and destination must have matching dtypes, reside in global memory,
+    and be 16-byte aligned. ``count * src.dtype.bytes`` must be a multiple of
+    16. ``smem`` is shared scratch for the whole Coop, with a pointer alignment
     guarantee of at least 16 bytes. ``smem_bytes`` is its byte capacity, at
-    least 32, including internal barrier storage. Python integer capacities
-    must be multiples of 16.
-    Concurrent calls must use disjoint scratch. The caller ensures valid ranges
-    and synchronization around remote accesses.
+    least 32, including internal barrier storage. Python integer capacities must
+    be multiples of 16. Concurrent calls must use disjoint scratch. The caller
+    ensures valid ranges and synchronization around remote accesses.
+
+    A Coop created with :py:meth:`Coop.lanes` or :py:meth:`Coop.warp_span` is
+    not rejected in Python; in release builds the call copies nothing, and
+    builds with device debug checks assert.
+
+    All threads of ``coop`` must make the call. It is not rank-collective.
+
+    Element types: any :ref:`ReduceCopy element type <cute_reducecopy>`.
+
+    Args:
+        coop: Cooperative group that executes the copy: :py:meth:`Coop.thread`,
+            :py:meth:`Coop.warp`, or :py:meth:`Coop.cta`.
+        src: Local source ``cute.Pointer`` to ``count`` elements in global
+            memory, 16-byte aligned.
+        dst: Symmetric destination, given by a window and a byte offset, in
+            global memory and 16-byte aligned. It must have the same element
+            type as ``src``.
+        count: Number of elements (not bytes) to copy.
+        team: LSA-accessible team of ranks that receive the data.
+        smem: ``cute.Pointer`` to shared-memory scratch for the whole Coop, at
+            least 16-byte aligned.
+        smem_bytes: Capacity of ``smem`` in bytes, at least 32; a Python integer
+            must be a multiple of 16.
+
+    Raises:
+        TypeError: If ``src`` and ``dst`` have different element types.
+        ValueError: If ``smem`` has a static alignment below 16 bytes, or
+            ``smem_bytes`` is a Python integer that is not a multiple of 16.
+
+    See Also:
+        :cpp:func:`ncclLsaCopyTma`
+        (:ref:`window, team <ncclLsaCopyTma-window-team>`,
+        :ref:`symptr, team <ncclLsaCopyTma-symptr-team>`,
+        :ref:`requirements <device_api_reducecopy_tma_requirements>`)
     """
     _check_lsa_copy_tma_reqs(smem, smem_bytes)
     if src.dtype is not dst.dtype:
@@ -164,11 +271,34 @@ def multimem_copy(
     mc_dst: cute.Pointer,
     count: int | cutlass.Integer,
 ) -> None:
-    """Copy ``count`` contiguous elements from local ``src`` to multicast ``mc_dst``.
+    """Copy ``count`` contiguous elements from local ``src`` to multicast
+    ``mc_dst``.
 
-    ``mc_dst`` must address a multicast mapping, for example from
-    ``Window.multimem_pointer``. Dtypes must match; the caller ensures valid
-    ranges and synchronization.
+    The store is replicated to all ranks through the multicast mapping. All
+    threads of ``coop`` must make the call. It is not rank-collective: issue it
+    from one rank per memory region, and synchronize with a barrier session
+    before and after the call. The caller ensures that the ranges are valid and
+    do not overlap unless the operation is exactly in place.
+
+    Element types: any :ref:`ReduceCopy element type <cute_reducecopy>` except
+    8-bit and 16-bit integers.
+
+    Args:
+        coop: Cooperative group that executes the copy.
+        src: Local source ``cute.Pointer`` to ``count`` elements.
+        mc_dst: ``cute.Pointer`` to a multicast mapping, for example from
+            :py:meth:`Window.multimem_pointer` or
+            :py:meth:`SymmetricPointer.multimem_pointer`. It must have the same
+            element type as ``src``.
+        count: Number of elements (not bytes) to copy.
+
+    Raises:
+        TypeError: If ``src`` and ``mc_dst`` have different element types, or
+            the element type is not supported by the multimem variants.
+
+    See Also:
+        :cpp:func:`ncclMultimemCopy`
+        (:ref:`raw pointers <ncclMultimemCopy-raw>`)
     """
     if src.dtype is not mc_dst.dtype:
         raise TypeError("copy endpoints must have matching dtypes")
@@ -190,9 +320,34 @@ def lsa_reduce_sum_copy(
     count: int | cutlass.Integer,
     team: Team,
 ) -> None:
-    """Sum ``count`` contiguous elements of ``src`` across ``team`` into each rank's ``dst``.
+    """Sum ``count`` contiguous elements of ``src`` across ``team`` into every
+    team rank's ``dst``.
 
-    Dtypes must match. The caller ensures valid ranges and synchronization.
+    The elementwise sum of all team ranks' ``src`` is written to the ``dst`` of
+    every team rank. All threads of ``coop`` must make the call. It is not
+    rank-collective: issue it from one rank per memory region, and synchronize
+    with a barrier session before and after the call. The caller ensures that
+    the ranges are valid and do not overlap unless the operation is exactly in
+    place.
+
+    Element types: any :ref:`ReduceCopy element type <cute_reducecopy>`.
+
+    Args:
+        coop: Cooperative group that executes the operation.
+        src: Symmetric source, given by a window and a byte offset; every team
+            rank contributes the elements at the same offset of its window.
+        dst: Symmetric destination, given by a window and a byte offset, written
+            on every team rank. It must have the same element type as ``src``.
+        count: Number of elements (not bytes) to reduce and copy.
+        team: LSA-accessible team of ranks that contribute and receive.
+
+    Raises:
+        TypeError: If ``src`` and ``dst`` have different element types.
+
+    See Also:
+        :cpp:func:`ncclLsaReduceSumCopy`
+        (:ref:`window, team <ncclLsaReduceSumCopy-window-team>`,
+        :ref:`symptr, team <ncclLsaReduceSumCopy-symptr-team>`)
     """
     if src.dtype is not dst.dtype:
         raise TypeError("reduction endpoints must have matching dtypes")
@@ -214,11 +369,34 @@ def multimem_reduce_sum_copy(
     mc_dst: cute.Pointer,
     count: int | cutlass.Integer,
 ) -> None:
-    """Reduce ``count`` contiguous elements from ``mc_src`` and copy to ``mc_dst``.
+    """Sum ``count`` elements from multicast ``mc_src`` and store the sum to
+    multicast ``mc_dst``.
 
-    Both endpoints must address multicast mappings, for example from
-    ``Window.multimem_pointer``. Dtypes must match; the caller ensures valid
-    ranges and synchronization.
+    Both the reduction and the store go through multicast mappings. All threads
+    of ``coop`` must make the call. It is not rank-collective: issue it from one
+    rank per memory region, and synchronize with a barrier session before and
+    after the call. The caller ensures that the ranges are valid and do not
+    overlap unless the operation is exactly in place.
+
+    Element types: any :ref:`ReduceCopy element type <cute_reducecopy>` except
+    8-bit and 16-bit integers.
+
+    Args:
+        coop: Cooperative group that executes the operation.
+        mc_src: ``cute.Pointer`` to a multicast mapping to reduce, for example
+            from :py:meth:`Window.multimem_pointer` or
+            :py:meth:`SymmetricPointer.multimem_pointer`.
+        mc_dst: ``cute.Pointer`` to a multicast mapping to store to, with the
+            same element type as ``mc_src``.
+        count: Number of elements (not bytes) to reduce and copy.
+
+    Raises:
+        TypeError: If ``mc_src`` and ``mc_dst`` have different element types, or
+            the element type is not supported by the multimem variants.
+
+    See Also:
+        :cpp:func:`ncclMultimemReduceSumCopy`
+        (:ref:`raw pointers <ncclMultimemReduceSumCopy-raw>`)
     """
     if mc_src.dtype is not mc_dst.dtype:
         raise TypeError("reduction endpoints must have matching dtypes")
@@ -239,12 +417,38 @@ def local_reduce_sum_copy(
     dst: cute.Tensor,
     count: int | cutlass.Integer,
 ) -> None:
-    """Sum source rows elementwise and copy the result to every destination row.
+    """Sum the rows of local ``src`` elementwise and copy the result to every
+    row of ``dst``.
 
     Requires pointer-backed tensors of matching dtype with flat 2-D shape
     ``(rows, capacity)``, nonnegative integer row strides, and a static inner
-    stride of 1. Processes ``count`` elements per row; it must fit both capacities.
-    The caller ensures valid ranges and synchronization.
+    stride of 1. Processes ``count`` elements per row; it must fit both
+    capacities. The caller ensures valid ranges and synchronization.
+
+    Row strides are measured in elements, not bytes. The operation is local to
+    the calling rank and uses no team or window. All threads of ``coop`` must
+    make the call.
+
+    Element types: any :ref:`ReduceCopy element type <cute_reducecopy>`.
+
+    Args:
+        coop: Cooperative group that executes the operation.
+        src: Source ``cute.Tensor`` of shape ``(src_rows, capacity)``; its rows
+            are summed.
+        dst: Destination ``cute.Tensor`` of shape ``(dst_rows, capacity)``;
+            every row receives the sum. It must have the same element type as
+            ``src``.
+        count: Number of elements (not bytes) per row to process.
+
+    Raises:
+        TypeError: If ``src`` and ``dst`` have different element types, or a
+            tensor is not backed by a ``cute.Pointer``.
+        ValueError: If a tensor does not have a flat 2-D layout, has non-integer
+            strides, or does not have a statically known inner stride of 1.
+
+    See Also:
+        :cpp:func:`ncclLocalReduceSumCopy`
+        (:ref:`strided <ncclLocalReduceSumCopy-strided>`)
     """
     if src.element_type is not dst.element_type:
         raise TypeError("reduction endpoints must have matching dtypes")

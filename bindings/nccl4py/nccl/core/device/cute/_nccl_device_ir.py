@@ -17,14 +17,14 @@ Pointer aliases document C pointee types without enforcing them;
 const-qualified and unqualified pointers share the same alias.
 
 Private Python function names use the snake_case spelling of their C symbols.
-Fixed symbols use ``@cute.extern``; ReduceCopy symbols are selected by dtype
+Fixed symbols use ``@cute.extern``; typed symbols are selected by dtype
 through overloaded declarations. Callers handle argument conversion and
 result wrapping.
 """
 
 import os
 from pathlib import Path
-from typing import TypeAlias, TypeVar
+from typing import Self, TypeAlias, TypeVar
 
 import cutlass
 from cuda.pathfinder import find_bitcode_lib
@@ -302,7 +302,7 @@ class _NativeStructMemoryMixin:
 
     @classmethod
     @dsl_user_op
-    def _load(cls, ptr, *, loc=None, ip=None):
+    def _load(cls, ptr, *, loc=None, ip=None) -> Self:
         """Load an SSA snapshot from a pointer satisfying this type's ABI alignment."""
         return cutlass.Pointer(ptr, dtype=cls, loc=loc, ip=ip).load(
             alignment=cls._memory_alignment,
@@ -376,10 +376,10 @@ class _NcclMultimemHandle(_NativeStructMemoryMixin):
 class _NcclIrDevComm(_NativeStructMemoryMixin):
     """Opaque ``ncclIrDevComm`` storage from the matching NCCL device IR build."""
 
-    _nbytes = 248
+    _nbytes = 256
     _memory_alignment = 8
 
-    storage: _array_type(cutlass.Uint64, 31)
+    storage: _array_type(cutlass.Uint64, 32)
 
 
 @cute.native_struct
@@ -770,9 +770,11 @@ def _nccl_ir_get_resource_buffer_multimem_le_info(
 ) -> None: ...
 
 
-_REDUCE_COPY_DTYPE_SUFFIXES = {
+_IR_DTYPE_SUFFIXES = {
     cutlass.Int8: "I8",
     cutlass.Uint8: "U8",
+    cutlass.Int16: "I16",
+    cutlass.Uint16: "U16",
     cutlass.Int32: "I32",
     cutlass.Uint32: "U32",
     cutlass.Int64: "I64",
@@ -785,7 +787,7 @@ _REDUCE_COPY_DTYPE_SUFFIXES = {
     cutlass.Float8E5M2: "F8E5M2",
 }
 
-_REDUCE_COPY_ALL_DTYPES = tuple(_REDUCE_COPY_DTYPE_SUFFIXES)
+_IR_ALL_DTYPES = tuple(_IR_DTYPE_SUFFIXES)
 
 _REDUCE_COPY_MULTIMEM_DTYPES = (
     cutlass.Int32,
@@ -802,7 +804,7 @@ _REDUCE_COPY_MULTIMEM_DTYPES = (
 
 _ReduceCopyAllDTypes = TypeVar(
     "_ReduceCopyAllDTypes",
-    *_REDUCE_COPY_ALL_DTYPES,
+    *_IR_ALL_DTYPES,
 )
 _ReduceCopyMultimemDTypes = TypeVar(
     "_ReduceCopyMultimemDTypes",
@@ -810,7 +812,7 @@ _ReduceCopyMultimemDTypes = TypeVar(
 )
 
 
-def _reduce_copy_name_mangler(ffi):
+def _dtype_name_mangler(ffi):
     dtype_param = next(
         (param for param in ffi.params_types if isinstance(param, cute.ConstValue)),
         None,
@@ -822,14 +824,17 @@ def _reduce_copy_name_mangler(ffi):
     if ffi.name.startswith("ncclIrMultimem") and dtype not in _REDUCE_COPY_MULTIMEM_DTYPES:
         raise TypeError(f"{ffi.name} does not support {dtype}")
 
-    suffix = _REDUCE_COPY_DTYPE_SUFFIXES[dtype]
+    if dtype not in _IR_ALL_DTYPES:
+        raise TypeError(f"{ffi.name} does not support {dtype}")
+
+    suffix = _IR_DTYPE_SUFFIXES[dtype]
     return f"{ffi.name}_{suffix}"
 
 
 @cute.extern(
     name="ncclIrLsaReduceSum",
     source=_BC,
-    name_mangler=_reduce_copy_name_mangler,
+    name_mangler=_dtype_name_mangler,
 )
 def _nccl_ir_lsa_reduce_sum(
     coop: _NcclIrCoopPtr,
@@ -845,7 +850,7 @@ def _nccl_ir_lsa_reduce_sum(
 @cute.extern(
     name="ncclIrMultimemReduceSum",
     source=_BC,
-    name_mangler=_reduce_copy_name_mangler,
+    name_mangler=_dtype_name_mangler,
 )
 def _nccl_ir_multimem_reduce_sum(
     coop: _NcclIrCoopPtr,
@@ -859,7 +864,7 @@ def _nccl_ir_multimem_reduce_sum(
 @cute.extern(
     name="ncclIrLsaCopy",
     source=_BC,
-    name_mangler=_reduce_copy_name_mangler,
+    name_mangler=_dtype_name_mangler,
 )
 def _nccl_ir_lsa_copy(
     coop: _NcclIrCoopPtr,
@@ -875,7 +880,7 @@ def _nccl_ir_lsa_copy(
 @cute.extern(
     name="ncclIrLsaCopyTma",
     source=_BC,
-    name_mangler=_reduce_copy_name_mangler,
+    name_mangler=_dtype_name_mangler,
 )
 def _nccl_ir_lsa_copy_tma(
     coop: _NcclIrCoopPtr,
@@ -893,7 +898,7 @@ def _nccl_ir_lsa_copy_tma(
 @cute.extern(
     name="ncclIrMultimemCopy",
     source=_BC,
-    name_mangler=_reduce_copy_name_mangler,
+    name_mangler=_dtype_name_mangler,
 )
 def _nccl_ir_multimem_copy(
     coop: _NcclIrCoopPtr,
@@ -907,7 +912,7 @@ def _nccl_ir_multimem_copy(
 @cute.extern(
     name="ncclIrLsaReduceSumCopy",
     source=_BC,
-    name_mangler=_reduce_copy_name_mangler,
+    name_mangler=_dtype_name_mangler,
 )
 def _nccl_ir_lsa_reduce_sum_copy(
     coop: _NcclIrCoopPtr,
@@ -924,7 +929,7 @@ def _nccl_ir_lsa_reduce_sum_copy(
 @cute.extern(
     name="ncclIrMultimemReduceSumCopy",
     source=_BC,
-    name_mangler=_reduce_copy_name_mangler,
+    name_mangler=_dtype_name_mangler,
 )
 def _nccl_ir_multimem_reduce_sum_copy(
     coop: _NcclIrCoopPtr,
@@ -938,7 +943,7 @@ def _nccl_ir_multimem_reduce_sum_copy(
 @cute.extern(
     name="ncclIrLocalReduceSumCopy",
     source=_BC,
-    name_mangler=_reduce_copy_name_mangler,
+    name_mangler=_dtype_name_mangler,
 )
 def _nccl_ir_local_reduce_sum_copy(
     coop: _NcclIrCoopPtr,
@@ -994,15 +999,24 @@ def _nccl_ir_gin_put(
 ) -> None: ...
 
 
-@cute.extern(name="ncclIrGinPutValue", source=_BC)
+_GinPutValueDTypes = TypeVar(
+    "_GinPutValueDTypes",
+    *_IR_ALL_DTYPES,
+)
+
+
+@cute.extern(
+    name="ncclIrGinPutValue",
+    source=_BC,
+    name_mangler=_dtype_name_mangler,
+)
 def _nccl_ir_gin_put_value(
     gin: _NcclIrGinPtr,
     team: _NcclTeamPtr,
     peer: cutlass.Int32,
     dst_win: _NcclWindowT,
     dst_offset: _SizeT,
-    value: cutlass.Uint64,
-    size: _SizeT,
+    value: _GinPutValueDTypes,
     signal_type: _NcclGinSignalType,  # indexed, VA, or none
     signal_win: _NcclWindowT,
     signal_offset: _SizeT,
@@ -1016,6 +1030,7 @@ def _nccl_ir_gin_put_value(
     given_release: _CudaThreadScope,
     required_release: _CudaThreadScope,
     opt_flags: cutlass.Uint32,
+    dtype: cutlass.Constexpr[_GinPutValueDTypes],
 ) -> None: ...
 
 

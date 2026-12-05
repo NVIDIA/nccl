@@ -12,7 +12,7 @@ internally to translate user specifications into the concrete forms NCCL
 expects.
 """
 
-from __future__ import annotations
+from typing import Self
 
 from cuda.core import Device, Event, Stream
 
@@ -31,7 +31,7 @@ class CudaDeviceContext:
         self._device = device
         self._old_device = Device()
 
-    def __enter__(self):
+    def __enter__(self) -> Self:
         if self._device.device_id != self._old_device.device_id:
             self._device.set_current()
         return self

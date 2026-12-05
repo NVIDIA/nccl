@@ -21,7 +21,7 @@
 // ncclSymk[Foo]: Specialized symmetric kernels and shared dispatch machinery
 // ncclGenk[Foo]: General Ring/Tree kernels built on the device API
 
-#define NCCL_SYM_KERNEL_CELL_SIZE 1024 // no less than 16 bytes minimal cell size
+#include "sym_partition.h"
 
 constexpr int ncclSymkMaxBlocks = 64;
 constexpr int ncclSymkMaxThreads = 512;
@@ -38,24 +38,39 @@ constexpr int ncclGenkTreeParts = 2;
 constexpr int ncclGenkTreeFifoSlices = ncclFlowFifoSlots;
 constexpr int ncclGenkTreeConnectionsPerPart = 3;
 constexpr int ncclGenkRingConnections = 1;
-constexpr int ncclGenkTreeConnections = ncclGenkTreeParts * ncclGenkTreeConnectionsPerPart;
+// A complementary Tree pair shares two child entries and has one parent and one intra-node entry per tree.
+constexpr int ncclGenkTreeConnectionsPerPair = 2 + 2 * 2;
+static_assert(ncclGenkTreeConnectionsPerPair == ncclGenkTreeParts * ncclGenkTreeConnectionsPerPart);
 constexpr size_t ncclGenkTreeSimpleSliceBytes = 1 << 19;
-constexpr size_t ncclGenkTreeSimpleChannelSize =
-  ncclGenkTreeSimpleSliceBytes * ncclGenkTreeFifoSlices * ncclGenkTreeConnections;
+constexpr size_t ncclGenkTreeSimplePairSize =
+  ncclGenkTreeSimpleSliceBytes * ncclGenkTreeFifoSlices * ncclGenkTreeConnectionsPerPair;
 constexpr size_t ncclGenkRingLLChunkPayloadBytes = NCCL_LL_LINES_PER_THREAD * ncclSymkMaxThreads * sizeof(uint64_t);
 constexpr size_t ncclGenkTreeLLChunkPayloadBytes = ncclGenkRingLLChunkPayloadBytes;
 constexpr size_t ncclGenkRingLLChannelWireBytes =
   NCCL_LL_LINES_PER_THREAD * ncclSymkMaxThreads * ncclFlowFifoSlots * sizeof(ncclLLFifoLine);
-constexpr size_t ncclGenkTreeLLChannelWireBytes =
-  NCCL_LL_LINES_PER_THREAD * ncclSymkMaxThreads * ncclFlowFifoSlots * ncclGenkTreeConnections * sizeof(ncclLLFifoLine);
+constexpr size_t ncclGenkTreeLLPairWireBytes = NCCL_LL_LINES_PER_THREAD * ncclSymkMaxThreads * ncclFlowFifoSlots *
+                                               ncclGenkTreeConnectionsPerPair * sizeof(ncclLLFifoLine);
 // Ring and Tree use the same LL128 wire slot size.
 constexpr size_t ncclGenkLL128SlotSize = 256 << 10;
 constexpr size_t ncclGenkRingLL128ChunkPayloadBytes =
   ncclGenkLL128SlotSize * NCCL_LL128_DATAELEMS / NCCL_LL128_LINEELEMS;
 constexpr size_t ncclGenkTreeLL128ChunkPayloadBytes = ncclGenkRingLL128ChunkPayloadBytes;
 constexpr size_t ncclGenkRingLL128ChannelWireBytes = ncclGenkLL128SlotSize * ncclFlowFifoSlots;
-constexpr size_t ncclGenkTreeLL128ChannelWireBytes =
-  ncclGenkLL128SlotSize * ncclFlowFifoSlots * ncclGenkTreeConnections;
+constexpr size_t ncclGenkTreeLL128PairWireBytes =
+  ncclGenkLL128SlotSize * ncclFlowFifoSlots * ncclGenkTreeConnectionsPerPair;
+
+// Tree topology channels are arranged as search channels for tree 0, followed by their partners in tree 1.
+// copyChannels may repeat that sequence; incomplete final sequences simply have unpaired entries.
+constexpr __host__ __device__ int ncclGenkTreePairChannel(int channelId, int nTreeChannels, int nTreeSearchChannels) {
+  return channelId / nTreeChannels * nTreeSearchChannels + (channelId % nTreeChannels) % nTreeSearchChannels;
+}
+
+constexpr __host__ __device__ int ncclGenkTreePairCount(int nChannels, int nTreeChannels, int nTreeSearchChannels) {
+  if (nTreeChannels == 0) return 0;
+  int const remainder = nChannels % nTreeChannels;
+  return nChannels / nTreeChannels * nTreeSearchChannels +
+         (remainder < nTreeSearchChannels ? remainder : nTreeSearchChannels);
+}
 // General kernels use a dedicated device communicator whose selected GIN backend matches this mask.
 constexpr unsigned ncclGenkGinBackendMask = 1u << (unsigned)NCCL_NET_DEVICE_GIN_PROXY;
 
@@ -291,9 +306,25 @@ enum ncclSymkKernelId {
 
   // Append new kernels so existing tuning IDs remain stable.
   ncclSymkKernelId_AlltoAll_LL,
+  ncclSymkKernelId_AllGather_RailA2A_Cft,
+  ncclSymkKernelId_AlltoAll_RailDirect_Cft_Simple,
+  ncclSymkKernelId_AlltoAll_Flat_Cft_Simple,
 
   ncclSymkKernelId_Count
 };
+
+// The CFT AlltoAll kernels move data with CFT, in the NVLink domain (the CFT team: the ranks that CFT reaches without the
+// network). Flat: the CFT team is the whole communicator, so no network. RailDirect: the communicator is several NVLink
+// domains, NVLink inside each domain and GIN over the rail between them, so neither needs full NIC connectivity.
+
+constexpr size_t ncclSymkA2ANvlWorkPerCtaBytes = 512 << 10;
+// Default for NCCL_SYM_A2A_GIN_CHUNK_SIZE: the largest GIN message sent to one peer.
+constexpr size_t ncclSymkA2AGinDefaultChunkBytes = 256 << 10;
+
+// Shared memory of the CFT AlltoAll kernels (dynamic): one issuing thread per CTA splits it in G slots, one chunk per peer (G =
+// NCCL_SYM_A2A_PEERS_PER_ISSUE, by default the largest power of two of peers whose slices fit); the hierarchical path gives
+// each of its two stages half. The launch takes all the dynamic shared memory that the device allows.
+constexpr uint32_t ncclSymkA2AMaxPeersPerIssue = 64;
 
 using ncclSymkKernelMask = uint64_t;
 static_assert(ncclSymkKernelId_Count <= 8 * sizeof(ncclSymkKernelMask), "Symmetric kernel mask is too small");
@@ -308,7 +339,8 @@ constexpr char const* ncclSymKernelStr[] = {
   "AllReduce_Ring_Simple", "AllReduce_Tree_Simple", "AllGather_Ring_Simple", "ReduceScatter_Ring_Simple",
   "Broadcast_Ring_Simple", "Reduce_Ring_Simple", "AllReduce_Ring_LL", "AllReduce_Tree_LL", "AllGather_Ring_LL",
   "ReduceScatter_Ring_LL", "Broadcast_Ring_LL", "Reduce_Ring_LL", "AllReduce_Ring_LL128", "AllReduce_Tree_LL128",
-  "AllGather_Ring_LL128", "ReduceScatter_Ring_LL128", "Broadcast_Ring_LL128", "Reduce_Ring_LL128", "AlltoAll_LL"
+  "AllGather_Ring_LL128", "ReduceScatter_Ring_LL128", "Broadcast_Ring_LL128", "Reduce_Ring_LL128", "AlltoAll_LL",
+  "AllGather_RailA2A_Cft", "AlltoAll_RailDirect_Cft_Simple", "AlltoAll_Flat_Cft_Simple"
 };
 
 // Per-channel view of the finalized topology ring for this rank. index is this rank's position in the ring when rank
@@ -322,8 +354,8 @@ struct ncclGenkRing {
 };
 
 // Per-channel view of the finalized topology tree for this rank: at most one LSA child and two GIN children. All
-// peers are world ranks. Indices identify the fixed ncclFlowProcessor FIFO and state used at both ends of an edge.
-// A -1 entry is unused.
+// peers are world ranks. Indices identify each edge's child position; the kernel maps it to the owning rank's
+// Flow connection index. A -1 entry is unused.
 struct ncclGenkTree {
   int upLsa;
   int upGin;
@@ -339,13 +371,12 @@ struct ncclGenkDevComm {
   struct ncclDevComm devComm;
 #if !defined(NCCL_OS_WINDOWS)
   ncclGinSignal_t ginSignal0;
-  // GIN send staging is packed by active logical CTA channel: Ring buffers first, then Tree buffers.
-  // Each mask marks channels with a staging buffer.
+  // GIN send staging is packed by active Ring channel and Tree pair, in that order.
   ncclDevResourceHandle ginFlowBuffer;
   uint64_t ringGinChannelMask;
-  uint64_t treeGinChannelMask;
+  uint64_t treeGinPairMask;
   static_assert(ncclSymkMaxBlocks <= sizeof(ringGinChannelMask) * 8);
-  static_assert(ncclSymkMaxBlocks <= sizeof(treeGinChannelMask) * 8);
+  static_assert(ncclSymkMaxBlocks <= sizeof(treeGinPairMask) * 8);
 #endif
   // Resources in devComm's window.
   ncclDevResourceHandle ringBuffer;
@@ -360,7 +391,7 @@ struct ncclGenkDevComm {
   struct ncclDevProfiler* workStarted;
   struct ncclDevProfiler* workCompleted;
   struct ncclDevProfilerPhases* workPhases;
-  int nResourceChannels; // Per-channel FIFOs, connection states, and signals allocated at initialization.
+  int nResourceChannels; // Ring resource channels; Tree resources are allocated per complementary pair.
   int nRingChannels; // Distinct ring topologies before copyChannels expansion.
   int nTreeChannels; // Distinct tree topologies before copyChannels expansion.
   int nTreeSearchChannels; // Tree channels before double-tree expansion.
@@ -378,6 +409,10 @@ struct ncclSymkDevComm {
   struct ncclGinSyncHandle ginSyncHandle;
   ncclDevResourceHandle rsGinAccumBuf;
   uint32_t rsGinAccumBytesPerBlock;
+  // NCCL_SYM_A2A_GIN_CHUNK_SIZE, see ncclSymkA2AGinChunkBytes. 0: no cap beyond half the rail GIN outbox (default 256 KiB).
+  uint32_t a2aGinChunkBytes;
+  // NCCL_SYM_A2A_PEERS_PER_ISSUE, see ncclSymkA2APeersPerIssue.
+  uint32_t a2aPeersPerIssue;
   // Profiler counters (host-pinned), indexed by channel id and per-channel entry.
   // workPhases holds per-phase timestamps published behind a fence.
   struct ncclDevProfiler* workStarted;
@@ -390,6 +425,10 @@ struct ncclSymkState {
   bool genkInitStarted;
   bool genkInitialized;
   bool hasLsaMultimem;
+  // The CFT AlltoAll kernels, resolved lazily by ncclSymkA2AResolveMode.
+  bool a2aModeResolved;
+  bool a2aModeValid;
+  bool a2aHierarchical;
   int maxGinInboxBlocks;
   int alltoAllLLMaxResidentCtas;
 #if !defined(NCCL_OS_WINDOWS)
@@ -415,7 +454,7 @@ struct alignas(16) ncclSymkDevWork {
   struct ncclWindow_vidmem *inputWin, *outputWin;
   size_t inputOff, outputOff; // these = origUserOffset + cbdPartOffset
   int rootRank;
-  uint64_t sChannelId:16, nChannels:16, padding:32;
+  uint64_t sChannelId:16, nChannels:16, chunkSizeBytes:32;
 };
 
 // Device-side profiling requested for a launch; KernelPhase implies KernelCh. Only the
@@ -493,11 +532,21 @@ ncclResult_t ncclGenkInitStart(struct ncclComm* comm, bool* needGenkDevComm);
 ncclResult_t ncclGenkInitEnd(struct ncclComm* comm);
 ncclResult_t ncclSymkFinalize(struct ncclComm* comm);
 
+// Returns true if a symmetric kernel can run the collective. If kernelMask is not null, it receives those kernels.
 bool ncclSymkAvailable(struct ncclComm* comm, ncclFunc_t coll, int /*ncclDevRedOp_t*/ red, ncclDataType_t ty,
-                       size_t nElts);
+                       size_t nElts, bool symAligned16B = true, bool symInputAligned16B = true,
+                       ncclSymkKernelMask* kernelMask = nullptr);
 bool ncclSymkAlltoAllLLForced(struct ncclComm* comm);
+// True when NCCL_SYM_KERNEL forces AlltoAll and leaves one of its symmetric kernels enabled.
+bool ncclSymkAlltoAllForced(struct ncclComm* comm);
+// Resolves the CFT AlltoAll kernels on this communicator: false when they cannot run here (no CFT, a CFT team that is not
+// whole LSA teams, or several NVLink domains without GIN). `hierarchical`: the CFT team is smaller than the communicator, so
+// the kernel is RailDirect (and needs GIN), else Flat.
+bool ncclSymkA2AResolveMode(struct ncclComm* comm, bool* hierarchical);
+// Both CFT AlltoAll kernel IDs.
+ncclSymkKernelMask ncclSymkA2ACftKernelMask();
 ncclSymkKernelMask ncclSymkMask(struct ncclComm* comm, ncclFunc_t coll, int /*ncclDevRedOp_t*/ red, ncclDataType_t ty,
-                                size_t nElts, bool symAligned16B = true);
+                                size_t nElts, bool symAligned16B = true, bool symInputAligned16B = true);
 
 ncclResult_t ncclSymkMakeDevWork(struct ncclComm* comm, struct ncclTaskColl* task, struct ncclSymkDevWork* outDevWork);
 bool ncclSymkTmaAvailable(struct ncclComm* comm);
@@ -512,6 +561,7 @@ extern void* ncclSymkKernelListProfile[/*ncclSymkKernelCount*/];
 extern int ncclSymkKernelRequirements[/*ncclSymkKernelCount*/];
 extern int ncclSymkKernelMaxDynamicSmem[/*ncclSymkKernelCount*/]; // initialized by ncclInitKernelsForDevice()
 extern int ncclSymkKernelMaxThreads[/*ncclSymkKernelCount*/]; // initialized by ncclInitKernelsForDevice()
+bool ncclSymkKernelAvailable(int kernelIndex, int cudaArch);
 int ncclSymkGetKernelIndex(ncclSymkKernelId kernelId, int /*ncclDevRedOp_t*/ red, ncclDataType_t ty);
 int ncclSymkKernelMaxWarps(ncclSymkKernelId kernelId, int /*ncclDevRedOp_t*/ red, ncclDataType_t ty);
 
@@ -531,14 +581,26 @@ ncclSymkKernelMask ncclSymkLLKernelMask();
 ncclSymkKernelMask ncclSymkDynamicSmemKernelMask();
 ncclSymkKernelMask ncclSymkTmaKernelMask();
 ncclSymkKernelMask ncclSymkGinKernelMask();
+ncclSymkKernelMask ncclSymkCftKernelMask();
 ncclSymkKernelMask ncclGenkKernelMask();
 ncclSymkKernelMask ncclSymkAGKernelMask();
 ncclSymkKernelMask ncclSymkARKernelMask();
 ncclSymkKernelMask ncclSymkRSKernelMask();
 ncclSymkKernelMask ncclSymkNonGenkKernelMask();
-size_t ncclSymkRsGinChunkBytes();
+size_t ncclSymkGinChunkBytes(ncclFunc_t func, bool* forced);
+// NCCL_SYM_A2A_GIN_CHUNK_SIZE for AlltoAll_RailDirect_Cft_Simple: the largest GIN message per rail peer. Default 256 KiB,
+// 0 = no cap.
+size_t ncclSymkA2AGinChunkBytes();
+// NCCL_SYM_A2A_PEERS_PER_ISSUE for the CFT AlltoAll kernels: the slots of the shared memory, i.e. the chunks (one per peer) that
+// are loaded and put together. 0 (default): chosen by the kernel for each call from the size of the slice of the CTA.
+uint32_t ncclSymkA2APeersPerIssue();
 
 constexpr int ncclSymkAllGather_RailRing_ChunkSize = 1 << 20;
+constexpr int ncclSymkAllGatherCftChunkBytes = 32 << 10;
+constexpr uint32_t ncclSymkAllGatherCftMBarrierMaxBytes = ((1u << 20) - 1) * 16;
+constexpr int ncclSymkAllGatherCftHierBufferCount = 4;
+constexpr int ncclSymkAllGatherCftHierSmemBytes = ncclSymkAllGatherCftHierBufferCount * ncclSymkAllGatherCftChunkBytes;
+constexpr size_t ncclSymkAllGatherCftCounterAlign = 256;
 
 constexpr int ncclSymkMinWarpsPerBlock = 4;
 constexpr int ncclSymkBytePerPack = 16;
@@ -569,10 +631,18 @@ constexpr int ncclSymkMultimemDeepBytePerChunk = ncclSymkGetBytesPerChunk(1, ncc
 constexpr int ncclSymkMcPerRankOffsetBytes = 32 * 1024 * 1024;
 static_assert(ncclSymkMcPerRankOffsetBytes % ncclSymkMultimemDeepBytePerChunk == 0);
 
+constexpr __host__ __device__ size_t ncclSymkMcStartOffset(unsigned rank, size_t bytes) {
+  unsigned phase = rank ^ ((rank >> 1) & 1);
+  return bytes == 0 ? 0 : size_t(phase) * ncclSymkMcPerRankOffsetBytes % bytes;
+}
+
 // Large-tile TMA deep loop (AllGather: 16 B relatively aligned, store side 256 B)
 constexpr int ncclSymkAlign256BDeepUnrollPacks = 16;
 constexpr int ncclSymkAlign256BDeepBytePerChunk =
   ncclSymkGetBytesPerChunk(ncclSymkMinWarpsPerBlock, ncclSymkAlign256BDeepUnrollPacks);
 
 int64_t ncclParamSymGenkEnable();
+// GenK kernels enabled for this communicator: those listed in NCCL_SYM_GENK_KERNELS_ENABLE, or the defaults.
+// TODO: Remove when GenK kernels are enabled by hardware support alone.
+ncclSymkKernelMask ncclGenkEnabledMask(struct ncclComm* comm);
 #endif

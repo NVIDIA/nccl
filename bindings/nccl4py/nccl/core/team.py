@@ -5,8 +5,6 @@
 
 """NCCL team values and host-side team operations."""
 
-from __future__ import annotations
-
 from dataclasses import dataclass
 
 from nccl.bindings import nccl as _nccl_bindings

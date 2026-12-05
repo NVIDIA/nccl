@@ -34,7 +34,7 @@ int64_t ncclParamMaxCTAs();
 int64_t ncclParamNvlsChannels();
 int64_t ncclParamCGAClusterSize();
 
-static void postTuningSetChunkSteps(struct ncclTaskColl* task) {
+static void setChunkSteps(struct ncclTaskColl* task) {
   task->chunkSteps = ncclDefaultChunkStep(task->func);
   task->sliceSteps = ncclDefaultSliceStep(task->func);
 }
@@ -59,13 +59,11 @@ static ncclResult_t fillCollTaskFromRaw(struct ncclComm* comm, struct ncclTaskTu
   task->trafficBytes = task->count * elementSize * ncclFuncTrafficPerByte(task->func, comm->nRanks);
   task->opHost = raw->opHost;
   task->opDev = raw->opDev;
-  postTuningSetChunkSteps(task);
-  task->launchCompletionEvent = ncclCollConfigGetLaunchCompletionEvent(&raw->collConfig);
-  task->eActivationMask = ncclProfilerCurrentEventMask();
-  task->groupApiEventHandle = {};
-  task->collApiEventHandle = {};
+  setChunkSteps(task);
+  task->launchCompletionEvent = ncclCollConfigGetLaunchCompletionEvent(&tInfo->raw->collConfig);
+  ncclTaskCaptureProfilerCtx(task, tInfo->raw->profiler);
 
-  const ncclCollConfig_t* cfg = &raw->collConfig;
+  const ncclCollConfig_t* cfg = &tInfo->raw->collConfig;
   bool ctaPolicyEnvOverridden = ncclGetEnvCtaPolicy() != NCCL_CONFIG_UNDEF_INT;
   task->CTAPolicy = ncclCollConfigResolveCTAPolicy(cfg->CTAPolicy, comm->config.CTAPolicy, ctaPolicyEnvOverridden);
   task->aggIsolate = ncclCollConfigNeedAggIsolate(cfg) || task->CTAPolicy != comm->config.CTAPolicy;
@@ -81,21 +79,26 @@ static ncclResult_t fillCollTaskFromRaw(struct ncclComm* comm, struct ncclTaskTu
   NCCL_CONFIG_SET(task, nvlsCTAs, ncclParamNvlsChannels(), cfg->nvlsCTAs, comm->config.nvlsCTAs, 1, MAXCHANNELS);
   NCCL_CONFIG_SET(task, cgaClusterSize, ncclParamCGAClusterSize(), cfg->cgaClusterSize, comm->config.cgaClusterSize, 0,
                   NCCL_MAX_CGA_CLUSTER_SIZE);
-  NCCLCHECK(ncclCollConfigGetAlgMask(cfg, task->func, &task->algMask));
+  task->algMask = raw->algMask;
   task->forceAlgSelection = cfg->forceAlgSelection;
 
   return ncclSuccess;
 }
 
-static ncclResult_t postTuneSymFreeTuningInfoRaw(struct ncclComm* comm, struct ncclTaskTuningInfo* tInfo) {
+static ncclResult_t freeRaw(struct ncclComm* comm, struct ncclTaskTuningInfo* tInfo) {
   if (tInfo->raw != nullptr) {
+    // An AllGatherV owns the table of broadcasts it was merged from.
+    if (tInfo->raw->kind == ncclTaskKindAllGatherV) {
+      delete tInfo->raw->allGatherV.bcastTasks;
+      tInfo->raw->allGatherV.bcastTasks = nullptr;
+    }
     ncclMemoryPoolFree(&comm->memPool_ncclRawTask, tInfo->raw);
     tInfo->raw = nullptr;
   }
   return ncclSuccess;
 }
 
-static ncclResult_t postTuneP2pChannelBase(struct ncclComm* comm, int peer, bool isSendNotRecv, uint8_t* baseOut) {
+static ncclResult_t p2pChannelBase(struct ncclComm* comm, int peer, bool isSendNotRecv, uint8_t* baseOut) {
   int round = 0;
   while (peer != (isSendNotRecv ? comm->p2pSchedule[round].sendRank : comm->p2pSchedule[round].recvRank)) {
     round += 1;
@@ -104,8 +107,7 @@ static ncclResult_t postTuneP2pChannelBase(struct ncclComm* comm, int peer, bool
   return ncclSuccess;
 }
 
-static ncclResult_t postTuneP2pRecordPreconnect(struct ncclComm* comm, int peer, bool isSendNotRecv,
-                                                bool* needPreconnect) {
+static ncclResult_t recordP2pPreconnect(struct ncclComm* comm, int peer, bool isSendNotRecv, bool* needPreconnect) {
   struct ncclKernelPlanner* planner = &comm->planner;
   uint8_t base;
 
@@ -113,7 +115,7 @@ static ncclResult_t postTuneP2pRecordPreconnect(struct ncclComm* comm, int peer,
   if (comm->rank == peer) return ncclSuccess;
   if (isSendNotRecv ? planner->peers[peer].sendSeen : planner->peers[peer].recvSeen) return ncclSuccess;
 
-  NCCLCHECK(postTuneP2pChannelBase(comm, peer, isSendNotRecv, &base));
+  NCCLCHECK(p2pChannelBase(comm, peer, isSendNotRecv, &base));
 
   // Mark channels that need pre-connect. planner->peers[peer].send/recvSeen is
   // private to each comm, so we need to set it anyway.
@@ -161,19 +163,13 @@ static ncclResult_t fillP2pTaskFromRaw(struct ncclComm* comm, struct ncclTaskTun
   task->maxCTAs = raw->maxCTAs;
   task->collOpCount = raw->collOpCount;
   comm->planner.p2pCollNeedsIsolation |= task->maxCTAs < MAXCHANNELS;
-  if (task->collAPI == ncclFuncAlltoAll || task->collAPI == ncclFuncScatter || task->collAPI == ncclFuncGather) {
-    task->allowUB = false;
-  } else {
-    task->allowUB = true;
-  }
-  task->eActivationMask = ncclProfilerCurrentEventMask();
-  task->groupApiEventHandle = {};
-  task->p2pApiEventHandle = {};
+  task->allowUB = raw->allowUB;
+  ncclTaskCaptureProfilerCtx(task, tInfo->raw->profiler);
   return ncclSuccess;
 }
 
-static ncclResult_t postTuneP2pRegisterBuffer(struct ncclComm* comm, struct ncclTaskP2p* task, bool isSendNotRecv,
-                                              int protocol) {
+static ncclResult_t registerP2pBuffer(struct ncclComm* comm, struct ncclTaskP2p* task, bool isSendNotRecv,
+                                      int protocol) {
   constexpr int connIndex = 1;
   struct ncclKernelPlanner* planner = &comm->planner;
   int peer = task->root;
@@ -184,7 +180,7 @@ static ncclResult_t postTuneP2pRegisterBuffer(struct ncclComm* comm, struct nccl
   if (protocol != NCCL_PROTO_SIMPLE) return ncclSuccess;
   if (!task->allowUB || task->bytes == 0 || task->buff == nullptr || peer == comm->rank) return ncclSuccess;
 
-  NCCLCHECK(postTuneP2pChannelBase(comm, peer, isSendNotRecv, &base));
+  NCCLCHECK(p2pChannelBase(comm, peer, isSendNotRecv, &base));
 
   int channelId = ncclP2pChannelForPart(comm->p2pnChannels, base, 0);
   struct ncclChannelPeer** channelPeers = comm->channels[channelId].peers;
@@ -217,7 +213,7 @@ static ncclResult_t postTuneP2pRegisterBuffer(struct ncclComm* comm, struct nccl
   return ncclSuccess;
 }
 
-static ncclResult_t postTuneTasksDebug(struct ncclComm* comm) {
+static ncclResult_t debugTasks(struct ncclComm* comm) {
   while (!ncclIntruQueueEmpty(&comm->argsInfoQueue)) {
     struct ncclArgsInfo* argsInfo = ncclIntruQueueDequeue(&comm->argsInfoQueue);
     ncclResult_t ret = ncclArgsGlobalCheck(argsInfo);
@@ -227,315 +223,23 @@ static ncclResult_t postTuneTasksDebug(struct ncclComm* comm) {
   return ncclSuccess;
 }
 
-static ncclResult_t postTuneSymTasksLazyInit(
-  struct ncclComm* comm, struct ncclIntruQueue<struct ncclTaskTuningInfo, &ncclTaskTuningInfo::next>* symTaskQueue) {
+static ncclResult_t initSym(struct ncclComm* comm,
+                            struct ncclIntruQueue<struct ncclTaskTuningInfo, &ncclTaskTuningInfo::next>* symTaskQueue) {
   if (ncclIntruQueueEmpty(symTaskQueue)) return ncclSuccess;
   return ncclSymkInitOnce(comm);
 }
 
-static ncclResult_t postTuneRmaFreeTuningInfoRaw(struct ncclComm* comm, struct ncclTaskTuningInfo* tInfo) {
-  if (tInfo->raw != nullptr) {
-    ncclMemoryPoolFree(&comm->memPool_ncclRawTask, tInfo->raw);
-    tInfo->raw = nullptr;
-  }
-  return ncclSuccess;
-}
-
-static ncclResult_t postTuneRmaTaskAppend(struct ncclComm* comm, const struct ncclRawTaskRma* raw) {
-  struct ncclKernelPlanner* planner = &comm->planner;
-
-  ncclFunc_t func = raw->func;
-  void const* srcBuff = nullptr;
-  size_t count = 0;
-  ncclDataType_t datatype = ncclInt8;
-  int peer = 0;
-  ncclWindow_t peerWin = nullptr;
-  size_t peerWinOffset = 0;
-  int sigIdx = 0;
-  int ctx = 0;
-  unsigned int flags = 0;
-  int nDesc = 0;
-  const ncclWaitSignalDesc_t* signalDescs = nullptr;
-
-  switch (func) {
-  case ncclFuncPutSignal:
-    srcBuff = raw->rmaOp.putSignal.localbuff;
-    count = raw->rmaOp.putSignal.count;
-    datatype = raw->rmaOp.putSignal.datatype;
-    peer = raw->rmaOp.putSignal.peer;
-    peerWin = raw->rmaOp.putSignal.peerWin;
-    peerWinOffset = raw->rmaOp.putSignal.peerWinOffset;
-    sigIdx = raw->rmaOp.putSignal.sigIdx;
-    ctx = raw->rmaOp.putSignal.ctx;
-    flags = raw->rmaOp.putSignal.flags;
-    break;
-  case ncclFuncSignal:
-    peer = raw->rmaOp.signal.peer;
-    sigIdx = raw->rmaOp.signal.sigIdx;
-    ctx = raw->rmaOp.signal.ctx;
-    flags = raw->rmaOp.signal.flags;
-    break;
-  case ncclFuncWaitSignal:
-    datatype = ncclInt32;
-    nDesc = raw->rmaOp.waitSignal.nDesc;
-    signalDescs = raw->rmaOp.waitSignal.signalDescs;
-    break;
-  default:
-    return ncclInternalError;
-  }
-
-  if (!comm->hostRmaSupport) {
-    WARN("One sided RMA: host RMA is not supported in this communicator.");
-    return ncclInvalidArgument;
-  }
-
-  int driverVersion;
-  NCCLCHECK(ncclCudaDriverVersion(&driverVersion));
-  if (driverVersion < 12050) {
-    WARN("One-sided RMA requires CUDA driver 12.5 or later (found %d.%d).", driverVersion / 1000,
-         (driverVersion % 1000) / 10);
-    return ncclInvalidUsage;
-  }
-
-  // Check if signal index is valid
-  if (sigIdx < 0 || sigIdx >= comm->config.numRmaSig) {
-    WARN("Signal index %d is invalid (must be in [0, %d))", sigIdx, comm->config.numRmaSig);
-    return ncclInvalidArgument;
-  }
-
-  // Check if flags is valid
-  if (flags != 0) {
-    WARN("Flags %u is invalid (must be 0)", flags);
-    return ncclInvalidArgument;
-  }
-
-  // ncclSignal / ncclWaitSignal take no window, so they cannot trigger the collective RMA init that
-  // runs at the first window registration. Initializing here for a subset of ranks would deadlock,
-  // so instead require the user to register a symmetric window first or opt into eager init.
-  if ((func == ncclFuncSignal || func == ncclFuncWaitSignal) && !ncclRmaInitialized(comm)) {
-    WARN("ncclSignal/ncclWaitSignal called before RMA is initialized. Register a symmetric window "
-         "first, or set NCCL_RMA_EAGER_INIT=1 to initialize RMA at communicator creation.");
-    return ncclInvalidUsage;
-  }
-
-  // Initialize window pointers - only needed for Put and Signal
-  struct ncclDevrWindow* peerWinHost = NULL;
-  struct ncclDevrWindow* srcWinHost = NULL;
-  size_t srcWinOffset = 0;
-
-  if (func == ncclFuncPutSignal) {
-    // Validate peer window with detailed debugging
-    if (peerWin == NULL) {
-      WARN("ncclPutSignal: peerWin is NULL");
-      return ncclInvalidArgument;
-    }
-
-    struct ncclWindow_vidmem* peerWinDevHost = NULL;
-    NCCLCHECK(ncclShadowPoolToHost(&comm->devrState.shadows, peerWin, &peerWinDevHost));
-    peerWinHost = (struct ncclDevrWindow*)peerWinDevHost->winHost;
-
-    // Validate source buffer and window
-    if (srcBuff == NULL) {
-      WARN("ncclPutSignal: srcBuff is NULL");
-      return ncclInvalidArgument;
-    }
-    NCCLCHECK(ncclDevrFindWindow(comm, srcBuff, &srcWinHost));
-    if (srcWinHost == NULL || !(srcWinHost->winFlags & NCCL_WIN_COLL_SYMMETRIC)) {
-      WARN("ncclPutSignal: srcWinHost is not in a valid symmetric window");
-      return ncclInvalidArgument;
-    }
-    srcWinOffset = (char*)srcBuff - (char*)srcWinHost->userPtr;
-
-    bool isMultiSegment = ncclDevrWindowIsMultiSegment(srcWinHost) || ncclDevrWindowIsMultiSegment(peerWinHost);
-    bool hasSysmemSegment = ncclDevrWindowHasSysmemSegment(srcWinHost) || ncclDevrWindowHasSysmemSegment(peerWinHost);
-
-    if (isMultiSegment) {
-      WARN("ncclPutSignal currently does not support VAs backed by multiple physical cuMem segments");
-      return ncclInvalidArgument;
-    }
-    if (hasSysmemSegment) {
-      WARN("ncclPutSignal currently does not support VAs with host-backed cuMem segments");
-      return ncclInvalidArgument;
-    }
-  } else if (func == ncclFuncWaitSignal) {
-    // Check if signalDescs is valid
-    if (signalDescs == NULL || nDesc == 0) {
-      WARN("ncclWaitSignal: invalid arguments");
-      return ncclInvalidArgument;
-    }
-    // Validate each descriptor
-    for (int i = 0; i < nDesc; i++) {
-      if (signalDescs[i].opCnt <= 0) {
-        WARN("ncclWaitSignal: descriptor %d has invalid opCnt %d", i, signalDescs[i].opCnt);
-        return ncclInvalidArgument;
-      }
-      if (signalDescs[i].sigIdx < 0 || signalDescs[i].sigIdx >= comm->config.numRmaSig) {
-        WARN("ncclWaitSignal: descriptor %d has invalid sigIdx %d (must be in [0, %d))", i, signalDescs[i].sigIdx,
-             comm->config.numRmaSig);
-        return ncclInvalidArgument;
-      }
-    }
-  }
-
-  // Handle WaitSignal separately
-  if (func == ncclFuncWaitSignal) {
-    // A single ncclWaitSignal may span multiple contexts (ctx is per-descriptor).
-    // Group descriptors by ctx and emit one task per distinct ctx, filed into that
-    // ctx's queue. numRmaCtx is small, so a numRmaCtx x nDesc scan is fine; every
-    // descriptor ctx is already validated to be in [0, numRmaCtx) above.
-    for (int c = 0; c < comm->config.numRmaCtx; c++) {
-      // Count descriptors targeting context c.
-      int nForCtx = 0;
-      for (int i = 0; i < nDesc; i++) {
-        if (signalDescs[i].ctx == c) nForCtx++;
-      }
-      if (nForCtx == 0) continue;
-
-      struct ncclTaskRma* t = ncclMemoryPoolAlloc<struct ncclTaskRma>(&comm->memPool_ncclTaskRma, &comm->memPermanent);
-
-      t->func = ncclFuncWaitSignal;
-      t->ctx = c;
-      t->count = 0;
-      t->bytes = 0;
-      t->srcBuff = NULL;
-      t->srcWinOffset = 0;
-      t->srcWinHost = NULL;
-      t->peer = 0;
-      t->peerWinOffset = 0;
-      t->peerWinHost = NULL;
-      t->signalMode = NCCL_SIGNAL;
-      t->signalIdx = 0;
-
-      // Convert the descriptors targeting ctx c into peers, nsignals and signalIdxs arrays.
-      t->npeers = nForCtx;
-      t->peers = ncclMemoryStackAlloc<int>(&comm->memScoped, nForCtx);
-      t->nsignals = ncclMemoryStackAlloc<int>(&comm->memScoped, nForCtx);
-      t->signalIdxs = ncclMemoryStackAlloc<int>(&comm->memScoped, nForCtx);
-
-      int k = 0;
-      for (int i = 0; i < nDesc; i++) {
-        if (signalDescs[i].ctx != c) continue;
-        t->peers[k] = signalDescs[i].peer;
-        t->nsignals[k] = signalDescs[i].opCnt;
-        t->signalIdxs[k] = signalDescs[i].sigIdx;
-        k++;
-      }
-
-      t->eActivationMask = ncclProfilerCurrentEventMask();
-      planner->nTasksRma++;
-      ncclIntruQueueEnqueue(&planner->rmaTaskQueues[t->ctx], t);
-    }
-
-  } else if (func == ncclFuncPutSignal || func == ncclFuncSignal) {
-    // Calculate total bytes for the operation
-    size_t totalBytes = count * ncclTypeSize(datatype);
-
-    // Define 1GB chunk size for splitting large put operations
-    const size_t chunkSize = 1ULL << 30; // 1GB = 1073741824 bytes
-
-    // Determine if we need to split the operation
-    int numChunks = 1;
-    if (func == ncclFuncPutSignal && totalBytes > chunkSize) {
-      numChunks = (totalBytes + chunkSize - 1) / chunkSize;
-    }
-
-    // Create tasks for each chunk
-    for (int chunkIdx = 0; chunkIdx < numChunks; chunkIdx++) {
-      struct ncclTaskRma* t = ncclMemoryPoolAlloc<struct ncclTaskRma>(&comm->memPool_ncclTaskRma, &comm->memPermanent);
-
-      // Calculate chunk-specific size and offsets
-      size_t chunkBytes = (chunkIdx == numChunks - 1) ? (totalBytes - chunkIdx * chunkSize) : chunkSize;
-
-      size_t chunkOffset = chunkIdx * chunkSize;
-
-      t->func = func;
-      t->srcBuff = (const char*)srcBuff + chunkOffset;
-      t->srcWinOffset = srcWinOffset + chunkOffset;
-      t->srcWinHost = srcWinHost;
-      t->count = chunkBytes / ncclTypeSize(datatype);
-      t->datatype = datatype;
-      t->bytes = chunkBytes;
-      t->ctx = ctx;
-      t->signalIdx = sigIdx;
-      t->peer = peer;
-      t->peerWinOffset = peerWinOffset + chunkOffset;
-      t->peerWinHost = peerWinHost;
-
-      // Signal handling: only the last chunk gets the signal
-      bool isLastChunk = (chunkIdx == numChunks - 1);
-      if (isLastChunk) {
-        t->signalMode = NCCL_SIGNAL;
-      } else {
-        // Earlier chunks: no signal
-        t->signalMode = NCCL_SIGNAL_NONE;
-      }
-      t->peers = NULL;
-      t->nsignals = NULL;
-      t->signalIdxs = NULL;
-      t->npeers = 0;
-
-      t->eActivationMask = ncclProfilerCurrentEventMask();
-
-      planner->nTasksRma++;
-      // Enqueue the task into the appropriate context queue
-      ncclIntruQueueEnqueue(&planner->rmaTaskQueues[t->ctx], t);
-    }
-  }
-
-  return ncclSuccess;
-}
-
-static ncclResult_t postTuneRmaTasks(
-  struct ncclComm* comm, struct ncclIntruQueue<struct ncclTaskTuningInfo, &ncclTaskTuningInfo::next>* rmaTaskQueue) {
-  while (!ncclIntruQueueEmpty(rmaTaskQueue)) {
-    struct ncclTaskTuningInfo* tInfo = ncclIntruQueueDequeue(rmaTaskQueue);
-    NCCLCHECK(postTuneRmaTaskAppend(comm, &tInfo->raw->rma));
-    NCCLCHECK(postTuneRmaFreeTuningInfoRaw(comm, tInfo));
-  }
-  return ncclSuccess;
-}
-
-static ncclResult_t postTuneCeTasksLazyInit(
-  struct ncclComm* comm, struct ncclIntruQueue<struct ncclTaskTuningInfo, &ncclTaskTuningInfo::next>* ceTaskQueue) {
+static ncclResult_t initCe(struct ncclComm* comm,
+                           struct ncclIntruQueue<struct ncclTaskTuningInfo, &ncclTaskTuningInfo::next>* ceTaskQueue) {
   if (ncclIntruQueueEmpty(ceTaskQueue)) return ncclSuccess;
   if (comm->ceColl.initialized) return ncclSuccess;
   return ncclCeInit(comm);
 }
 
-static ncclResult_t postTuneSymTasks(
+static ncclResult_t preSchedSymTasks(
   struct ncclComm* comm, struct ncclIntruQueue<struct ncclTaskTuningInfo, &ncclTaskTuningInfo::next>* symTaskQueue) {
-  struct ncclKernelPlanner* planner = &comm->planner;
-
-  NCCLCHECK(postTuneSymTasksLazyInit(comm, symTaskQueue));
-  NCCLCHECK(postTuneTasksDebug(comm));
-  if (ncclIntruQueueEmpty(symTaskQueue)) return ncclSuccess;
-
-  while (!ncclIntruQueueEmpty(symTaskQueue)) {
-    struct ncclTaskTuningInfo* tInfo = ncclIntruQueueDequeue(symTaskQueue);
-    struct ncclTaskColl* task =
-      ncclMemoryPoolAlloc<struct ncclTaskColl>(&comm->memPool_ncclTaskColl, &comm->memPermanent);
-
-    NCCLCHECK(fillCollTaskFromRaw(comm, tInfo, task));
-    if (!tInfo->tuningOut.valid) return ncclInternalError;
-    if (tInfo->tuningOut.symKernelId < 0 || tInfo->tuningOut.symKernelId >= ncclSymkKernelId_Count) {
-      return ncclInternalError;
-    }
-
-    NCCLCHECK(ncclDevrFindWindow(comm, task->sendbuff, &task->sendWin));
-    NCCLCHECK(ncclDevrFindWindow(comm, task->recvbuff, &task->recvWin));
-    NCCLCHECK(ncclGetSymRegType(task->sendWin, task->recvWin, &task->winRegType));
-
-    task->devFuncId = (uint32_t)tInfo->tuningOut.symKernelId;
-    task->nMaxChannels = tInfo->tuningOut.nChannels;
-    task->nWarps = tInfo->tuningOut.nWarps;
-    task->minChunkPayloadBytes = tInfo->tuningOut.minChunkPayloadBytes;
-    task->isSymLast = 1;
-    convertSymTaskDevOp(comm, task);
-
-    ncclIntruQueueEnqueue(&planner->collSymTaskQueue, task);
-    NCCLCHECK(postTuneSymFreeTuningInfoRaw(comm, tInfo));
-  }
-
+  NCCLCHECK(initSym(comm, symTaskQueue));
+  NCCLCHECK(debugTasks(comm));
   return ncclSuccess;
 }
 
@@ -572,9 +276,8 @@ static ncclResult_t applyTuningToCollTask(struct ncclComm* comm, struct ncclTask
   return ncclSuccess;
 }
 
-static ncclResult_t postTuneLegacyRegisterCollBuffers(struct ncclComm* comm, struct ncclTaskColl* task,
-                                                      void* regBufSend[NCCL_MAX_LOCAL_RANKS],
-                                                      void* regBufRecv[NCCL_MAX_LOCAL_RANKS], bool* regNeedConnect) {
+static ncclResult_t registerCollBuffers(struct ncclComm* comm, struct ncclTaskColl* task, void** regBufSend,
+                                        void** regBufRecv, bool* regNeedConnect) {
   struct ncclKernelPlanner* planner = &comm->planner;
 
   *regNeedConnect = true;
@@ -582,10 +285,8 @@ static ncclResult_t postTuneLegacyRegisterCollBuffers(struct ncclComm* comm, str
   return ncclSuccess;
 }
 
-static ncclResult_t postTuneLegacyRegisterNvlsCollBuffers(struct ncclComm* comm, struct ncclTaskColl* task,
-                                                          void* regBufSend[NCCL_MAX_LOCAL_RANKS],
-                                                          void* regBufRecv[NCCL_MAX_LOCAL_RANKS],
-                                                          bool* regNeedConnect) {
+static ncclResult_t registerNvlsCollBuffers(struct ncclComm* comm, struct ncclTaskColl* task, void** regBufSend,
+                                            void** regBufRecv, bool* regNeedConnect) {
   struct ncclKernelPlanner* planner = &comm->planner;
 
   *regNeedConnect = true;
@@ -594,10 +295,9 @@ static ncclResult_t postTuneLegacyRegisterNvlsCollBuffers(struct ncclComm* comm,
   return ncclSuccess;
 }
 
-static ncclResult_t postTuneLegacyEnqueueCollWork(
-  struct ncclComm* comm, struct ncclKernelPlanner* planner, struct ncclTaskColl* task,
-  void* regBufSend[NCCL_MAX_LOCAL_RANKS], void* regBufRecv[NCCL_MAX_LOCAL_RANKS],
-  struct ncclIntruQueue<struct ncclWorkList, &ncclWorkList::next>* workQueue) {
+static ncclResult_t enqueueCollWork(struct ncclComm* comm, struct ncclKernelPlanner* planner, struct ncclTaskColl* task,
+                                    void* regBufSend, void* regBufRecv,
+                                    struct ncclIntruQueue<struct ncclWorkList, &ncclWorkList::next>* workQueue) {
   struct ncclDevWorkColl devWork = {};
   struct ncclWorkList* workNode = nullptr;
 
@@ -623,8 +323,8 @@ static ncclResult_t postTuneLegacyEnqueueCollWork(
   if (task->regBufType & NCCL_NVLS_REG_BUFFER) {
     struct ncclDevWorkCollReg workReg = {};
     workReg.coll = devWork;
-    workReg.dnInputs[0] = regBufSend[0];
-    workReg.dnOutputs[0] = regBufRecv[0];
+    workReg.dnInputs[0] = regBufSend;
+    workReg.dnOutputs[0] = regBufRecv;
     workNode = ncclMemoryStackAllocInlineArray<ncclWorkList, ncclDevWorkCollReg>(&comm->memScoped, 1);
     workNode->workType = ncclDevWorkTypeCollReg;
     workNode->size = sizeof(struct ncclDevWorkCollReg);
@@ -640,8 +340,8 @@ static ncclResult_t postTuneLegacyEnqueueCollWork(
   return ncclSuccess;
 }
 
-static ncclResult_t postTuneLegacyRecordAlgoNeedConnect(struct ncclComm* comm, int algorithm, bool regNeedConnect,
-                                                        bool* algoNeedConnect, bool* needConnect) {
+static ncclResult_t recordAlgoNeedConnect(struct ncclComm* comm, int algorithm, bool regNeedConnect,
+                                          bool* algoNeedConnect, bool* needConnect) {
   if (!comm->runtimeConn || comm->initAlgoChannels[algorithm]) return ncclSuccess;
 
   if (algorithm == NCCL_ALGO_NVLS_TREE && comm->initAlgoChannels[NCCL_ALGO_NVLS] == false && regNeedConnect == true) {
@@ -656,11 +356,135 @@ static ncclResult_t postTuneLegacyRecordAlgoNeedConnect(struct ncclComm* comm, i
   return ncclSuccess;
 }
 
-static ncclResult_t postTuneLegacyTasks(
+// Builds the task of a collective that falls back to the legacy symmetric scheduler, which
+// launches planner->collSymTaskQueue and finishes the genk initialization started here.
+static ncclResult_t preSchedLegacySymTask(struct ncclComm* comm, struct ncclTaskTuningInfo* tInfo,
+                                          struct ncclIntruQueue<struct ncclTaskColl, &ncclTaskColl::next>* symTasks) {
+  struct ncclTaskColl* task =
+    ncclMemoryPoolAlloc<struct ncclTaskColl>(&comm->memPool_ncclTaskColl, &comm->memPermanent);
+  ncclSymkKernelMask kernelBit = 1ull << tInfo->tuningOut.symKernelId;
+
+  NCCLCHECK(fillCollTaskFromRaw(comm, tInfo, task));
+  NCCLCHECK(ncclDevrFindWindow(comm, task->sendbuff, &task->sendWin));
+  NCCLCHECK(ncclDevrFindWindow(comm, task->recvbuff, &task->recvWin));
+  NCCLCHECK(ncclGetSymRegType(task->sendWin, task->recvWin, &task->winRegType));
+  if (kernelBit & ncclGenkKernelMask()) {
+    NCCLCHECK(ncclGenkInitStart(comm, /*needGenkDevComm=*/nullptr));
+  } else if ((kernelBit & ncclSymkLLKernelMask()) && task->winRegType == ncclSymSendNonregRecvNonreg) {
+    // LL kernels need the symmetric device communicator even without registered windows.
+    NCCLCHECK(ncclSymkInitOnce(comm));
+  }
+  task->devFuncId = (uint32_t)tInfo->tuningOut.symKernelId;
+  task->nMaxChannels = tInfo->tuningOut.nChannels;
+  task->nWarps = tInfo->tuningOut.nWarps;
+  task->minChunkPayloadBytes = tInfo->tuningOut.minChunkPayloadBytes;
+  task->chunkSizeBytes = tInfo->tuningOut.chunkSizeBytes;
+  convertSymTaskDevOp(comm, task);
+  ncclIntruQueueEnqueue(symTasks, task);
+  NCCLCHECK(freeRaw(comm, tInfo));
+  return ncclSuccess;
+}
+
+// Moves tasks to symTaskQueue, the queue the legacy symmetric scheduler launches from, so that
+// GenK tasks that can share a launch are consecutive, and marks the last task of each launch.
+// A launch of several tasks gets one channel count and one thread count.
+static void fuseLegacySymTasks(struct ncclComm* comm,
+                               struct ncclIntruQueue<struct ncclTaskColl, &ncclTaskColl::next>* tasks,
+                               struct ncclIntruQueue<struct ncclTaskColl, &ncclTaskColl::next>* symTaskQueue) {
+  while (!ncclIntruQueueEmpty(tasks)) {
+    // The first remaining task starts a launch, and the tasks that can share it join it in order.
+    struct ncclTaskColl* head = ncclIntruQueueDequeue(tasks);
+    struct ncclIntruQueue<struct ncclTaskColl, &ncclTaskColl::next> launch;
+    struct ncclIntruQueue<struct ncclTaskColl, &ncclTaskColl::next> others;
+    int sumChannels = head->nMaxChannels;
+    int nWarps = head->nWarps;
+
+    ncclIntruQueueConstruct(&launch);
+    ncclIntruQueueConstruct(&others);
+    head->isSymLast = 0;
+    ncclIntruQueueEnqueue(&launch, head);
+    // Only GenK kernels take several tasks per launch; AlltoAll LL, the other kernel handed to the
+    // legacy symmetric scheduler, takes one. A task whose per-call configuration must not spread
+    // to other tasks keeps its own launch, as in the new symmetric scheduler.
+    if (((1ull << head->devFuncId) & ncclGenkKernelMask()) != 0 && !head->aggIsolate) {
+      while (!ncclIntruQueueEmpty(tasks)) {
+        // As in ncclMakeSymmetricTaskList, a launch is full when the arguments of one more task
+        // would not fit. The profiler's counters always count, so that ranks that differ in
+        // profiling end a launch at the same task.
+        if (ncclSymkDevWorkArgsSize<ncclGenkDevWorkArgs>(MAXCHANNELS, launch.nElems + 1, /*profiler=*/true) >
+            comm->workArgsBytes) {
+          break;
+        }
+        struct ncclTaskColl* task = ncclIntruQueueDequeue(tasks);
+        // The scheduler picks the kernel from the head task's kernel, reduction op and datatype.
+        if (!task->aggIsolate && task->devFuncId == head->devFuncId && task->opDev.op == head->opDev.op &&
+            task->datatype == head->datatype) {
+          // The launch records kernel phases only if its head task asked for them, so a task
+          // that joins it must not wait for them otherwise.
+          task->eActivationMask &= head->eActivationMask | ~ncclProfileKernelPhase;
+          task->isSymLast = 0;
+          ncclIntruQueueEnqueue(&launch, task);
+          sumChannels += task->nMaxChannels;
+          nWarps = std::max(nWarps, (int)task->nWarps);
+        } else {
+          ncclIntruQueueEnqueue(&others, task);
+        }
+      }
+      // The tasks passed over go back in front of the tasks not looked at.
+      ncclIntruQueueTransfer(&others, tasks);
+      ncclIntruQueueTransfer(tasks, &others);
+    }
+
+    if (launch.nElems > 1) {
+      // Each task was tuned alone. The launch gets the channels its tasks would use in separate
+      // launches, within the channels GenK has resources for (see ncclGenkInitDevComm), and the
+      // largest thread count, which every task of the same kernel can run with. Every task
+      // carries them, as the profiler reports each task's thread count.
+      int const nChannels = std::min(sumChannels, std::min(comm->nChannels, comm->config.maxCTAs));
+      for (struct ncclTaskColl* task = ncclIntruQueueHead(&launch); task != nullptr; task = task->next) {
+        task->nMaxChannels = nChannels;
+        task->nWarps = nWarps;
+      }
+    }
+    ncclIntruQueueTail(&launch)->isSymLast = 1;
+    ncclIntruQueueTransfer(symTaskQueue, &launch);
+  }
+}
+
+static ncclResult_t preSchedLegacyTasks(
   struct ncclComm* comm, struct ncclIntruQueue<struct ncclTaskTuningInfo, &ncclTaskTuningInfo::next>* legacyTaskQueue) {
   bool needConnect = false;
   bool algoNeedConnect[NCCL_NUM_ALGORITHMS];
   struct ncclKernelPlanner* planner = &comm->planner;
+  struct ncclIntruQueue<struct ncclTaskTuningInfo, &ncclTaskTuningInfo::next> remainTasks;
+  struct ncclIntruQueue<struct ncclTaskColl, &ncclTaskColl::next> symTasks;
+
+  // Symmetric fallback tasks leave the queue here, so the algorithm passes below only see
+  // general-algorithm tasks.
+  ncclIntruQueueConstruct(&remainTasks);
+  ncclIntruQueueConstruct(&symTasks);
+  while (!ncclIntruQueueEmpty(legacyTaskQueue)) {
+    struct ncclTaskTuningInfo* tInfo = ncclIntruQueueDequeue(legacyTaskQueue);
+    if (ncclTaskUsesLegacySymSched(tInfo)) {
+      NCCLCHECK(preSchedLegacySymTask(comm, tInfo, &symTasks));
+    } else {
+      ncclIntruQueueEnqueue(&remainTasks, tInfo);
+    }
+  }
+  ncclIntruQueueTransfer(legacyTaskQueue, &remainTasks);
+  fuseLegacySymTasks(comm, &symTasks, &planner->collSymTaskQueue);
+
+  // Buffer registration below gates graph registration on planner->persistent, so establish it
+  // here; the legacy launcher only sets it later in ncclLaunchPrepare.
+  planner->persistent = ncclCudaGraphValid(planner->capturingGraph);
+
+  // Bin tasks (and their work) by scheduling kind = 2*isCollnet + isNvls, then concatenate into
+  // the planner queues in ascending kind order. scheduleCollTasksToPlan restarts channel assignment
+  // on every kind change, so interleaved kinds (e.g. standard and collnet) would imbalance channels.
+  // Mirrors legacy ncclPrepareTasks (collBins[isCollnet][isNvls]). collTaskQueue and collWorkQueue
+  // are consumed in lockstep, so both are binned and concatenated identically.
+  struct ncclIntruQueue<struct ncclTaskColl, &ncclTaskColl::next> taskBins[4] = {};
+  struct ncclIntruQueue<struct ncclWorkList, &ncclWorkList::next> workBins[4] = {};
 
   memset(algoNeedConnect, 0, sizeof(algoNeedConnect));
 
@@ -668,21 +492,20 @@ static ncclResult_t postTuneLegacyTasks(
     if (tInfo->tuningOut.algo == NCCL_ALGO_NVLS || tInfo->tuningOut.algo == NCCL_ALGO_NVLS_TREE) {
       struct ncclTaskColl* task =
         ncclMemoryPoolAlloc<struct ncclTaskColl>(&comm->memPool_ncclTaskColl, &comm->memPermanent);
-      void* regBufSend[NCCL_MAX_LOCAL_RANKS];
-      void* regBufRecv[NCCL_MAX_LOCAL_RANKS];
+      void* regBufSend = nullptr;
+      void* regBufRecv = nullptr;
       bool regNeedConnect = true;
 
       NCCLCHECK(applyTuningToCollTask(comm, tInfo, task));
-      NCCLCHECK(postTuneLegacyRegisterNvlsCollBuffers(comm, task, regBufSend, regBufRecv, &regNeedConnect));
-      NCCLCHECK(postTuneLegacyRecordAlgoNeedConnect(comm, tInfo->tuningOut.algo, regNeedConnect, algoNeedConnect,
-                                                    &needConnect));
-      NCCLCHECK(postTuneLegacyEnqueueCollWork(comm, planner, task, regBufSend, regBufRecv, &planner->collWorkQueue));
+      NCCLCHECK(registerNvlsCollBuffers(comm, task, &regBufSend, &regBufRecv, &regNeedConnect));
+      NCCLCHECK(recordAlgoNeedConnect(comm, tInfo->tuningOut.algo, regNeedConnect, algoNeedConnect, &needConnect));
+      int kind = 2 * task->isCollnet + task->isNvls;
+      NCCLCHECK(enqueueCollWork(comm, planner, task, regBufSend, regBufRecv, &workBins[kind]));
       planner->nTasksColl += 1;
-      ncclIntruQueueEnqueue(&planner->collTaskQueue, task);
+      ncclIntruQueueEnqueue(&taskBins[kind], task);
     } else {
       bool regNeedConnect = true;
-      NCCLCHECK(postTuneLegacyRecordAlgoNeedConnect(comm, tInfo->tuningOut.algo, regNeedConnect, algoNeedConnect,
-                                                    &needConnect));
+      NCCLCHECK(recordAlgoNeedConnect(comm, tInfo->tuningOut.algo, regNeedConnect, algoNeedConnect, &needConnect));
     }
   }
 
@@ -697,24 +520,32 @@ static ncclResult_t postTuneLegacyTasks(
 
     struct ncclTaskColl* task =
       ncclMemoryPoolAlloc<struct ncclTaskColl>(&comm->memPool_ncclTaskColl, &comm->memPermanent);
-    void* regBufSend[NCCL_MAX_LOCAL_RANKS];
-    void* regBufRecv[NCCL_MAX_LOCAL_RANKS];
+    void* regBufSend = nullptr;
+    void* regBufRecv = nullptr;
     bool regNeedConnect = true;
 
     NCCLCHECK(applyTuningToCollTask(comm, tInfo, task));
-    NCCLCHECK(postTuneLegacyRegisterCollBuffers(comm, task, regBufSend, regBufRecv, &regNeedConnect));
-    NCCLCHECK(postTuneLegacyEnqueueCollWork(comm, planner, task, regBufSend, regBufRecv, &planner->collWorkQueue));
+    NCCLCHECK(registerCollBuffers(comm, task, &regBufSend, &regBufRecv, &regNeedConnect));
+    int kind = 2 * task->isCollnet + task->isNvls;
+    NCCLCHECK(enqueueCollWork(comm, planner, task, regBufSend, regBufRecv, &workBins[kind]));
     planner->nTasksColl += 1;
-    ncclIntruQueueEnqueue(&planner->collTaskQueue, task);
+    ncclIntruQueueEnqueue(&taskBins[kind], task);
+  }
+
+  // Concatenate the per-kind bins in ascending kind order (isCollnet outer, isNvls inner) so that
+  // same-kind tasks -- and their matching work nodes -- stay contiguous and in lockstep.
+  for (int kind = 0; kind < 4; kind++) {
+    ncclIntruQueueTransfer(&planner->collTaskQueue, &taskBins[kind]);
+    ncclIntruQueueTransfer(&planner->collWorkQueue, &workBins[kind]);
   }
 
   for (struct ncclTaskTuningInfo* tInfo = ncclIntruQueueHead(legacyTaskQueue); tInfo != nullptr; tInfo = tInfo->next) {
-    NCCLCHECK(postTuneSymFreeTuningInfoRaw(comm, tInfo));
+    NCCLCHECK(freeRaw(comm, tInfo));
   }
   return ncclSuccess;
 }
 
-static ncclResult_t postTuneAllGatherVEnsureRingConnected(struct ncclComm* comm) {
+static ncclResult_t ensureRingConnected(struct ncclComm* comm) {
   bool algoNeedConnect[NCCL_NUM_ALGORITHMS];
 
   if (!comm->runtimeConn || comm->initAlgoChannels[NCCL_ALGO_RING]) return ncclSuccess;
@@ -726,28 +557,37 @@ static ncclResult_t postTuneAllGatherVEnsureRingConnected(struct ncclComm* comm)
   return ncclSuccess;
 }
 
-static ncclResult_t postTuneAllGatherVEnqueueBroadcastTask(struct ncclComm* comm, struct ncclRawTaskAllGatherV* agv,
-                                                           int root) {
+static ncclResult_t enqueueBroadcastTask(struct ncclComm* comm, struct ncclTaskTuningInfo* tInfo, int root,
+                                         struct ncclRawTaskAllGatherVBcast* bcast) {
   struct ncclKernelPlanner* planner = &comm->planner;
   struct ncclTaskColl* task =
     ncclMemoryPoolAlloc<struct ncclTaskColl>(&comm->memPool_ncclTaskColl, &comm->memPermanent);
-  void* regBufSend[NCCL_MAX_LOCAL_RANKS];
-  void* regBufRecv[NCCL_MAX_LOCAL_RANKS];
+  void* regBufSend = nullptr;
+  void* regBufRecv = nullptr;
   bool regNeedConnect = true;
   int collNetSupport = 0;
   int nvlsTransportEnabled = 0;
 
   memset(task, 0, sizeof(*task));
   task->func = ncclFuncBroadcast;
-  task->sendbuff = (root == comm->rank) ? agv->sendbuff : nullptr;
-  task->recvbuff = agv->recvbuff[root];
-  task->count = agv->counts[root];
+  task->sendbuff = bcast->sendbuff;
+  task->recvbuff = bcast->recvbuff;
+  task->count = bcast->count;
   task->root = root;
   task->datatype = ncclInt8;
   task->trafficBytes = task->count * ncclFuncTrafficPerByte(task->func, comm->nRanks);
-  postTuningSetChunkSteps(task);
-  task->eActivationMask = ncclProfilerCurrentEventMask();
+  setChunkSteps(task);
+  task->launchCompletionEvent = bcast->launchCompletionEvent;
+  ncclTaskCaptureProfilerCtx(task, bcast->profiler);
   task->opHost = ncclSum;
+  // Carry over the AllGatherV's resolved channel budget. scheduleCollTasksToPlan clamps
+  // nMaxChannels by these caps unconditionally, so memset-zeroed caps would clamp it to 0.
+  // ncclGetAlgoInfo below keeps the seeded nMaxChannels when its own tuning yields none.
+  task->nMaxChannels = tInfo->tuningOut.maxChannels;
+  task->minCTAs = tInfo->tuningIn.minCTAs;
+  task->maxCTAs = tInfo->tuningIn.maxCTAs;
+  task->nvlsCTAs = comm->config.nvlsCTAs;
+  task->cgaClusterSize = comm->config.cgaClusterSize;
 
   NCCLCHECK(ncclGetCollNetSupport(comm, task, &collNetSupport));
   nvlsTransportEnabled = ncclNvlsTransportEnabled(comm) &&
@@ -769,85 +609,68 @@ static ncclResult_t postTuneAllGatherVEnqueueBroadcastTask(struct ncclComm* comm
   }
   if (task->protocol == NCCL_PROTO_LL) task->trafficBytes *= 4;
 
-  NCCLCHECK(postTuneLegacyRegisterCollBuffers(comm, task, regBufSend, regBufRecv, &regNeedConnect));
-  NCCLCHECK(postTuneLegacyEnqueueCollWork(comm, planner, task, regBufSend, regBufRecv, &planner->collWorkQueue));
+  NCCLCHECK(registerCollBuffers(comm, task, &regBufSend, &regBufRecv, &regNeedConnect));
+  NCCLCHECK(enqueueCollWork(comm, planner, task, regBufSend, regBufRecv, &planner->collWorkQueue));
   planner->nTasksColl += 1;
   ncclIntruQueueEnqueue(&planner->collTaskQueue, task);
   return ncclSuccess;
 }
 
-static ncclResult_t postTuneAllGatherVEnqueueBcastTasks(struct ncclComm* comm, struct ncclTaskTuningInfo* tInfo) {
-  struct ncclKernelPlanner* planner = &comm->planner;
-  struct ncclRawTaskAllGatherV* agv = &tInfo->raw->allGatherV;
-  int nRoots = 0;
-  int soleRoot = -1;
-
-  if (tInfo->raw->kind != ncclTaskKindAllGatherV) return ncclInternalError;
-  if (agv->func != ncclFuncAllGatherV) return ncclInternalError;
-
-  for (int root = 0; root < agv->nRanks; root++) {
-    if (agv->counts[root] == 0) continue;
-    nRoots += 1;
-    soleRoot = root;
-  }
-  if (nRoots == 0) goto cleanup;
-
-  NCCLCHECK(postTuneAllGatherVEnsureRingConnected(comm));
-
-  if (nRoots == 1) {
-    NCCLCHECK(postTuneAllGatherVEnqueueBroadcastTask(comm, agv, soleRoot));
-    if (tInfo->raw != nullptr) {
-      ncclMemoryPoolFree(&comm->memPool_ncclRawTask, tInfo->raw);
-      tInfo->raw = nullptr;
-    }
-    return ncclSuccess;
-  }
-
-  for (int root = 0; root < agv->nRanks; root++) {
-    if (agv->counts[root] == 0) continue;
-
-    struct ncclTaskBcast* t =
-      ncclMemoryPoolAlloc<struct ncclTaskBcast>(&comm->memPool_ncclTaskBcast, &comm->memPermanent);
-    t->func = ncclFuncAllGatherV;
-    t->sendbuff = (root == comm->rank) ? agv->sendbuff : nullptr;
-    t->recvbuff = agv->recvbuff[root];
-    t->count = agv->counts[root];
-    t->datatype = ncclInt8;
-    t->root = root;
-    t->eActivationMask = ncclProfilerCurrentEventMask();
-    t->groupApiEventHandle = {};
-    t->collApiEventHandle = {};
-    t->eventHandle = {};
-
-    planner->bcast_info.minBcastPeer = std::min(planner->bcast_info.minBcastPeer, root);
-    planner->bcast_info.maxBcastPeer = std::max(planner->bcast_info.maxBcastPeer, root);
-    if (ncclIntruQueueEmpty(&planner->peers[root].bcastQueue)) {
-      planner->bcast_info.BcastPeers += 1;
-    }
-
-    ncclIntruQueueEnqueue(&planner->peers[root].bcastQueue, t);
-    planner->nTasksBcast += 1;
-  }
-
-cleanup:
-  if (tInfo->raw != nullptr) {
-    ncclMemoryPoolFree(&comm->memPool_ncclRawTask, tInfo->raw);
-    tInfo->raw = nullptr;
-  }
-  return ncclSuccess;
-}
-
-static ncclResult_t postTuneAllGatherVTasks(
+static ncclResult_t preSchedAllGatherVTasks(
   struct ncclComm* comm,
   struct ncclIntruQueue<struct ncclTaskTuningInfo, &ncclTaskTuningInfo::next>* allgathervTaskQueue) {
+  struct ncclKernelPlanner* planner = &comm->planner;
+
   while (!ncclIntruQueueEmpty(allgathervTaskQueue)) {
     struct ncclTaskTuningInfo* tInfo = ncclIntruQueueDequeue(allgathervTaskQueue);
-    NCCLCHECK(postTuneAllGatherVEnqueueBcastTasks(comm, tInfo));
+    struct ncclRawTaskAllGatherV* agv;
+    int nRoots;
+
+    if (tInfo->raw == nullptr || tInfo->raw->kind != ncclTaskKindAllGatherV) return ncclInternalError;
+    agv = &tInfo->raw->allGatherV;
+    nRoots = (agv->bcastTasks != nullptr) ? (int)agv->bcastTasks->size() : 0;
+    if (nRoots == 0) goto cleanup;
+
+    NCCLCHECK(ensureRingConnected(comm));
+
+    if (nRoots == 1) {
+      auto it = agv->bcastTasks->begin();
+      NCCLCHECK(enqueueBroadcastTask(comm, tInfo, it->first, &it->second));
+      goto cleanup;
+    }
+
+    for (auto& kv : *agv->bcastTasks) {
+      int root = kv.first;
+      struct ncclRawTaskAllGatherVBcast* bcast = &kv.second;
+      struct ncclTaskBcast* t =
+        ncclMemoryPoolAlloc<struct ncclTaskBcast>(&comm->memPool_ncclTaskBcast, &comm->memPermanent);
+      t->func = ncclFuncAllGatherV;
+      t->sendbuff = bcast->sendbuff;
+      t->recvbuff = bcast->recvbuff;
+      t->count = bcast->count;
+      t->datatype = ncclInt8;
+      t->root = root;
+      t->launchCompletionEvent = bcast->launchCompletionEvent;
+      ncclTaskCaptureProfilerCtx(t, bcast->profiler);
+      t->eventHandle = {};
+
+      planner->bcast_info.minBcastPeer = std::min(planner->bcast_info.minBcastPeer, root);
+      planner->bcast_info.maxBcastPeer = std::max(planner->bcast_info.maxBcastPeer, root);
+      if (ncclIntruQueueEmpty(&planner->peers[root].bcastQueue)) {
+        planner->bcast_info.BcastPeers += 1;
+      }
+
+      ncclIntruQueueEnqueue(&planner->peers[root].bcastQueue, t);
+      planner->nTasksBcast += 1;
+    }
+
+  cleanup:
+    NCCLCHECK(freeRaw(comm, tInfo));
   }
   return ncclSuccess;
 }
 
-static ncclResult_t postTuneP2pTasks(
+static ncclResult_t preSchedP2pTasks(
   struct ncclComm* comm, struct ncclIntruQueue<struct ncclTaskTuningInfo, &ncclTaskTuningInfo::next>* p2pTaskQueue) {
   bool needPreconnect = false;
   struct ncclKernelPlanner* planner = &comm->planner;
@@ -856,7 +679,7 @@ static ncclResult_t postTuneP2pTasks(
     struct ncclRawTaskSendRecv* raw = &tInfo->raw->sendRecv;
     bool isSendNotRecv = raw->func == ncclFuncSend;
 
-    NCCLCHECK(postTuneP2pRecordPreconnect(comm, raw->peer, isSendNotRecv, &needPreconnect));
+    NCCLCHECK(recordP2pPreconnect(comm, raw->peer, isSendNotRecv, &needPreconnect));
   }
 
   if (needPreconnect) {
@@ -870,117 +693,76 @@ static ncclResult_t postTuneP2pTasks(
 
     bool isSendNotRecv = task->func == ncclFuncSend;
 
-    NCCLCHECK(postTuneP2pRegisterBuffer(comm, task, isSendNotRecv, tInfo->tuningOut.proto));
+    NCCLCHECK(registerP2pBuffer(comm, task, isSendNotRecv, tInfo->tuningOut.proto));
 
     ncclIntruQueueEnqueue(isSendNotRecv ? &planner->peers[task->root].sendQueue : &planner->peers[task->root].recvQueue,
                           task);
     planner->nTasksP2p += 1;
     if (isSendNotRecv) planner->nTasksP2pSend += 1;
     else planner->nTasksP2pRecv += 1;
-    NCCLCHECK(postTuneSymFreeTuningInfoRaw(comm, tInfo));
+    NCCLCHECK(freeRaw(comm, tInfo));
   }
-  return ncclSuccess;
-}
-
-static ncclResult_t postTuneCeFreeTuningInfoRaw(struct ncclComm* comm, struct ncclTaskTuningInfo* tInfo) {
-  if (tInfo->raw != nullptr) {
-    ncclMemoryPoolFree(&comm->memPool_ncclRawTask, tInfo->raw);
-    tInfo->raw = nullptr;
-  }
-  return ncclSuccess;
-}
-
-static ncclResult_t postTuneCeCollTaskAppend(struct ncclComm* comm, const struct ncclRawTaskColl* raw,
-                                             struct ncclDevrWindow* sendWin, struct ncclDevrWindow* recvWin) {
-  struct ncclKernelPlanner* planner = &comm->planner;
-
-  struct ncclTaskColl* t = ncclMemoryPoolAlloc<struct ncclTaskColl>(&comm->memPool_ncclTaskColl, &comm->memPermanent);
-
-  t->func = raw->func;
-  t->sendbuff = raw->sendbuff;
-  t->recvbuff = raw->recvbuff;
-  t->count = raw->count;
-  t->root = raw->root;
-  t->datatype = raw->datatype;
-  size_t elementSize = ncclTypeSize(t->datatype);
-  if (t->func == ncclFuncAllGather || t->func == ncclFuncBroadcast) {
-    t->count *= elementSize;
-    t->datatype = ncclInt8;
-    elementSize = 1;
-  }
-  t->trafficBytes = t->count * elementSize * ncclFuncTrafficPerByte(t->func, comm->nRanks);
-  t->opHost = raw->opHost;
-  t->opDev = raw->opDev; // C++ struct assignment
-  t->chunkSteps = 1;
-  t->sliceSteps = 1;
-  t->eActivationMask = ncclProfilerCurrentEventMask();
-  t->groupApiEventHandle = {};
-  t->collApiEventHandle = {};
-  t->sendWin = sendWin;
-  t->recvWin = recvWin;
-
-  ncclIntruQueueEnqueue(&planner->collCeTaskQueue, t);
-
   return ncclSuccess;
 }
 
 /*
- * Materialize tuned copy-engine collectives into CE scheduler inputs.
+ * Initialize copy-engine collectives when any CE tasks are present.
  */
-static ncclResult_t postTuneCeTasks(
+static ncclResult_t preSchedCeTasks(
   struct ncclComm* comm, struct ncclIntruQueue<struct ncclTaskTuningInfo, &ncclTaskTuningInfo::next>* ceTaskQueue) {
-  NCCLCHECK(postTuneCeTasksLazyInit(comm, ceTaskQueue));
-
-  while (!ncclIntruQueueEmpty(ceTaskQueue)) {
-    struct ncclTaskTuningInfo* tInfo = ncclIntruQueueDequeue(ceTaskQueue);
-    struct ncclDevrWindow* sendWin = nullptr;
-    struct ncclDevrWindow* recvWin = nullptr;
-    struct ncclRawTaskColl* raw = &tInfo->raw->coll;
-
-    NCCLCHECK(ncclDevrFindWindow(comm, raw->sendbuff, &sendWin));
-    NCCLCHECK(ncclDevrFindWindow(comm, raw->recvbuff, &recvWin));
-    NCCLCHECK(postTuneCeCollTaskAppend(comm, raw, sendWin, recvWin));
-    NCCLCHECK(postTuneCeFreeTuningInfoRaw(comm, tInfo));
-  }
+  NCCLCHECK(initCe(comm, ceTaskQueue));
   return ncclSuccess;
 }
 
-static void postTuningAccumulateTime(struct ncclIntruQueue<struct ncclTaskTuningInfo, &ncclTaskTuningInfo::next>* queue,
-                                     float* totalTimeUs) {
+static void accumulateTime(struct ncclIntruQueue<struct ncclTaskTuningInfo, &ncclTaskTuningInfo::next>* queue,
+                           float* totalTimeUs) {
   for (struct ncclTaskTuningInfo* tInfo = ncclIntruQueueHead(queue); tInfo != nullptr; tInfo = tInfo->next) {
     if (tInfo->tuningOut.valid) *totalTimeUs += tInfo->tuningOut.timeUs;
   }
 }
 
-static ncclResult_t postTuningSimulation(struct ncclComm* comm, struct ncclClassifiedTaskQueues* ctq,
-                                         ncclSimInfo_t* simInfo) {
+// The group estimate is the sum of the per-task estimates, assuming the tasks run one after
+// another, so it covers every operation in the group, as the ncclSimInfo_t documentation
+// describes.
+static ncclResult_t taskSimulate(struct ncclClassifiedTaskQueues* ctq, ncclSimInfo_t* simInfo) {
   float totalTimeUs = 0.0f;
 
-  (void)comm;
-  postTuningAccumulateTime(&ctq->symTaskQueue, &totalTimeUs);
-  postTuningAccumulateTime(&ctq->legacyTaskQueue, &totalTimeUs);
-  postTuningAccumulateTime(&ctq->p2pTaskQueue, &totalTimeUs);
-  postTuningAccumulateTime(&ctq->rmaTaskQueue, &totalTimeUs);
-  postTuningAccumulateTime(&ctq->ceTaskQueue, &totalTimeUs);
+  accumulateTime(&ctq->queues[ncclTaskQueueSym], &totalTimeUs);
+  accumulateTime(&ctq->queues[ncclTaskQueueLegacy], &totalTimeUs);
+  accumulateTime(&ctq->queues[ncclTaskQueueP2p], &totalTimeUs);
+  accumulateTime(&ctq->queues[ncclTaskQueueRma], &totalTimeUs);
+  accumulateTime(&ctq->queues[ncclTaskQueueCe], &totalTimeUs);
 
   simInfo->estimatedTime = totalTimeUs;
+  return ncclSuccess;
+}
+
+// A simulation stops before pre-scheduling, which is where raw tasks are normally released.
+static ncclResult_t releaseSimulatedTasks(struct ncclComm* comm, struct ncclClassifiedTaskQueues* ctq) {
+  for (int type = 0; type < ncclTaskQueueNum; type++) {
+    while (!ncclIntruQueueEmpty(&ctq->queues[type])) {
+      NCCLCHECK(freeRaw(comm, ncclIntruQueueDequeue(&ctq->queues[type])));
+    }
+  }
   return ncclSuccess;
 }
 
 ncclResult_t ncclTaskPostTuning(struct ncclComm* comm, struct ncclClassifiedTaskQueues* ctq, ncclSimInfo_t* simInfo) {
   if (comm == nullptr || ctq == nullptr) return ncclInvalidArgument;
   if (simInfo != nullptr) {
-    NCCLCHECK(postTuningSimulation(comm, ctq, simInfo));
+    if (simInfo != reinterpret_cast<ncclSimInfo_t*>(NCCL_COMM_SIMULATION_SKIP)) {
+      NCCLCHECK(taskSimulate(ctq, simInfo));
+    }
+    NCCLCHECK(releaseSimulatedTasks(comm, ctq));
     return ncclSuccess;
   }
 
   // Traverse all task families in the order expected by launch preparation.
-  NCCLCHECK(postTuneSymTasks(comm, &ctq->symTaskQueue));
-  NCCLCHECK(postTuneLegacyTasks(comm, &ctq->legacyTaskQueue));
-  NCCLCHECK(postTuneAllGatherVTasks(comm, &ctq->allgathervTaskQueue));
-  NCCLCHECK(postTuneP2pTasks(comm, &ctq->p2pTaskQueue));
-  NCCLCHECK(postTuneRmaTasks(comm, &ctq->rmaTaskQueue));
-  NCCLCHECK(postTuneCeTasks(comm, &ctq->ceTaskQueue));
+  NCCLCHECK(preSchedSymTasks(comm, &ctq->queues[ncclTaskQueueSym]));
+  NCCLCHECK(preSchedCeTasks(comm, &ctq->queues[ncclTaskQueueCe]));
+  NCCLCHECK(preSchedLegacyTasks(comm, &ctq->queues[ncclTaskQueueLegacy]));
+  NCCLCHECK(preSchedAllGatherVTasks(comm, &ctq->queues[ncclTaskQueueAllGatherV]));
+  NCCLCHECK(preSchedP2pTasks(comm, &ctq->queues[ncclTaskQueueP2p]));
 
   return ncclSuccess;
 }

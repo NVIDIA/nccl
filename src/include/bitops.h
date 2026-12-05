@@ -10,6 +10,7 @@
 
 #include <stdint.h>
 #include <string.h>
+#include <type_traits>
 #include "compiler.h"
 
 #ifndef __CUDACC__
@@ -51,6 +52,126 @@ constexpr static __host__ __device__ Int maxval(Int a, Int b, More... more) {
 #define MASK(x) ((1UL << x) - 1UL)
 
 #define DIVUP(x, y) (((x) + (y) - 1) / (y))
+
+// Fixed-size masks with compile-time length and portable 32- or 64-bit words.
+// Value initialization clears the mask; default construction stays trivial for pools and unions.
+template <int LEN, int ULEN = 64>
+struct ncclMask {
+  static_assert(LEN > 0, "Mask length must be positive");
+  static_assert(ULEN == 32 || ULEN == 64, "Mask words must be 32 or 64 bits");
+  using Word = typename std::conditional<ULEN == 32, uint32_t, uint64_t>::type;
+  enum {
+    Len = LEN,
+    WordBits = ULEN,
+    WordCount = DIVUP(LEN, ULEN)
+  };
+  Word raw[WordCount];
+
+  ncclMask() = default;
+  // Initialize the low 128 bits, independent of the storage word width.
+  constexpr __host__ __device__ ncclMask(uint64_t lo, uint64_t hi = 0) : raw{} {
+    for (int i = 0; i < WordCount && i * ULEN < 128; i++) {
+      int bit = i * ULEN;
+      raw[i] = Word((bit < 64 ? lo : hi) >> (bit % 64));
+    }
+    trim();
+  }
+
+  // Ignore unused bits in the final word, including for masks populated through raw storage.
+  constexpr __host__ __device__ Word word(unsigned i) const {
+    return i >= WordCount ? Word(0) : i + 1 == WordCount ? raw[i] & lastWordMask() : raw[i];
+  }
+  static constexpr __host__ __device__ Word lastWordMask() {
+    return Word(~Word(0)) >> ((ULEN - LEN % ULEN) % ULEN);
+  }
+  constexpr __host__ __device__ void trim() {
+    raw[WordCount - 1] &= lastWordMask();
+  }
+  constexpr explicit __host__ __device__ operator bool() const {
+    Word any = 0;
+    for (int i = 0; i < WordCount; i++) any |= word(i);
+    return any != 0;
+  }
+
+  friend constexpr __host__ __device__ bool operator==(ncclMask a, ncclMask b) {
+    for (int i = 0; i < WordCount; i++)
+      if (a.word(i) != b.word(i)) return false;
+    return true;
+  }
+  friend constexpr __host__ __device__ bool operator!=(ncclMask a, ncclMask b) {
+    return !(a == b);
+  }
+  friend constexpr __host__ __device__ ncclMask operator&(ncclMask a, ncclMask b) {
+    ncclMask out{};
+    for (int i = 0; i < WordCount; i++) out.raw[i] = a.word(i) & b.word(i);
+    return out;
+  }
+  friend constexpr __host__ __device__ ncclMask operator|(ncclMask a, ncclMask b) {
+    ncclMask out{};
+    for (int i = 0; i < WordCount; i++) out.raw[i] = a.word(i) | b.word(i);
+    return out;
+  }
+  friend constexpr __host__ __device__ ncclMask operator^(ncclMask a, ncclMask b) {
+    ncclMask out{};
+    for (int i = 0; i < WordCount; i++) out.raw[i] = a.word(i) ^ b.word(i);
+    return out;
+  }
+  friend constexpr __host__ __device__ ncclMask operator~(ncclMask a) {
+    for (int i = 0; i < WordCount; i++) a.raw[i] = ~a.word(i);
+    a.trim();
+    return a;
+  }
+
+  // Guard whole-word shifts so no scalar shift reaches the storage word width.
+  friend constexpr __host__ __device__ ncclMask operator<<(ncclMask a, unsigned shift) {
+    ncclMask out{};
+    if (shift >= LEN) return out;
+    int units = shift / ULEN;
+    unsigned bits = shift % ULEN;
+    for (int i = units; i < WordCount; i++) {
+      out.raw[i] = Word(a.word(i - units) << bits);
+      if (bits && i > units) out.raw[i] |= a.word(i - units - 1) >> (ULEN - bits);
+    }
+    out.trim();
+    return out;
+  }
+  friend constexpr __host__ __device__ ncclMask operator>>(ncclMask a, unsigned shift) {
+    ncclMask out{};
+    if (shift >= LEN) return out;
+    int units = shift / ULEN;
+    unsigned bits = shift % ULEN;
+    for (int i = 0; i + units < WordCount; i++) {
+      out.raw[i] = a.word(i + units) >> bits;
+      if (bits && i + units + 1 < WordCount) out.raw[i] |= Word(a.word(i + units + 1) << (ULEN - bits));
+    }
+    return out;
+  }
+
+  constexpr __host__ __device__ ncclMask& operator&=(ncclMask b) {
+    return *this = *this & b;
+  }
+  constexpr __host__ __device__ ncclMask& operator|=(ncclMask b) {
+    return *this = *this | b;
+  }
+  constexpr __host__ __device__ ncclMask& operator^=(ncclMask b) {
+    return *this = *this ^ b;
+  }
+  static constexpr __host__ __device__ ncclMask bit(unsigned id) {
+    ncclMask out{};
+    if (id < LEN) out.raw[id / ULEN] = Word(1) << (id % ULEN);
+    return out;
+  }
+  static constexpr __host__ __device__ ncclMask lowBits(unsigned count) {
+    ncclMask out{};
+    for (int i = 0; i < WordCount; i++) {
+      unsigned base = i * ULEN;
+      unsigned bits = count <= base ? 0 : count - base < ULEN ? count - base : ULEN;
+      out.raw[i] = bits == 0 ? Word(0) : Word(~Word(0)) >> (ULEN - bits);
+    }
+    out.trim();
+    return out;
+  }
+};
 
 #define ROUNDUP(x, y) (DIVUP((x), (y)) * (y))
 

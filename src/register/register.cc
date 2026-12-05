@@ -15,6 +15,53 @@
 
 NCCL_PARAM(LocalRegister, "LOCAL_REGISTER", 1);
 
+static bool ncclCommLocalIsMloPart(const struct ncclComm* comm) {
+  return comm->peerInfo[comm->rank].mloPart != -1;
+}
+
+// The location of the first allocation determines the buffer's locality.
+// A VA range mixing localized and non-localized allocations is not supported.
+// Localization support begins with CUDA 13.4.
+ncclResult_t ncclRegBufferIsLocalized(struct ncclComm* comm, const void* ptr, size_t size, bool* isLocalized) {
+  *isLocalized = false;
+  CUmemGenericAllocationHandle handle;
+  CUmemAllocationProp prop = {};
+  CUmemorytype memType;
+
+  // Non-device memory cannot be localized. Pointer-query failure defaults to non-localized.
+  if (CUPFN(cuPointerGetAttribute(&memType, CU_POINTER_ATTRIBUTE_MEMORY_TYPE, (CUdeviceptr)ptr)) != CUDA_SUCCESS ||
+      memType != CU_MEMORYTYPE_DEVICE) {
+    return ncclSuccess;
+  }
+
+  if (CUPFN(cuMemRetainAllocationHandle(&handle, const_cast<void*>(ptr))) != CUDA_SUCCESS) {
+    // Legacy device allocations (e.g. cudaMalloc) are localized under MLOPart.
+    *isLocalized = ncclCommLocalIsMloPart(comm);
+    return ncclSuccess;
+  }
+
+  CUresult propResult = CUPFN(cuMemGetAllocationPropertiesFromHandle(&prop, handle));
+  CUCHECK(cuMemRelease(handle));
+  if (propResult != CUDA_SUCCESS) {
+    WARN("cuMemGetAllocationPropertiesFromHandle failed: %d", static_cast<int>(propResult));
+    return ncclUnhandledCudaError;
+  }
+
+  if (ncclCommLocalIsMloPart(comm)) {
+    // Under MLOPart mode, gpuDirectRDMACapable implies non-localized buffer.
+    *isLocalized = !prop.allocFlags.gpuDirectRDMACapable;
+  } else {
+#if CUDART_VERSION >= 13040
+    // Detecting localized buffers requires CUDA 13.4+.
+    if (prop.location.type == CU_MEM_LOCATION_TYPE_DEVICE_LOCALITY_DOMAIN) {
+      *isLocalized = true;
+    }
+#endif
+  }
+
+  return ncclSuccess;
+}
+
 ncclResult_t ncclRegLocalIsValid(struct ncclReg* reg, bool* isValid) {
   if (reg && isValid) {
     if (reg->localRefs) *isValid = true;
@@ -25,6 +72,10 @@ ncclResult_t ncclRegLocalIsValid(struct ncclReg* reg, bool* isValid) {
 
 ncclResult_t ncclRegister(struct ncclComm* comm, void* data, size_t size, bool isGraph, void** handle) {
   NCCLCHECK(CommCheck(comm, "ncclCommRegister", "comm"));
+  if (data == nullptr || size == 0 || handle == nullptr) {
+    WARN("invalid internal registration: data %p size %zu handle %p", data, size, handle);
+    return ncclInternalError;
+  }
 
   *handle = NULL;
 
@@ -34,6 +85,14 @@ ncclResult_t ncclRegister(struct ncclComm* comm, void* data, size_t size, bool i
   uintptr_t endAddr = ((uintptr_t)data + size + pageSize - 1) & -pageSize;
 
   if (comm->checkMode != ncclCheckModeDefault) NCCLCHECK(CudaPtrCheck(data, comm, "buff", "ncclCommRegister"));
+
+  bool isLocalized = false;
+  NCCLCHECK(ncclRegBufferIsLocalized(comm, data, size, &isLocalized));
+  if (isLocalized) {
+    *handle = NULL;
+    INFO(NCCL_REG, "Skipping registration for localized buffer %p size %zi", data, size);
+    return ncclSuccess;
+  }
 
   bool hasSysmemSegment = false;
   if (ncclCuMemEnable()) {
@@ -94,6 +153,7 @@ exit:
   return ncclSuccess;
 }
 
+// Release backend resources without invalidating outstanding registration handles.
 static ncclResult_t regCleanup(struct ncclComm* comm, struct ncclReg* reg) {
   if (reg->state & NET_REG_COMPLETE) {
     struct ncclRegNetHandles* netHandle = reg->netHandleHead;
@@ -107,6 +167,8 @@ static ncclResult_t regCleanup(struct ncclComm* comm, struct ncclReg* reg) {
       netHandle = netHandle->next;
       free(netHandlePrev);
     }
+    reg->netHandleHead = nullptr;
+    reg->state &= ~NET_REG_COMPLETE;
   }
   if (reg->state & NVLS_REG_COMPLETE) {
     NCCLCHECK(ncclNvlsUbDeregister(comm, reg));
@@ -116,6 +178,9 @@ static ncclResult_t regCleanup(struct ncclComm* comm, struct ncclReg* reg) {
       ATTN("rank %d deregister COLLNET buffer handle %p proxy rank %d failed", comm->rank, reg->collnetHandle,
            reg->collnetProxyconn->rank);
     }
+    reg->collnetHandle = nullptr;
+    reg->collnetProxyconn = nullptr;
+    reg->state &= ~COLLNET_REG_COMPLETE;
   }
   if (reg->state & IPC_REG_COMPLETE) {
     if (reg->ipcInfos) {
@@ -129,8 +194,21 @@ static ncclResult_t regCleanup(struct ncclComm* comm, struct ncclReg* reg) {
         }
       free(reg->ipcInfos);
     }
+    reg->ipcInfos = nullptr;
+    reg->ipcInfosSize = 0;
     if (reg->regIpcAddrs.hostPeerRmtAddrs) free(reg->regIpcAddrs.hostPeerRmtAddrs);
+    reg->regIpcAddrs.hostPeerRmtAddrs = nullptr;
     if (reg->regIpcAddrs.devPeerRmtAddrs) NCCLCHECK(ncclCudaFree(reg->regIpcAddrs.devPeerRmtAddrs, comm->memManager));
+    reg->regIpcAddrs.devPeerRmtAddrs = nullptr;
+    reg->state &= ~IPC_REG_COMPLETE;
+  }
+  return ncclSuccess;
+}
+
+ncclResult_t ncclRegFinalize(struct ncclComm* comm) {
+  struct ncclRegCache* cache = &comm->regCache;
+  for (int i = 0; i < cache->population; i++) {
+    NCCLCHECK(regCleanup(comm, cache->slots[i]));
   }
   return ncclSuccess;
 }
@@ -145,13 +223,21 @@ ncclResult_t ncclRegCleanup(struct ncclComm* comm) {
     free(reg);
   }
   free(cache->slots);
+  cache->slots = nullptr;
+  cache->population = 0;
+  cache->capacity = 0;
   return ncclSuccess;
 }
 
 NCCL_API(ncclResult_t, ncclCommRegister, const ncclComm_t comm, void* buff, size_t size, void** handle);
 ncclResult_t ncclCommRegister(const ncclComm_t comm, void* buff, size_t size, void** handle) {
-  NCCLCHECK(PtrCheck(handle, "ncclCommRegister", "handle"));
-
+  NCCLCHECK(CommCheck(comm, __func__, "comm"));
+  NCCLCHECK(PtrCheck(buff, __func__, "buff"));
+  NCCLCHECK(PtrCheck(handle, __func__, "handle"));
+  if (size == 0) {
+    WARN("%s : size argument is zero", __func__);
+    return ncclInvalidArgument;
+  }
   if (!ncclParamLocalRegister() || ncclP2pUsesMemcpy()) {
     *handle = NULL;
     INFO(NCCL_REG, "Skipping registration for buffer %p size %zi (LocalRegister=%ld, P2pUsesMemcpy=%d)", buff, size,

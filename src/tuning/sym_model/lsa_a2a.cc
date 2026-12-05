@@ -57,13 +57,16 @@ struct ncclSymkLsaA2AKernelTuningParameters {
   bool peakRankEfficiency;
   double ctaTroughLatUs;
   double ctaTroughPeakBw;
+  double reduceScalarLatUs; // Per-scalar-iteration latency floor.
+  double reducePackedLatUs; // LDMC startup for nonempty packed work.
 };
 
 struct ncclSymkLsaA2AReduceScatterTuningParameters {
   struct ncclSymkLsaA2AKernelTuningParameters defaultParameters;
-  // Complete Sum rows; an empty row uses defaultParameters.
+  // Sum rows prefer their datatype specialization, then the shared row.
   struct ncclSymkLsaA2AKernelTuningParameters fp16Bf16SumParameters;
   struct ncclSymkLsaA2AKernelTuningParameters fp8SumParameters;
+  struct ncclSymkLsaA2AKernelTuningParameters sharedSumParameters;
 };
 
 enum ncclSymkLsaA2AArch {
@@ -81,100 +84,149 @@ struct ncclSymkLsaA2AArchTuningParameters {
 
 static constexpr struct ncclSymkLsaA2AKernelTuningParameters lsaA2AParameters(
   double baseLatUs, double rankLatUs, double ctaBw, double smallChunkCtaBw, double reduceScalarCtaBw, double llCtaBw,
-  double peakBw, bool peakRankEfficiency = false) {
-  return {baseLatUs,          rankLatUs, ctaBw, smallChunkCtaBw, reduceScalarCtaBw, llCtaBw, peakBw, {{1.0, 1.0}}, 0.0,
-          peakRankEfficiency, 0.0,       0.0};
+  double peakBw, bool peakRankEfficiency = false, double reduceScalarLatUs = 0.0, double reducePackedLatUs = 0.0) {
+  return {
+    baseLatUs,          rankLatUs, ctaBw, smallChunkCtaBw,   reduceScalarCtaBw, llCtaBw, peakBw, {{1.0, 1.0}}, 0.0,
+    peakRankEfficiency, 0.0,       0.0,   reduceScalarLatUs, reducePackedLatUs
+  };
 }
 
 // Rows follow ncclSymkLsaA2AArch; Rubin and later architectures share the VR parameters.
+// clang-format off: hand-aligned tuning columns
 static constexpr struct ncclSymkLsaA2AArchTuningParameters lsaA2AArchTuningParameters[ncclSymkLsaA2AArch_Count] = {
-  {{},
-   {
-     {7.1084, 0.1065, 15.87, 0.0, 0.0, 2.32, 250.0, {{0.99, 0.69}}, 0.0, false},
-     {7.4229, 0.1030, 27.46, 0.0, 0.0, 2.1932, 316.0699, {{1.0, 1.0}}, 3.3805, true},
-     {10.0618, 0.0679, 64.1577, 0.0, 0.0, 0.0, 671.6052, {{1.0, 1.0}}, 0.0, false},
-     {10.5902, 0.0563, 64.4810, 0.0, 0.0, 0.0, 650.4378, {{1.0, 1.0}}, 0.0, false},
-     {8.2723, 0.0623, 51.55, 0.0, 0.0, 0.0, 715.1451, {{1.0, 1.0}}, 0.0, true},
-     {8.3313, 0.0561, 50.83, 0.0, 0.0, 0.0, 715.1451, {{1.0, 1.0}}, 0.0, true},
-   }},
-  {{
-     {
-       // LL
-       lsaA2AParameters(10.5737, 0.0129, 8.6531, 0, 0, 2.1255, 248.9148),
-       {},
-       {},
-     },
-     {
-       // TmaLD
-       lsaA2AParameters(5.9025, 0.2089, 46.7794, 9.5412, 7.3964, 0, 640.7738), // Default
-       lsaA2AParameters(5.9025, 0.2089, 41.1659, 7.3839, 3.6620, 0, 640.7738), // FP16/BF16 Sum
-       lsaA2AParameters(5.9025, 0.2089, 24.6948, 6.5968, 0.4053, 0, 640.7738), // FP8 Sum
-     },
-     {
-       // LD
-       lsaA2AParameters(9.6736, 0.2801, 26.0000, 12.3392, 7.3964, 0, 660), // Default
-       lsaA2AParameters(8.4739, 0.2096, 16.9749, 9.5826, 4.0022, 0, 660.0000), // FP16/BF16 Sum
-       lsaA2AParameters(8.4739, 0.2096, 15.8819, 9.3889, 1.9578, 0, 660.0000), // FP8 Sum
-     },
-     {
-       // LDMC
-       lsaA2AParameters(10.9124, 0.0736, 24.5386, 0, 0, 0, 750.1525, true),
-       {},
-       {},
-     },
-   },
-   {
-     {7.1084, 0.1065, 15.87, 0.0, 0.0, 2.32, 250.0, {{0.99, 0.69}}, 0.0, false},
-     {7.4229, 0.0439, 27.46, 0.0, 0.0, 2.1932, 316.0699, {{1.0, 1.0}}, 3.3805, true},
-     {10.0618, 0.0679, 64.1577, 0.0, 0.0, 0.0, 671.6052, {{1.0, 1.0}}, 0.0, false, 12.1475, 639.6826},
-     {10.5902, 0.0563, 64.4810, 0.0, 0.0, 0.0, 650.4378, {{1.0, 1.0}}, 0.0, false},
-     {8.2723, 0.0623, 51.55, 0.0, 0.0, 0.0, 715.1451, {{1.0, 1.0}}, 0.0, true},
-     {8.3313, 0.0561, 50.83, 0.0, 0.0, 0.0, 715.1451, {{1.0, 1.0}}, 0.0, true},
-   }},
-  {{
-     {
-       // LL
-       lsaA2AParameters(10.1682, 0.1318, 8.6659, 0, 0, 1.5849, 378.2311),
-       {},
-       {},
-     },
-     {
-       // TmaLD
-       lsaA2AParameters(13.2601, 0.8953, 33.9867, 7.7706, 7.4807, 0, 1004.8552), // Default
-       lsaA2AParameters(13.2601, 0.8953, 37.2708, 5.9251, 3.0701, 0, 1004.8552), // FP16/BF16 Sum
-       lsaA2AParameters(13.2601, 0.8953, 23.4600, 5.6772, 0.3082, 0, 1004.8552), // FP8 Sum
-     },
-     {
-       // LD
-       lsaA2AParameters(13.2750, 1.0829, 17.9128, 9.4630, 5.6894, 0, 692.0016), // Default
-       lsaA2AParameters(13.2750, 1.0829, 10.6581, 7.3404, 2.9289, 0, 692.0016), // FP16/BF16 Sum
-       lsaA2AParameters(13.2750, 1.0829, 10.1315, 7.1995, 1.3376, 0, 692.0016), // FP8 Sum
-     },
-     {
-       // LDMC
-       lsaA2AParameters(11.7527, 0.2263, 15.1821, 0, 0, 0, 1134.4294, true),
-       {},
-       {},
-     },
-   },
-   {
-     {7.90, 0.29, 18.05, 0.0, 0.0, 1.50, 380.00, {{0.88, 0.60}}, 0.00, false},
-     {8.02, 0.24, 26.63, 0.0, 0.0, 1.55, 497.24, {{1.00, 1.00}}, 1.52, true},
-     {22.60, 0.30, 73.98, 0.0, 0.0, 0.00, 1170.00, {{1.00, 1.00}}, 0.00, false},
-     {16.59, 0.31, 74.10, 0.0, 0.0, 0.00, 1000.00, {{1.00, 1.00}}, 0.00, false},
-     {19.51, 0.19, 61.09, 0.0, 0.0, 0.00, 1237.49, {{1.00, 1.00}}, 0.00, true},
-     {16.14, 0.22, 61.21, 0.0, 0.0, 0.00, 1100.15, {{1.00, 1.00}}, 0.00, true},
-   },
-   {
-     // VR AR fits.
-     // no datatype specializations needed for AR constants
-     lsaA2AParameters(3.0728, 0.0756, 25.0188, 0, 0, 1.6689, 346.3975), // LL
-     lsaA2AParameters(3.1691, 0.0654, 63.6576, 0, 0, 1.6267, 520.2188, true), // LLMC
-     lsaA2AParameters(11.2029, 0.3742, 63.1928, 10.8361, 8.4400, 0, 908.8153), // TmaLD/TmaST
-     lsaA2AParameters(10.6800, 0.4016, 35.4584, 7.2951, 6.8343, 0, 813.3217), // LD/ST
-     lsaA2AParameters(12.0209, 0, 35.7418, 0, 0, 0, 1900.0000, true), // LDMC/STMC
-   }},
+  // GB200 (SM100).
+  {
+    {}, // ReduceScatter: no fitted rows.
+    // AllGather.
+    {
+      // base us  rank us  CTA GB/s  2 KiB CTA GB/s  scalar CTA GB/s  LL CTA GB/s  peak GB/s  CTA scale [8,32]  full overlap CTAs  peak rank eff.
+      {  7.1084,  0.1065,  15.87,    0.0,            0.0,             2.32,        250.0,     {{0.99, 0.69}},   0.0,               false},          // LL
+      {  7.4229,  0.1030,  27.46,    0.0,            0.0,             2.1932,      316.0699,  {{1.0, 1.0}},     3.3805,            true},           // LLMC
+      {  10.0618, 0.0679,  64.1577,  0.0,            0.0,             0.0,         671.6052,  {{1.0, 1.0}},     0.0,               false},          // TmaST
+      {  10.5902, 0.0563,  64.4810,  0.0,            0.0,             0.0,         650.4378,  {{1.0, 1.0}},     0.0,               false},          // ST
+      {  8.2723,  0.0623,  51.55,    0.0,            0.0,             0.0,         715.1451,  {{1.0, 1.0}},     0.0,               true},           // TmaSTMC
+      {  8.3313,  0.0561,  50.83,    0.0,            0.0,             0.0,         715.1451,  {{1.0, 1.0}},     0.0,               true},           // STMC
+    },
+    // AllReduce.
+    {
+      //               base us   rank us  CTA GB/s  2 KiB CTA GB/s  scalar CTA GB/s  LL CTA GB/s  peak GB/s  peak rank eff.
+      lsaA2AParameters(4.0465,   0.0738,  23.2543,  0.0,            0.0,             1.8190,      235.4482),                  // LL
+      lsaA2AParameters(3.6343,   0.0631,  58.1674,  0.0,            0.0,             1.7596,      320.1997,  true),           // LLMC
+      lsaA2AParameters(9.0861,   0.2300,  71.2905,  14.8794,        7.6217,          0.0,         590.2086),                  // TmaLD/TmaST
+      lsaA2AParameters(9.2979,   0.2307,  48.1862,  10.7756,        8.0072,          0.0,         567.0280),                  // LD/ST
+      lsaA2AParameters(9.0463,   0.0313,  46.7769,  0.0,            0.0,             0.0,         1024.6382, true),           // LDMC/STMC
+    }
+  },
+  // GB300 (SM103).
+  {
+    // ReduceScatter.
+    {
+      // LL.
+      {
+        //               base us   rank us  CTA GB/s  2 KiB CTA GB/s  scalar CTA GB/s  LL CTA GB/s  peak GB/s
+        lsaA2AParameters(6.4586,   0.0129,  8.6531,   0,              0,               2.1255,      248.9148),  // Default
+        {}, // No FP16/BF16 Sum specialization.
+        {}, // No FP8 Sum specialization.
+      },
+      // TmaLD.
+      {
+        //               base us   rank us  CTA GB/s  2 KiB CTA GB/s  scalar CTA GB/s  LL CTA GB/s  peak GB/s
+        lsaA2AParameters(5.9025,   0.2089,  46.7794,  9.5412,         7.3964,          0,           640.7738),  // Default
+        lsaA2AParameters(5.9025,   0.2089,  41.1659,  7.3839,         3.6620,          0,           640.7738),  // FP16/BF16 Sum
+        lsaA2AParameters(5.9025,   0.2089,  24.6948,  6.5968,         0.4053,          0,           640.7738),  // FP8 Sum
+      },
+      // LD.
+      {
+        //               base us   rank us  CTA GB/s  2 KiB CTA GB/s  scalar CTA GB/s  LL CTA GB/s  peak GB/s  peak rank eff.  scalar us
+        lsaA2AParameters(9.6736,   0.2801,  26.0000,  12.3392,        7.3964,          0,           660),                                  // Default
+        lsaA2AParameters(8.4739,   0.2096,  16.9749,  9.5826,         4.0022,          0,           660.0000),                             // FP16/BF16 Sum
+        lsaA2AParameters(8.4739,   0.2096,  15.8819,  9.3889,         1.9578,          0,           660.0000,  false,          2.2213),    // FP8 Sum
+      },
+      // LDMC.
+      {
+        //               base us   rank us  CTA GB/s  2 KiB CTA GB/s  scalar CTA GB/s  LL CTA GB/s  peak GB/s  peak rank eff.  scalar us  packed us
+        lsaA2AParameters(10.9124,  0.0736,  24.5386,  0,              0,               0,           750.1525,  true),                                 // Default
+        {}, // No FP16/BF16 Sum specialization.
+        {}, // No FP8 Sum specialization.
+        lsaA2AParameters(8.432277, 0.0736,  24.5386,  0,              0,               0,           750.1525,  true,           2.068846,  2.480123),  // Shared Sum
+      },
+    },
+    // AllGather.
+    {
+      // base us  rank us  CTA GB/s  2 KiB CTA GB/s  scalar CTA GB/s  LL CTA GB/s  peak GB/s  CTA scale [8,32]  full overlap CTAs  peak rank eff.  trough us  trough GB/s
+      {  7.1084,  0.1065,  15.87,    0.0,            0.0,             2.32,        250.0,     {{0.99, 0.69}},   0.0,               false},                                  // LL
+      {  7.4229,  0.0439,  27.46,    0.0,            0.0,             2.1932,      316.0699,  {{1.0, 1.0}},     3.3805,            true},                                   // LLMC
+      {  10.0618, 0.0679,  64.1577,  0.0,            0.0,             0.0,         671.6052,  {{1.0, 1.0}},     0.0,               false,          12.1475,   639.6826},    // TmaST
+      {  10.5902, 0.0563,  64.4810,  0.0,            0.0,             0.0,         650.4378,  {{1.0, 1.0}},     0.0,               false},                                  // ST
+      {  8.2723,  0.0623,  51.55,    0.0,            0.0,             0.0,         715.1451,  {{1.0, 1.0}},     0.0,               true},                                   // TmaSTMC
+      {  8.3313,  0.0561,  50.83,    0.0,            0.0,             0.0,         715.1451,  {{1.0, 1.0}},     0.0,               true},                                   // STMC
+    },
+    // AllReduce.
+    {
+      //               base us   rank us  CTA GB/s  2 KiB CTA GB/s  scalar CTA GB/s  LL CTA GB/s  peak GB/s  peak rank eff.
+      lsaA2AParameters(3.4316,   0.0681,  23.4305,  0.0,            0.0,             1.8531,      235.5022),                  // LL
+      lsaA2AParameters(3.5680,   0.0579,  56.9024,  0.0,            0.0,             1.8472,      322.0835,  true),           // LLMC
+      lsaA2AParameters(8.8779,   0.2687,  70.8789,  16.0058,        12.7651,         0.0,         581.5283),                  // TmaLD/TmaST
+      lsaA2AParameters(8.7755,   0.2661,  48.7606,  12.2219,        24.0354,         0.0,         558.9515),                  // LD/ST
+      lsaA2AParameters(9.2161,   0.0240,  48.6733,  0.0,            0.0,             0.0,         1014.2604, true),           // LDMC/STMC
+    }
+  },
+  // VR (Rubin and later).
+  {
+    // ReduceScatter.
+    {
+      // LL.
+      {
+        //               base us   rank us  CTA GB/s  2 KiB CTA GB/s  scalar CTA GB/s  LL CTA GB/s  peak GB/s
+        lsaA2AParameters(10.1682,  0.1318,  8.6659,   0,              0,               1.5849,      378.2311),  // Default
+        {}, // No FP16/BF16 Sum specialization.
+        {}, // No FP8 Sum specialization.
+      },
+      // TmaLD.
+      {
+        //               base us   rank us  CTA GB/s  2 KiB CTA GB/s  scalar CTA GB/s  LL CTA GB/s  peak GB/s
+        lsaA2AParameters(13.2601,  0.8953,  33.9867,  7.7706,         7.4807,          0,           1004.8552), // Default
+        lsaA2AParameters(13.2601,  0.8953,  37.2708,  5.9251,         3.0701,          0,           1004.8552), // FP16/BF16 Sum
+        lsaA2AParameters(13.2601,  0.8953,  23.4600,  5.6772,         0.3082,          0,           1004.8552), // FP8 Sum
+      },
+      // LD.
+      {
+        //               base us   rank us  CTA GB/s  2 KiB CTA GB/s  scalar CTA GB/s  LL CTA GB/s  peak GB/s
+        lsaA2AParameters(13.2750,  1.0829,  17.9128,  9.4630,         5.6894,          0,           692.0016),  // Default
+        lsaA2AParameters(13.2750,  1.0829,  10.6581,  7.3404,         2.9289,          0,           692.0016),  // FP16/BF16 Sum
+        lsaA2AParameters(13.2750,  1.0829,  10.1315,  7.1995,         1.3376,          0,           692.0016),  // FP8 Sum
+      },
+      // LDMC.
+      {
+        //               base us   rank us  CTA GB/s  2 KiB CTA GB/s  scalar CTA GB/s  LL CTA GB/s  peak GB/s  peak rank eff.
+        lsaA2AParameters(11.7527,  0.2263,  15.1821,  0,              0,               0,           1134.4294, true),           // Default
+        {}, // No FP16/BF16 Sum specialization.
+        {}, // No FP8 Sum specialization.
+      },
+    },
+    // AllGather.
+    {
+      // base us  rank us  CTA GB/s  2 KiB CTA GB/s  scalar CTA GB/s  LL CTA GB/s  peak GB/s  CTA scale [8,32]  full overlap CTAs  peak rank eff.
+      {  7.90,    0.29,    18.05,    0.0,            0.0,             1.50,        380.00,    {{0.88, 0.60}},   0.00,              false},          // LL
+      {  8.02,    0.24,    26.63,    0.0,            0.0,             1.55,        497.24,    {{1.00, 1.00}},   1.52,              true},           // LLMC
+      {  22.60,   0.30,    73.98,    0.0,            0.0,             0.00,        1170.00,   {{1.00, 1.00}},   0.00,              false},          // TmaST
+      {  16.59,   0.31,    74.10,    0.0,            0.0,             0.00,        1000.00,   {{1.00, 1.00}},   0.00,              false},          // ST
+      {  19.51,   0.19,    61.09,    0.0,            0.0,             0.00,        1237.49,   {{1.00, 1.00}},   0.00,              true},           // TmaSTMC
+      {  16.14,   0.22,    61.21,    0.0,            0.0,             0.00,        1100.15,   {{1.00, 1.00}},   0.00,              true},           // STMC
+    },
+    // AllReduce.
+    // No datatype specializations needed for AR constants.
+    {
+      //               base us   rank us  CTA GB/s  2 KiB CTA GB/s  scalar CTA GB/s  LL CTA GB/s  peak GB/s  peak rank eff.
+      lsaA2AParameters(3.0728,   0.0756,  25.0188,  0,              0,               1.6689,      346.3975),                  // LL
+      lsaA2AParameters(3.1691,   0.0654,  63.6576,  0,              0,               1.6267,      520.2188,  true),           // LLMC
+      lsaA2AParameters(11.2029,  0.3742,  63.1928,  10.8361,        8.4400,          0,           908.8153),                  // TmaLD/TmaST
+      lsaA2AParameters(10.6800,  0.4016,  35.4584,  7.2951,         6.8343,          0,           813.3217),                  // LD/ST
+      lsaA2AParameters(12.0209,  0,       35.7418,  0,              0,               0,           1900.0000, true),           // LDMC/STMC
+    }
+  },
 };
+// clang-format on
 
 static const struct ncclSymkLsaA2AArchTuningParameters* lsaA2AArchTuningForComm(const struct ncclComm* comm) {
   if (RUBIN_AND_LATER(comm->minCompCap)) return &lsaA2AArchTuningParameters[ncclSymkLsaA2AArch_Rubin];
@@ -272,7 +324,8 @@ static const struct ncclSymkLsaA2AKernelTuningParameters* lsaA2AParametersForKer
   if (archTuning == nullptr) return nullptr;
   int arIndex = lsaA2AAllReduceKernelIndex(kernelId);
   if (arIndex >= 0) {
-    if (!RUBIN_AND_LATER(input->comm->minCompCap) || input->func != ncclFuncAllReduce) return nullptr;
+    if (input->func != ncclFuncAllReduce || archTuning->allReduce[arIndex].transferCtaBandwidthGbps <= 0.0)
+      return nullptr;
     return &archTuning->allReduce[arIndex];
   }
   int rsIndex = lsaA2AReduceScatterKernelIndex(kernelId);
@@ -290,8 +343,13 @@ static const struct ncclSymkLsaA2AKernelTuningParameters* lsaA2AParametersForKer
       case ncclFloat8e5m2:
         if (parameters.fp8SumParameters.transferCtaBandwidthGbps > 0.0) return &parameters.fp8SumParameters;
         break;
-      default:
+      case ncclFloat32:
         break;
+      default:
+        return &parameters.defaultParameters;
+      }
+      if (parameters.sharedSumParameters.transferCtaBandwidthGbps > 0.0) {
+        return &parameters.sharedSumParameters;
       }
     }
     return &parameters.defaultParameters;
@@ -318,8 +376,7 @@ ncclResult_t ncclSymkLsaA2AModel(const struct ncclTuningInput_t* input, enum ncc
   bool isReduceScatter = lsaA2AReduceScatterKernelIndex(kernelId) >= 0;
   bool isAllReduceUnicast =
     kernelId == ncclSymkKernelId_AllReduce_RSxLD_AGxST || kernelId == ncclSymkKernelId_AllReduce_RSxTmaLD_AGxTmaST;
-  bool isVrAllReduceLdmc =
-    kernelId == ncclSymkKernelId_AllReduce_RSxLDMC_AGxSTMC && RUBIN_AND_LATER(input->comm->minCompCap);
+  bool isAllReduceLdmc = kernelId == ncclSymkKernelId_AllReduce_RSxLDMC_AGxSTMC;
   bool isLoadStoreMulticast =
     kernelId == ncclSymkKernelId_AllGather_TmaSTMC || kernelId == ncclSymkKernelId_AllGather_STMC ||
     kernelId == ncclSymkKernelId_ReduceScatter_LDMC || kernelId == ncclSymkKernelId_AllReduce_RSxLDMC_AGxSTMC;
@@ -346,7 +403,7 @@ ncclResult_t ncclSymkLsaA2AModel(const struct ncclTuningInput_t* input, enum ncc
   double peakBandwidthGbps = tuning->peakBandwidthGbps;
   // The 0.9 correction lowers
   // the ceiling at small scales and vanishes as rank count grows.
-  if (isVrAllReduceLdmc) peakBandwidthGbps /= 1.0 + 0.9 / nRanks;
+  if (isAllReduceLdmc) peakBandwidthGbps /= 1.0 + 0.9 / nRanks;
   double extraLatencyUs = 0.0;
   if (kernelId == ncclSymkKernelId_AllGather_TmaST && input->comm->minCompCap >= 100 &&
       !RUBIN_AND_LATER(input->comm->minCompCap)) {
@@ -367,7 +424,7 @@ ncclResult_t ncclSymkLsaA2AModel(const struct ncclTuningInput_t* input, enum ncc
   double bandwidthBoundTimeUs = exposeCtaComputeTime ?
                                   ctaComputeTimeUs + std::max(ctaTransferTimeUs, peakTransferTimeUs) :
                                   std::max(ctaComputeTimeUs + ctaTransferTimeUs, peakTransferTimeUs);
-  if (isVrAllReduceLdmc) {
+  if (isAllReduceLdmc) {
     // p starts at 5.6 at 4 ranks and drops by 0.6 per
     // rank doubling to model more gradual CTA saturation. The floor of 2 bounds
     // extrapolation; normalizing the p-norm by the larger time avoids overflow.
@@ -400,11 +457,29 @@ ncclResult_t ncclSymkLsaA2AModel(const struct ncclTuningInput_t* input, enum ncc
     double endsTimeUs =
       std::max(ctaComputeTimeUs * endsFraction + ctaCopies * endsBytes / (scaledCtas * endsCtaBw * bytesPerUsPerGbps),
                peakTransferTimeUs * endsFraction);
+    // reduceEnds handles one element per thread in each iteration. Bandwidth
+    // alone misses the latency of partially occupied scalar iterations.
+    size_t iterationBytes = size_t(activeCtas) * ncclSymkMaxThreads * typeSize;
+    double scalarTimeUs = tuning->reduceScalarLatUs * divUp(endsBytes, iterationBytes);
+    endsTimeUs = std::max(endsTimeUs, scalarTimeUs);
     double smallTimeUs = std::max(ctaComputeTimeUs * smallFraction +
                                     ctaCopies * smallBytes / (scaledCtas * smallChunkCtaBw * bytesPerUsPerGbps),
                                   peakTransferTimeUs * smallFraction);
     double fullTimeUs = bandwidthBoundTimeUs * fullFraction;
     bandwidthBoundTimeUs = endsTimeUs + smallTimeUs + fullTimeUs;
+  }
+  if (kernelId == ncclSymkKernelId_ReduceScatter_LDMC) {
+    // reduceMultimem distributes complete 4 KiB chunks across all CTA warps,
+    // then processes the remainder one element per thread. Assume aligned pointers.
+    size_t tailBytes = logicalBytes % ncclSymkMultimemDeepBytePerChunk;
+    size_t packedBytes = logicalBytes - tailBytes;
+    size_t threads = size_t(activeCtas) * ncclSymkMaxThreads;
+    size_t scalarIterations = divUp(tailBytes, threads * typeSize);
+    // Scalar latency raises tail time above its bandwidth limit; zero is neutral.
+    double scalarBandwidthTimeUs = bandwidthBoundTimeUs * double(tailBytes) / logicalBytes;
+    double scalarTimeUs = tuning->reduceScalarLatUs * scalarIterations;
+    bandwidthBoundTimeUs += std::max(0.0, scalarTimeUs - scalarBandwidthTimeUs);
+    extraLatencyUs += packedBytes > 0 ? tuning->reducePackedLatUs : 0.0;
   }
   double estimateUs;
   if (isLowLatencyMulticast) {

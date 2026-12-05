@@ -44,7 +44,7 @@ struct ncclTransport nvlsTransport = {"NVLS",
 static ncclResult_t nvlsFreeUc(struct ncclComm* comm, struct ncclNvlsUcSegment* uc) {
   if (uc->ptr) {
     INFO(NCCL_NVLS, "NVLS release UC handle %llx ptr %p size %zu", uc->handle, uc->ptr, uc->size);
-    // Unmaps/frees/releases and untracks the persistent ncclMemTrack entry from nvlsAllocBindUc.
+    // Unmaps/frees/releases and untracks the ncclMemTrack entry from nvlsAllocBindUc.
     NCCLCHECK(ncclCuMemFree(uc->ptr, comm->memManager));
     memset(uc, 0, sizeof(*uc));
   }
@@ -58,9 +58,11 @@ static ncclResult_t nvlsFreeUc(struct ncclComm* comm, struct ncclNvlsUcSegment* 
 
 NCCL_PARAM(NvlsEnable, "NVLS_ENABLE", 2);
 NCCL_PARAM(NvlsChunkSize, "NVLS_CHUNKSIZE", 128 * 1024);
+NCCL_PARAM(NvlsTmaScatter, "NVLS_TMA_SCATTER", -1);
+NCCL_PARAM(NvlsTmaScatterTileBytes, "NVLS_TMA_SCATTER_TILE_BYTES", 64 * 1024);
 NCCL_PARAM(NvlsTreeMaxChunkSize, "NVLSTREE_MAX_CHUNKSIZE", -2);
 // NVLS staging FIFO layout:
-//  -1: automatic (layout 2 for multi-node Rubin+, layout 1 for single-node Rubin+, layout 0 otherwise)
+//  -1: automatic (layout 2 for Rubin+, layout 0 otherwise)
 //   0: [head][dir][channel][slot]
 //   1: [channel][slot][head][dir]   (all streams of a channel at one step are contiguous)
 //   2: [slot][channel][head][dir]   (all streams of all channels at one step are contiguous)
@@ -79,8 +81,7 @@ static ncclResult_t ncclNvlsGetFifoLayout(struct ncclComm* comm, int* layout) {
     return ncclSuccess;
   }
 
-  // On Rubin and later, use layout 2 for multi-node and layout 1 for single-node communicators.
-  *layout = (comm->nNodes == 1) ? 1 : 2;
+  *layout = 2;
   for (int r = 0; r < comm->nRanks; r++) {
     if (!RUBIN_AND_LATER(comm->peerInfo[r].cudaCompCap)) {
       *layout = 0;
@@ -120,18 +121,18 @@ static ncclResult_t ncclNvlsTreeRubinTuning(struct ncclComm* comm, int* nChannel
   // TODO: Move this chunk-size policy into the pipeline cost model once it models NVLSTree pipelining and supports
   // chunk-size selection.
   // NVLSTree chunk-size formula on Vera Rubin (capped at 512 KiB):
-  // - 32 KiB * devsPerNic: NET/IB splits each chunk across devsPerNic QPs, and per-QP writes < 32 KiB degrade
-  //   network throughput empirically.
+  // - devsPerNicFactor: doubles the 64 KiB base chunk when > 2 NIC devices are fused per vNIC so per-QP writes
+  //   remain >= 32 KiB.
   // - ranksPerDomainFactor: scales chunk size up when a domain has < 32 GPUs (e.g. 2x at 16 GPUs, 4x at 8 GPUs),
   //   since fewer GPUs per domain means fewer parallel network streams keeping the fabric busy.
   // - multiDomainChunkFactor: doubles chunk size for > 2 domains to amortize the extra inter-domain tree hops.
   int ranksPerDomainFactor = pow2Up(DIVUP(32, nRanksPerDomain));
   int multiDomainChunkFactor = nDomains > 2 ? 2 : 1;
-  int devsPerNic = pow2Up(std::max(2, comm->maxDevsPerNic));
-  *chunkSize = std::min(512 * 1024, 32 * 1024 * devsPerNic * ranksPerDomainFactor * multiDomainChunkFactor);
+  int devsPerNicFactor = (comm->maxDevsPerNic > 2) ? 2 : 1;
+  *chunkSize = std::min(512 * 1024, 64 * 1024 * devsPerNicFactor * ranksPerDomainFactor * multiDomainChunkFactor);
   *nChannels = comm->nvlsChannels;
-  INFO(NCCL_INIT, "NVLSTree topology tuning: domains %d ranksPerDomain %d devsPerNic %d chunkSize %d", nDomains,
-       nRanksPerDomain, devsPerNic, *chunkSize);
+  INFO(NCCL_INIT, "NVLSTree topology tuning: domains %d ranksPerDomain %d maxDevsPerNic %d chunkSize %d", nDomains,
+       nRanksPerDomain, comm->maxDevsPerNic, *chunkSize);
   return ncclSuccess;
 }
 
@@ -246,6 +247,17 @@ ncclResult_t ncclNvlsTuning(struct ncclComm* comm) {
 ncclResult_t ncclNvlsInit(struct ncclComm* comm) {
   comm->nvlsSupport = 0;
   comm->nvlsChannels = 0;
+  comm->nvlsTmaScatterTileBytes = 0;
+
+  int64_t tmaEnabled = ncclParamNvlsTmaScatter();
+  int64_t tmaTileBytes = ncclParamNvlsTmaScatterTileBytes();
+  if (tmaEnabled < -1 || tmaEnabled > 1 || !ncclNvlsTmaScatterValidTile(tmaTileBytes)) {
+    WARN("NVLS TMA scatter requires NCCL_NVLS_TMA_SCATTER in {-1, 0, 1} and "
+         "NCCL_NVLS_TMA_SCATTER_TILE_BYTES in [%d, %d], divisible by 16 (got %ld, %ld)",
+         ncclNvlsTmaScatterMinTileBytes, ncclNvlsTmaScatterMaxTileBytes, tmaEnabled, tmaTileBytes);
+    return ncclInvalidArgument;
+  }
+  if (tmaEnabled == 1) comm->nvlsTmaScatterTileBytes = (int)tmaTileBytes;
 
   if (comm->hasMultiRankNvml) {
     if (ncclParamNvlsEnable() == 1) {
@@ -326,9 +338,10 @@ static ncclResult_t nvlsAllocBindUc(struct ncclComm* comm, const struct ncclMcPa
   CUCHECKGOTO(cuMemMap((CUdeviceptr)ucptr, ucsize, 0, ucHandle, 0), ret, fail2);
   CUCHECKGOTO(cuMemSetAccess((CUdeviceptr)ucptr, ucsize, &comm->nvlsResources->accessDesc, 1), ret, fail3);
   NCCLCHECKGOTO(ncclCudaMemsetSync(ucptr, 0, ucsize, stream), ret, fail3);
-  // Track NVLS buffer as persistent memory
-  NCCLCHECKGOTO(ncclMemTrack(comm->memManager, ucptr, ucsize, ucHandle, ncclCuMemHandleType, ncclMemPersist), ret,
-                fail3);
+  // Retain NVLS backing during MEM; its multicast lifecycle remains separate.
+  NCCLCHECKGOTO(ncclMemTrack(comm->memManager, ucptr, ucsize, ucHandle, ncclCuMemHandleType, ncclMemOffload,
+                             ncclMemPersistHint),
+                ret, fail3);
 
   // intra-node barrier to mitigate the possible hang in cuMulticastBindMem during abort
   NCCLCHECKGOTO(bootstrapIntraNodeBarrier(comm->bootstrap, comm->localRankToRank, comm->localRank, comm->localRanks,
@@ -368,12 +381,16 @@ ncclResult_t ncclNvlsBufferSetup(struct ncclComm* comm) {
   int nChannels = -1;
   cudaStream_t deviceStream, hostStream;
 
-  if (!ncclNvlsTransportEnabled(comm) || comm->nvlsResources->inited) return ncclSuccess;
+  if (!ncclNvlsTransportEnabled(comm) || comm->nvlsResources->nChannelsInited >= comm->nvlsChannels) {
+    return ncclSuccess;
+  }
   // initialize after checking ncclNvlsTransportEnabled(comm)
   nHeads = comm->channels[0].nvls.nHeads;
   headRank = comm->channels[0].nvls.headRank;
   resources = comm->nvlsResources;
-  nChannels = comm->nvlsChannels;
+  // Lay out the buffers by the channel count of the comm that owns the resources. A split child
+  // sharing them may use fewer channels and may reach this point before its parent does.
+  nChannels = resources->nChannels;
   nvlsStepSize = comm->nvlsChunkSize;
   buffSize = nvlsStepSize * NCCL_STEPS;
   nvlsPerRankSize = nChannels * 2 * buffSize;
@@ -393,8 +410,8 @@ ncclResult_t ncclNvlsBufferSetup(struct ncclComm* comm) {
   NCCLCHECKGOTO(ncclStrongStreamAcquire(ncclCudaGraphNone(comm->config.graphUsageMode), &comm->sharedRes->deviceStream,
                                         /*concurrent=*/false, &deviceStream),
                 res, fail);
-  // A prior setup attempt may have bound the data slice and then failed (inited
-  // still false); the slice offset is fixed, so reuse that binding.
+  // A prior setup attempt may have bound the data slice and then failed (nChannelsInited
+  // not advanced); the slice offset is fixed, so reuse that binding.
   if (resources->dataUc.ptr == NULL) {
     NCCLCHECKGOTO(nvlsAllocBindUc(comm, &resources->dataPartition, nvlsTotalSize, deviceStream, &resources->dataUc),
                   res, fail);
@@ -402,7 +419,9 @@ ncclResult_t ncclNvlsBufferSetup(struct ncclComm* comm) {
 
   for (int h = 0; h < nHeads; h++) {
     int nvlsPeer = comm->nRanks + 1 + h;
-    for (int c = 0; c < nChannels; c++) {
+    // Channel peers are shared with the other comms using these resources; only wire the ones
+    // that have not been wired yet, and leave those already in use untouched.
+    for (int c = resources->nChannelsInited; c < comm->nvlsChannels; c++) {
       struct ncclChannel* channel = comm->channels + c;
       struct ncclChannelPeer* peer = channel->peers[nvlsPeer];
 
@@ -445,12 +464,11 @@ ncclResult_t ncclNvlsBufferSetup(struct ncclComm* comm) {
   NCCLCHECKGOTO(bootstrapIntraNodeBarrier(comm->bootstrap, comm->localRankToRank, comm->localRank, comm->localRanks,
                                           comm->localRankToRank[0]),
                 res, fail);
-  comm->nvlsResources->inited = true;
+  resources->nChannelsInited = comm->nvlsChannels;
 
 exit:
   return res;
 fail:
-  comm->nvlsResources->inited = false;
   goto exit;
 }
 
@@ -548,7 +566,7 @@ ncclResult_t ncclNvlsSetup(struct ncclComm* comm, struct ncclComm* parent) {
     const uint32_t nvlsStepStride = (uint32_t)nvlsStepStrideBytes;
 
     NCCLCHECKGOTO(ncclCalloc(&comm->nvlsResources, 1), res, fail);
-    comm->nvlsResources->inited = false;
+    comm->nvlsResources->nChannelsInited = 0;
     comm->nvlsResources->refCount = 1;
     comm->nvlsResources->nChannels = nChannels;
     comm->nvlsResources->nHeads = nHeads;
@@ -694,6 +712,9 @@ ncclResult_t ncclNvlsSetup(struct ncclComm* comm, struct ncclComm* parent) {
     comm->nvlsResources->nvlsShmem.maxTypeSize = typeSize;
   }
 
+  if (ncclParamNvlsTmaScatter() == -1 && comm->nvlsResources->fifoLayout == 2)
+    comm->nvlsTmaScatterTileBytes = (int)ncclParamNvlsTmaScatterTileBytes();
+
 exit:
   free(parentSlots);
   return res;
@@ -708,6 +729,7 @@ ncclResult_t ncclNvlsFree(struct ncclComm* comm) {
   if (resources == NULL) return ncclSuccess;
 
   if (ncclAtomicRefCountDecrement(&resources->refCount) == 0) {
+    if (resources->devPeersSlab) ncclCudaFree(resources->devPeersSlab, comm->memManager);
     if (!comm->MNNVL && resources->nvlsShmemHandle) NCCLCHECKIGNORE(ncclShmClose(resources->nvlsShmemHandle), ret);
 
     if (resources->creditUc.ptr) {
@@ -949,6 +971,7 @@ fail:
 
 ncclResult_t ncclNvlsInit(struct ncclComm* comm) {
   comm->nvlsChannels = 0;
+  comm->nvlsTmaScatterTileBytes = 0;
   return ncclSuccess;
 }
 

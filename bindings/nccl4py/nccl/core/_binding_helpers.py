@@ -18,12 +18,10 @@ exposes its members as properties. Two roles sit above it:
   available as ``obj._lowpp``.
 """
 
-from __future__ import annotations
-
 import reprlib
 from dataclasses import field as dataclass_field, fields as dataclass_fields
 from enum import Enum, auto
-from typing import Any, ClassVar, TypeVar
+from typing import Any, ClassVar, Self
 
 __all__ = ["PassBy", "Field", "LowppSpec", "LowppView"]
 
@@ -157,9 +155,6 @@ class LowppSpec:
         return lowpp
 
 
-_ViewT = TypeVar("_ViewT", bound="LowppView")
-
-
 class LowppView:
     """Base for a read-only, live view over a lowpp struct returned by NCCL.
 
@@ -198,7 +193,7 @@ class LowppView:
         raise TypeError(f"{type(self).__name__} objects are returned by NCCL APIs")
 
     @classmethod
-    def _from_lowpp(cls: type[_ViewT], lowpp: Any) -> _ViewT:
+    def _from_lowpp(cls, lowpp: Any) -> Self:
         if not isinstance(lowpp, cls._lowpp_cls):
             raise TypeError(
                 f"{cls.__name__} wraps {cls._lowpp_cls.__name__}, got "

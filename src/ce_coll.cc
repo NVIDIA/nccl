@@ -10,15 +10,17 @@
 #include <cuda.h>
 #include "cudawrap.h"
 #include "ce_coll.h"
+#include "ce_allgather_schedule.h"
 #include "alloc.h"
 #include "enqueue.h"
 #include "tuning.h"
+#include "progress_monitor.h"
 
-// User override: when set (>= 0) the cost model is bypassed and this byte
-// threshold decides multicast (sendSize <= threshold). -1 (unset) -> cost model.
-NCCL_PARAM(CeCollAgMulticastThreshold, "CE_COLL_AG_MULTICAST_THRESHOLD", -1);
+#include <algorithm>
 
-// Captured batch copies are opt-in until their performance benefits are fully understood.
+NCCL_PARAM(CeCollEnable, "CE_COLL_ENABLE", 1);
+
+// Graph batching remains opt-in for copy lists without an explicit preference.
 NCCL_PARAM(CeBatchCaptureEnable, "CE_BATCH_CAPTURE_ENABLE", 0);
 
 // Chunk size used when a cudaMemcpyBatchAsync CE data batch requests
@@ -26,20 +28,12 @@ NCCL_PARAM(CeBatchCaptureEnable, "CE_BATCH_CAPTURE_ENABLE", 0);
 NCCL_PARAM(CeChunkSize, "CE_CHUNK_SIZE", 8 * 1024 * 1024);
 
 // On CUDA 13.1+, cudaMemcpyFlagPreferOverlapWithCompute is honored on non-Tegra platforms for cudaMemcpyBatchAsync.
-// When set, intra-device copies offload to the CE. NCCL sets this flag on NCCL_CTA_POLICY=ZERO when NCCL_CE_INTRA_GPU_MEMCPY_ENABLE=1 (default).
-// Set to 0 to omit the flag and leave intra-device self-copies on SMs.
+// NCCL requests CE offload for intra-device copies whenever NCCL_CE_INTRA_GPU_MEMCPY_ENABLE=1 (default), regardless of CTA policy.
+// Set to 0 to omit the CE offload preference.
 NCCL_PARAM(CeMemcpyOverlapEnable, "CE_INTRA_GPU_MEMCPY_ENABLE", 1);
 
 // Static constant for graph synchronization
 static const uint32_t GRAPH_SYNC_VALUE = 1;
-
-// Static constants for intra-batch synchronization to improve CE collective performance with large scale
-// Frequency of intra-batch synchronization
-static const uint32_t CE_COLL_INTRA_BATCH_SYNC_FREQ = 8;
-// Message threshold for intra-batch synchronization
-static const uint64_t CE_COLL_INTRA_BATCH_SYNC_MSG_THRESHOLD = 512 * 1024 * 1024;
-// cudaMemcpyBatchAsync supports CUDA graph capture starting with CUDA 13.5.
-static const int CE_COLL_MEMCPY_BATCH_CAPTURE_DRIVER_VERSION = 13050;
 
 // Maximum size of a single sub-chunk for hierarchical collective
 static constexpr size_t HIER_COLL_MAX_CHUNK_SIZE = 64 * 1024 * 1024;
@@ -60,10 +54,6 @@ static constexpr size_t HIER_COLL_AG_RING_MIN_HALF_AWARE_CHUNK = 8 * 1024 * 1024
 // second one costs a narrower chunk, which small messages do not earn back.
 static constexpr int64_t HIER_COLL_AG_RING_MULTI_CTX_THRESHOLD_DEFAULT = 4 * 1024 * 1024;
 
-// Ring selection: a positive value enables the rail ring, while zero or a
-// negative value keeps the Direct path, which is the default.
-NCCL_PARAM(HierCeCollAgRailRingEnable, "HIER_CE_COLL_AG_RAIL_RING_ENABLE", -1);
-
 // Per-peer transfer size (bytes) below which hierarchical CE collectives keep
 // their inter-node rail on a single internal RMA context. Off by default (-1;
 // 0 is equivalent): the collectives assign whole peers to contexts at full
@@ -77,19 +67,24 @@ NCCL_PARAM(RmaMultiCtxThreshold, "RMA_MULTI_CTX_THRESHOLD", -1);
 // Values above NCCL_NUM_RMA_INT_CTX are clamped.
 NCCL_PARAM(HierCeCollNumCtx, "HIER_CE_COLL_NUM_CTX", -1);
 
+static constexpr size_t HIER_COLL_GEOMETRIC_TAIL_MIN_CHUNK = 1 * 1024 * 1024;
+static constexpr int HIER_COLL_AG_NUM_CTX_DEFAULT = 4;
+static constexpr int64_t HIER_COLL_AG_MULTI_CTX_THRESHOLD_DEFAULT = 4 * 1024 * 1024;
+NCCL_PARAM(HierCeCollAgMultiCtxThreshold, "HIER_CE_COLL_AG_MULTI_CTX_THRESHOLD", -1);
+NCCL_PARAM(HierCeCollAgRailPipeDepth, "HIER_CE_COLL_AG_RAIL_PIPE_DEPTH", -1);
+NCCL_PARAM(HierCeCollAgGeometricTail, "HIER_CE_COLL_AG_GEOMETRIC_TAIL", 1);
+
 // Decide multicast vs unicast for CE AllGather: a CE-only tuning mask lets
 // ncclTuningCompute pick the fastest CE method (UC vs MC).
-int ncclCeAllGatherUseMulticast(struct ncclComm* comm, size_t perRankBytes, int captured, int inPlace) {
-  if (!comm->symkState.hasLsaMultimem) return 0;
-
-  int64_t thresholdOverride = comm->ceColl.agMulticastThreshold;
-  if (thresholdOverride >= 0) {
-    return ((int64_t)perRankBytes <= thresholdOverride) ? 1 : 0;
-  }
+ncclResult_t ncclCeAllGatherUseMulticast(struct ncclComm* comm, size_t perRankBytes, int captured, int inPlace,
+                                         bool* multicast) {
+  *multicast = false;
+  if (!comm->symkState.hasLsaMultimem) return ncclSuccess;
 
   struct ncclTuningInput_t input = {};
   input.comm = comm;
-  input.tuningMask = NCCL_TUNING_MASK_CE;
+  input.tuningMask = ncclTuningMask::bit(NCCL_TUNING_CE_METHOD_ID_OFFSET + ncclCeMethodId_AllGather_UC) |
+                     ncclTuningMask::bit(NCCL_TUNING_CE_METHOD_ID_OFFSET + ncclCeMethodId_AllGather_MC);
   input.func = ncclFuncAllGather;
   input.datatype = ncclInt8;
   input.nBytes = perRankBytes;
@@ -98,8 +93,9 @@ int ncclCeAllGatherUseMulticast(struct ncclComm* comm, size_t perRankBytes, int 
   input.inPlace = inPlace;
 
   struct ncclTuningResult_t result = NCCL_TUNING_RESULT_INIT;
-  if (ncclTuningCompute(&input, &result) != ncclSuccess) return 0;
-  return (result.ceMethodId == ncclCeMethodId_AllGather_MC) ? 1 : 0;
+  NCCLCHECK(ncclTuningCompute(&input, &result));
+  *multicast = result.ceMethodId == ncclCeMethodId_AllGather_MC;
+  return ncclSuccess;
 }
 
 ncclResult_t ncclCeInit(struct ncclComm* comm) {
@@ -128,9 +124,6 @@ ncclResult_t ncclCeInit(struct ncclComm* comm) {
   comm->ceColl.baseUCSymComplPtr = (uint8_t*)comm->ceColl.ceSyncWin->userPtr + comm->ceColl.baseUCSymComplOffset;
   comm->ceColl.ceSeqNum = 0;
   comm->ceColl.useCompletePtr = false;
-  comm->ceColl.intraBatchSyncFreq = CE_COLL_INTRA_BATCH_SYNC_FREQ;
-  comm->ceColl.intraBatchSyncMsgThreshold = CE_COLL_INTRA_BATCH_SYNC_MSG_THRESHOLD;
-  comm->ceColl.agMulticastThreshold = (int64_t)ncclParamCeCollAgMulticastThreshold();
   comm->ceColl.initialized = true;
   NCCLCHECKGOTO(ncclCudaMemcpy(comm->ceColl.ceSeqNumDev + 1, (uint32_t*)&GRAPH_SYNC_VALUE, 1), ret, fail);
   INFO(NCCL_INIT, "Init CE, rank %d baseUCSymReadyPtr %p, baseUCSymComplPtr %p, seq num %d", comm->rank,
@@ -193,6 +186,10 @@ bool ncclCeImplemented(ncclFunc_t coll, int /*ncclDevRedOp_t*/ red, ncclDataType
 
 bool ncclCeAvailable(struct ncclComm* comm, ncclFunc_t coll, int /*ncclDevRedOp_t*/ red, ncclDataType_t ty,
                      ncclSymRegType_t winRegType, struct ncclDevrWindow* sendWin, struct ncclDevrWindow* recvWin) {
+  if (!ncclParamCeCollEnable()) {
+    TRACE(NCCL_TUNING, "Skipping CE collective: disabled by NCCL_CE_COLL_ENABLE");
+    return false;
+  }
   if (!ncclCeImplemented(coll, red, ty)) {
     TRACE(NCCL_TUNING, "Skipping CE collective: not implemented");
     return false;
@@ -396,6 +393,7 @@ exit:
   params->numOps = 0;
   params->chunking = false;
   params->intraBatchSync = false;
+  params->preferBatch = false;
 #if CUDART_VERSION >= 12080
   params->attrs = attrs;
   params->attrIdxs = attrIdxs;
@@ -428,6 +426,7 @@ void ncclCeFreeBatchOpsParams(struct ncclCeBatchOpsParams* params) {
   params->numOps = 0;
   params->chunking = false;
   params->intraBatchSync = false;
+  params->preferBatch = false;
 #if CUDART_VERSION >= 12080
   if (params->attrs) free(params->attrs);
   params->attrs = nullptr;
@@ -498,6 +497,7 @@ ncclResult_t ncclCeLaunchBatchOps(struct ncclComm* comm, struct ncclCeBatchOpsPa
   struct ncclProfilerEventRef ceBatchHandle = {};
   bool capturing = ncclCudaGraphValid(comm->planner.capturingGraph);
   bool isLegacyStream = false;
+  bool useMemcpyBatch = false;
 
   // Start CE batch profiling (no-op if profilerArgs is nullptr)
   NCCLCHECKGOTO(ncclProfilerStartCeBatchEvent(comm, profilerArgs, params, stream, &ceBatchHandle), ret, fail);
@@ -513,127 +513,109 @@ ncclResult_t ncclCeLaunchBatchOps(struct ncclComm* comm, struct ncclCeBatchOpsPa
     NCCLCHECKGOTO(ncclCudaStreamIsLegacyNull(stream, &isLegacyStream), ret, fail);
   }
 
-  if (comm->rank == 0 && capturing && ncclParamCeBatchCaptureEnable() && !isLegacyStream && CUDART_VERSION >= 12080 &&
-      driverVersion >= CE_COLL_MEMCPY_BATCH_CAPTURE_DRIVER_VERSION) {
+  useMemcpyBatch = ncclCeMemcpyBatchSupported(driverVersion, capturing, isLegacyStream) &&
+                   (!capturing || params->preferBatch || ncclParamCeBatchCaptureEnable());
+  if (comm->rank == 0 && capturing && useMemcpyBatch) {
     static int reported = 0;
     if (COMPILER_ATOMIC_EXCHANGE(&reported, 1, std::memory_order_relaxed) == 0)
       INFO(NCCL_INIT, "cudaMemcpyBatchAsync enabled under graph capture");
   }
 
-  // Fall back during capture unless batch copies are enabled and supported, or with a legacy stream.
-  if ((capturing && (!ncclParamCeBatchCaptureEnable() || CUDART_VERSION < 12080 ||
-                     driverVersion < CE_COLL_MEMCPY_BATCH_CAPTURE_DRIVER_VERSION)) ||
-      isLegacyStream) {
+  if (!useMemcpyBatch) {
     for (int i = 0; i < params->numOps; i++) {
       CUDACHECKGOTO(cudaMemcpyAsync((void*)params->dsts[i], (void*)params->srcs[i], params->sizes[i],
                                     cudaMemcpyDeviceToDevice, stream),
                     ret, fail);
 
-      if (params->intraBatchSync && ((i + 1) % comm->ceColl.intraBatchSyncFreq == 0) && ((i + 1) < params->numOps)) {
+      if (params->intraBatchSync && ((i + 1) % ncclCeBatchCopyPlan::syncFreq == 0) && ((i + 1) < params->numOps)) {
         NCCLCHECKGOTO(ncclMemOpSync(comm, stream, profilerArgs), ret, fail);
       }
     }
     // WORKAROUND: This is a workaround to ensure that there is always an even number of intra-batch
     // synchronization operations.
     if (params->intraBatchSync &&
-        ((params->numOps + comm->ceColl.intraBatchSyncFreq - 1) / comm->ceColl.intraBatchSyncFreq) % 2 == 0) {
+        ((params->numOps + ncclCeBatchCopyPlan::syncFreq - 1) / ncclCeBatchCopyPlan::syncFreq) % 2 == 0) {
       NCCLCHECKGOTO(ncclMemOpSync(comm, stream, profilerArgs), ret, fail);
     }
   } else {
-    if (CUDART_VERSION >= 12080 && driverVersion >= 12080) {
 #if CUDART_VERSION >= 12080
-      // Use batch copy when supported for this stream and capture state.
-      params->attrs[0] = {};
-      params->attrs[0].srcAccessOrder = cudaMemcpySrcAccessOrderStream;
-      if (ncclParamCeMemcpyOverlapEnable()) {
-        params->attrs[0].flags = cudaMemcpyFlagPreferOverlapWithCompute;
+    // Use batch copy when supported for this stream and capture state.
+    params->attrs[0] = {};
+    params->attrs[0].srcAccessOrder = cudaMemcpySrcAccessOrderStream;
+    if (ncclParamCeMemcpyOverlapEnable()) {
+      params->attrs[0].flags = cudaMemcpyFlagPreferOverlapWithCompute;
+    }
+    params->attrIdxs[0] = 0;
+    params->numAttrs = 1;
+
+    if (params->chunking && ceChunkSize > 0) {
+      NCCLCHECKGOTO(ncclCeLaunchChunkedMemcpyBatchAsync(params, ceChunkSize, stream), ret, fail);
+    } else if (params->intraBatchSync) {
+      // Find the maximum transfer size to determine number of rounds
+      size_t maxSize = 0;
+      for (int i = 0; i < params->numOps; i++) {
+        if (params->sizes[i] > maxSize) {
+          maxSize = params->sizes[i];
+        }
       }
-      params->attrIdxs[0] = 0;
-      params->numAttrs = 1;
 
-      if (params->chunking && ceChunkSize > 0) {
-        NCCLCHECKGOTO(ncclCeLaunchChunkedMemcpyBatchAsync(params, ceChunkSize, stream), ret, fail);
-      } else if (params->intraBatchSync) {
-        // Find the maximum transfer size to determine number of rounds
-        size_t maxSize = 0;
-        size_t totalSize = 0;
+      ncclCeBatchCopyPlan copyPlan(params->numOps, maxSize);
+
+      size_t numTmpOps = params->numOps * copyPlan.rounds;
+
+      // Allocate temporary arrays for all chunked operations
+      // Use ncclUniqueArrayPtr for automatic cleanup on any exit path
+      ncclUniqueArrayPtr<void*> tmpDsts{nullptr};
+      ncclUniqueArrayPtr<void*> tmpSrcs{nullptr};
+      ncclUniqueArrayPtr<size_t> tmpSizes{nullptr};
+
+      NCCLCHECKGOTO(ncclCalloc(tmpDsts, numTmpOps), ret, fail);
+      NCCLCHECKGOTO(ncclCalloc(tmpSrcs, numTmpOps), ret, fail);
+      NCCLCHECKGOTO(ncclCalloc(tmpSizes, numTmpOps), ret, fail);
+
+      int opIdx = 0;
+      for (size_t round = 0; round < copyPlan.rounds; round++) {
+        size_t offset = round * copyPlan.chunkBytes;
+        // Prepare chunk transfers for this round
         for (int i = 0; i < params->numOps; i++) {
-          if (params->sizes[i] > maxSize) {
-            maxSize = params->sizes[i];
-          }
-          totalSize += params->sizes[i];
-        }
+          int index = (i + round) % params->numOps;
+          if (offset < params->sizes[index]) {
+            size_t remainingSize = params->sizes[index] - offset;
+            size_t currentChunkSize = std::min(remainingSize, copyPlan.chunkBytes);
 
-        size_t chunkSize = comm->ceColl.intraBatchSyncMsgThreshold / params->numOps;
-        int numRounds = (maxSize + chunkSize - 1) / chunkSize;
-
-        size_t numTmpOps = params->numOps * numRounds;
-
-        // Allocate temporary arrays for all chunked operations
-        // Use ncclUniqueArrayPtr for automatic cleanup on any exit path
-        ncclUniqueArrayPtr<void*> tmpDsts{nullptr};
-        ncclUniqueArrayPtr<void*> tmpSrcs{nullptr};
-        ncclUniqueArrayPtr<size_t> tmpSizes{nullptr};
-
-        NCCLCHECKGOTO(ncclCalloc(tmpDsts, numTmpOps), ret, fail);
-        NCCLCHECKGOTO(ncclCalloc(tmpSrcs, numTmpOps), ret, fail);
-        NCCLCHECKGOTO(ncclCalloc(tmpSizes, numTmpOps), ret, fail);
-
-        int opIdx = 0;
-        for (int round = 0; round < numRounds; round++) {
-          size_t offset = round * chunkSize;
-          // Prepare chunk transfers for this round
-          for (int i = 0; i < params->numOps; i++) {
-            int index = (i + round) % params->numOps;
-            if (offset < params->sizes[index]) {
-              size_t remainingSize = params->sizes[index] - offset;
-              size_t currentChunkSize = (remainingSize > chunkSize) ? chunkSize : remainingSize;
-
-              tmpDsts[opIdx] = (void*)((uint8_t*)params->dsts[index] + offset);
-              tmpSrcs[opIdx] = (void*)((uint8_t*)params->srcs[index] + offset);
-              tmpSizes[opIdx] = currentChunkSize;
-              opIdx++;
-            }
+            tmpDsts[opIdx] = (void*)((uint8_t*)params->dsts[index] + offset);
+            tmpSrcs[opIdx] = (void*)((uint8_t*)params->srcs[index] + offset);
+            tmpSizes[opIdx] = currentChunkSize;
+            opIdx++;
           }
         }
+      }
 
-        // Launch a single batch for all chunks
-        if (opIdx > 0) {
+      // Launch a single batch for all chunks
+      if (opIdx > 0) {
 #if CUDART_VERSION >= 13000
-          CUDACHECKGOTO(cudaMemcpyBatchAsync(tmpDsts.get(), tmpSrcs.get(), tmpSizes.get(), opIdx, params->attrs,
-                                             params->attrIdxs, params->numAttrs, stream),
-                        ret, fail);
-#else
-          CUDACHECKGOTO(cudaMemcpyBatchAsync(tmpDsts.get(), tmpSrcs.get(), tmpSizes.get(), opIdx, params->attrs,
-                                             params->attrIdxs, params->numAttrs, nullptr, stream),
-                        ret, fail);
-#endif
-        }
-      } else {
-        // Use single batch for all operations
-#if CUDART_VERSION >= 13000
-        CUDACHECKGOTO(cudaMemcpyBatchAsync(params->dsts, params->srcs, params->sizes, params->numOps, params->attrs,
+        CUDACHECKGOTO(cudaMemcpyBatchAsync(tmpDsts.get(), tmpSrcs.get(), tmpSizes.get(), opIdx, params->attrs,
                                            params->attrIdxs, params->numAttrs, stream),
                       ret, fail);
 #else
-        CUDACHECKGOTO(cudaMemcpyBatchAsync(params->dsts, params->srcs, params->sizes, params->numOps, params->attrs,
+        CUDACHECKGOTO(cudaMemcpyBatchAsync(tmpDsts.get(), tmpSrcs.get(), tmpSizes.get(), opIdx, params->attrs,
                                            params->attrIdxs, params->numAttrs, nullptr, stream),
                       ret, fail);
 #endif
       }
-#endif
     } else {
-      // For older CUDA versions, fall back to individual transfers.
-      for (int i = 0; i < params->numOps; i++) {
-        CUDACHECKGOTO(cudaMemcpyAsync((void*)params->dsts[i], (void*)params->srcs[i], params->sizes[i],
-                                      cudaMemcpyDeviceToDevice, stream),
-                      ret, fail);
-
-        if (params->intraBatchSync && ((i + 1) % comm->ceColl.intraBatchSyncFreq == 0) && ((i + 1) < params->numOps)) {
-          NCCLCHECKGOTO(ncclMemOpSync(comm, stream, profilerArgs), ret, fail);
-        }
-      }
+      // Use single batch for all operations
+#if CUDART_VERSION >= 13000
+      CUDACHECKGOTO(cudaMemcpyBatchAsync(params->dsts, params->srcs, params->sizes, params->numOps, params->attrs,
+                                         params->attrIdxs, params->numAttrs, stream),
+                    ret, fail);
+#else
+      CUDACHECKGOTO(cudaMemcpyBatchAsync(params->dsts, params->srcs, params->sizes, params->numOps, params->attrs,
+                                         params->attrIdxs, params->numAttrs, nullptr, stream),
+                    ret, fail);
+#endif
     }
+#endif
   }
 
 exit:
@@ -644,8 +626,69 @@ fail:
   goto exit;
 }
 
+static ncclResult_t ncclCeLsaBcast(struct ncclComm* comm, struct ncclCeCollArgs* args, cudaStream_t stream,
+                                   struct ncclDevrWindow* dstWin, size_t winOffset, const void* srcPtr, size_t bytes,
+                                   bool useMulticast) {
+  ncclResult_t ret = ncclSuccess;
+  int lsaSize = comm->devrState.lsaTeamSize;
+  int myLsaRank = comm->devrState.lsaTeamSelf;
+  struct ncclCeBatchOpsParams ops = {};
+  NCCLCHECKGOTO(ncclCeInitBatchOpsParams(&ops, lsaSize), ret, fail);
+  if (useMulticast) {
+    void* mcDstPtr;
+    NCCLCHECKGOTO(ncclDevrGetLsaTeamPtrMC(comm, dstWin, winOffset, ncclTeamLsa(comm), &mcDstPtr), ret, fail);
+    ops.srcs[ops.numOps] = (void*)srcPtr;
+    ops.dsts[ops.numOps] = mcDstPtr;
+    ops.sizes[ops.numOps++] = bytes;
+  } else {
+    uint8_t* selfDst = (uint8_t*)dstWin->userPtr + winOffset;
+    if ((const uint8_t*)srcPtr != selfDst) {
+      ops.srcs[ops.numOps] = (void*)srcPtr;
+      ops.dsts[ops.numOps] = selfDst;
+      ops.sizes[ops.numOps++] = bytes;
+    }
+    for (int r = 1; r < lsaSize; r++) {
+      int targetLsaRank = (myLsaRank + r) % lsaSize;
+      void* peerBuf;
+      NCCLCHECKGOTO(ncclDevrGetLsaRankPtr(comm, dstWin, winOffset, targetLsaRank, &peerBuf), ret, fail);
+      ops.srcs[ops.numOps] = (void*)srcPtr;
+      ops.dsts[ops.numOps] = peerBuf;
+      ops.sizes[ops.numOps++] = bytes;
+    }
+  }
+  NCCLCHECKGOTO(ncclCeLaunchBatchOps(comm, &ops, stream, args), ret, fail);
+exit:
+  ncclCeFreeBatchOpsParams(&ops);
+  return ret;
+fail:
+  goto exit;
+}
+
 // AllGather across the LSA team (intra-node only).
+// Single-copy algorithms retain payload profiling without consulting the batch API policy.
+static ncclResult_t ncclCeCopyAsync(struct ncclComm* comm, void* dst, void* src, size_t bytes, cudaStream_t stream,
+                                    struct ncclCeCollArgs* args) {
+  ncclResult_t ret = ncclSuccess;
+  struct ncclProfilerEventRef handle = {};
+  struct ncclCeBatchOpsParams copy = {};
+  copy.srcs = &src;
+  copy.dsts = &dst;
+  copy.sizes = &bytes;
+  copy.numOps = 1;
+  NCCLCHECKGOTO(ncclProfilerStartCeBatchEvent(comm, args, &copy, stream, &handle), ret, fail);
+  CUDACHECKGOTO(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, stream), ret, fail);
+exit:
+  NCCLCHECKIGNORE(ncclProfilerStopCeBatchEvent(comm, &handle, stream), ret);
+  return ret;
+fail:
+  goto exit;
+}
+
 ncclResult_t ncclCeAllGather(struct ncclComm* comm, struct ncclCeCollArgs* args, cudaStream_t stream) {
+  if (args->method != ncclCeMethodId_Auto && args->method != ncclCeMethodId_AllGather_UC &&
+      args->method != ncclCeMethodId_AllGather_MC)
+    return ncclInvalidArgument;
+
   ncclResult_t ret = ncclSuccess;
   int myLsaRank = comm->devrState.lsaTeamSelf;
   int lsaSize = comm->devrState.lsaTeamSize;
@@ -656,16 +699,18 @@ ncclResult_t ncclCeAllGather(struct ncclComm* comm, struct ncclCeCollArgs* args,
   size_t offset;
   struct ncclCeBatchOpsParams batchOpsParams = {};
 
-  NCCLCHECKGOTO(ncclCeInitBatchOpsParams(&batchOpsParams, lsaSize), ret, fail);
+  bool agUseMulticast = args->method == ncclCeMethodId_AllGather_MC;
+  if (args->method == ncclCeMethodId_Auto) {
+    NCCLCHECKGOTO(ncclCeAllGatherUseMulticast(
+                    comm, chunkBytes, ncclCudaGraphValid(comm->planner.capturingGraph),
+                    ncclAllGatherIsInPlace(args->sendBuff, args->recvBuff, myLsaRank, chunkBytes), &agUseMulticast),
+                  ret, fail);
+  }
+
+  if (!agUseMulticast) NCCLCHECKGOTO(ncclCeInitBatchOpsParams(&batchOpsParams, lsaSize), ret, fail);
 
   // Ensure all ranks are ready before starting transfers
   NCCLCHECKGOTO(ncclMemOpSync(comm, stream, args), ret, fail);
-
-  // declare-then-assign: NCCLCHECKGOTO's goto can't cross a scalar initialization.
-  bool agUseMulticast;
-  agUseMulticast =
-    ncclCeAllGatherUseMulticast(comm, chunkBytes, ncclCudaGraphValid(comm->planner.capturingGraph),
-                                ncclAllGatherIsInPlace(args->sendBuff, args->recvBuff, myLsaRank, chunkBytes));
 
   if (agUseMulticast) {
     // Multicast path: a single write to the multicast pointer covers
@@ -674,13 +719,15 @@ ncclResult_t ncclCeAllGather(struct ncclComm* comm, struct ncclCeCollArgs* args,
     void* mcDstPtr;
     offset = myRecvBuff - (uint8_t*)args->recvWin->userPtr;
     NCCLCHECKGOTO(ncclDevrGetLsaTeamPtrMC(comm, args->recvWin, offset, ncclTeamLsa(comm), &mcDstPtr), ret, fail);
-    batchOpsParams.srcs[batchOpsParams.numOps] = (void*)mySendBuff;
-    batchOpsParams.dsts[batchOpsParams.numOps] = (void*)mcDstPtr;
-    batchOpsParams.sizes[batchOpsParams.numOps] = chunkBytes;
-    batchOpsParams.numOps++;
-    batchOpsParams.intraBatchSync = false;
+    ncclCeMcCopyPlan copyPlan = ncclCeAllGatherMcCopyPlan(comm, chunkBytes);
+    for (size_t step = 0; step < copyPlan.numCopies; ++step) {
+      size_t off = copyPlan.offset(step);
+      NCCLCHECKGOTO(ncclCeCopyAsync(comm, (uint8_t*)mcDstPtr + off, mySendBuff + off, copyPlan.size(step), stream,
+                                    args),
+                    ret, fail);
+    }
   } else {
-    // Unicast path (original behaviour).
+    batchOpsParams.preferBatch = true;
     // Copy own data to receive buffer if operation is out-of-place.
     if (myRecvBuff != mySendBuff) {
       batchOpsParams.srcs[batchOpsParams.numOps] = (void*)mySendBuff;
@@ -698,12 +745,9 @@ ncclResult_t ncclCeAllGather(struct ncclComm* comm, struct ncclCeCollArgs* args,
       batchOpsParams.sizes[batchOpsParams.numOps] = chunkBytes;
       batchOpsParams.numOps++;
     }
-    batchOpsParams.intraBatchSync = (batchOpsParams.numOps > comm->ceColl.intraBatchSyncFreq &&
-                                     chunkBytes * batchOpsParams.numOps >= comm->ceColl.intraBatchSyncMsgThreshold);
+    batchOpsParams.intraBatchSync = ncclCeBatchCopyPlan(batchOpsParams.numOps, chunkBytes).intraBatchSync;
+    NCCLCHECKGOTO(ncclCeLaunchBatchOps(comm, &batchOpsParams, stream, args), ret, fail);
   }
-
-  // Launch the batch operations
-  NCCLCHECKGOTO(ncclCeLaunchBatchOps(comm, &batchOpsParams, stream, args), ret, fail);
 
   // Ensure all transfers are complete across all ranks
   NCCLCHECKGOTO(ncclMemOpSync(comm, stream, args), ret, fail);
@@ -756,8 +800,7 @@ ncclResult_t ncclCeAlltoAll(struct ncclComm* comm, struct ncclCeCollArgs* args, 
   }
 
   // Check if we need to perform intra-batch synchronization
-  batchOpsParams.intraBatchSync = (batchOpsParams.numOps > comm->ceColl.intraBatchSyncFreq &&
-                                   chunkBytes * batchOpsParams.numOps >= comm->ceColl.intraBatchSyncMsgThreshold);
+  batchOpsParams.intraBatchSync = ncclCeBatchCopyPlan(batchOpsParams.numOps, chunkBytes).intraBatchSync;
 
   // Launch the batch operations
   NCCLCHECKGOTO(ncclCeLaunchBatchOps(comm, &batchOpsParams, stream, args), ret, fail);
@@ -809,7 +852,7 @@ ncclResult_t ncclCeScatter(struct ncclComm* comm, struct ncclCeCollArgs* args, c
     for (int r = 1; r < lsaSize; r++) {
       int dstRank = (myLsaRank + r) % lsaSize;
       uint8_t* srcPtr = mySendBuff + dstRank * chunkBytes;
-      uint8_t* dstPtr = isInPlace ? myRecvBuff + dstRank * chunkBytes : myRecvBuff;
+      uint8_t* dstPtr = isInPlace ? mySendBuff + dstRank * chunkBytes : myRecvBuff;
 
       offset = dstPtr - (uint8_t*)args->recvWin->userPtr;
       NCCLCHECKGOTO(ncclDevrGetLsaRankPtr(comm, args->recvWin, offset, dstRank, &peerDstPtr), ret, fail);
@@ -887,6 +930,10 @@ fail:
 
 bool ncclHierCeAvailable(struct ncclComm* comm, ncclFunc_t coll, int /*ncclDevRedOp_t*/ red, ncclDataType_t ty,
                          ncclSymRegType_t winRegType, struct ncclDevrWindow* sendWin, struct ncclDevrWindow* recvWin) {
+  if (!ncclParamCeCollEnable()) {
+    TRACE(NCCL_TUNING, "Skipping hierarchical CE collective: disabled by NCCL_CE_COLL_ENABLE");
+    return false;
+  }
   if (!ncclCeImplemented(coll, red, ty)) {
     TRACE(NCCL_TUNING, "Skipping hierarchical CE collective: not implemented");
     return false;
@@ -951,12 +998,20 @@ struct ncclHierChunkPlan {
   //                          peer's perRankBytes slice
 };
 
+static size_t ncclHierCollUniformChunkBytes(size_t bytes, size_t count) {
+  if (count == 1) return bytes;
+  return std::max(HIER_COLL_CHUNK_ALIGN, bytes / count / HIER_COLL_CHUNK_ALIGN * HIER_COLL_CHUNK_ALIGN);
+}
+
+static size_t ncclHierCollSplitBytes(size_t bytes) {
+  return bytes / 2 / HIER_COLL_CHUNK_ALIGN * HIER_COLL_CHUNK_ALIGN;
+}
+
 // Build a uniform chunking plan
 // Every peer gets the same chunk list, last chunk per peer absorbs the remainder.
 static ncclResult_t ncclHierCollBuildChunk(size_t perRankBytes, int nPeers, size_t maxChunk,
                                            struct ncclHierChunkPlan* outPlan) {
   ncclResult_t ret = ncclSuccess;
-  const size_t align = HIER_COLL_CHUNK_ALIGN;
 
   outPlan->nPeers = nPeers;
   outPlan->chunkStart = nullptr;
@@ -971,8 +1026,7 @@ static ncclResult_t ncclHierCollBuildChunk(size_t perRankBytes, int nPeers, size
     lastChunk = perRankBytes;
   } else {
     numChunks = (int)((perRankBytes + maxChunk - 1) / maxChunk);
-    uniformSize = (perRankBytes / numChunks / align) * align;
-    if (uniformSize < align) uniformSize = align;
+    uniformSize = ncclHierCollUniformChunkBytes(perRankBytes, numChunks);
     lastChunk = perRankBytes - uniformSize * (numChunks - 1);
   }
 
@@ -994,6 +1048,78 @@ static ncclResult_t ncclHierCollBuildChunk(size_t perRankBytes, int nPeers, size
     }
   }
 exit:
+  return ret;
+fail:
+  free(outPlan->chunkStart);
+  outPlan->chunkStart = nullptr;
+  free(outPlan->chunkBytes);
+  outPlan->chunkBytes = nullptr;
+  free(outPlan->chunkOff);
+  outPlan->chunkOff = nullptr;
+  goto exit;
+}
+
+static int ncclHierCollTailSplits(size_t count, int numCtx, size_t uniform, size_t last, size_t minChunk) {
+  if (numCtx <= 0 || count < (size_t)numCtx || count % numCtx != 0 || minChunk == 0) return 0;
+  size_t remaining = numCtx == 1 ? last : std::min(uniform, last);
+  int splits = 0;
+  for (size_t part = ncclHierCollSplitBytes(remaining); part >= minChunk; part = ncclHierCollSplitBytes(remaining)) {
+    remaining -= part;
+    splits++;
+  }
+  return splits;
+}
+
+static ncclResult_t ncclHierCollBuildGeometricTail(const struct ncclHierChunkPlan* basePlan, int numCtx,
+                                                   size_t minChunk, struct ncclHierChunkPlan* outPlan) {
+  ncclResult_t ret = ncclSuccess;
+  size_t* remaining = nullptr;
+  size_t* consumed = nullptr;
+  int nChunks = basePlan->nPeers == 1 ? basePlan->chunkStart[1] : 0;
+
+  outPlan->nPeers = 0;
+  outPlan->chunkStart = nullptr;
+  outPlan->chunkBytes = nullptr;
+  outPlan->chunkOff = nullptr;
+
+  if (nChunks == 0) return ncclSuccess;
+  int nLevels =
+    1 + ncclHierCollTailSplits(nChunks, numCtx, basePlan->chunkBytes[0], basePlan->chunkBytes[nChunks - 1], minChunk);
+  if (nLevels == 1) return ncclSuccess;
+
+  int leadingChunks = nChunks - numCtx;
+  int totalChunks = leadingChunks + numCtx * nLevels;
+  outPlan->nPeers = 1;
+  NCCLCHECKGOTO(ncclCalloc(&outPlan->chunkStart, 2), ret, fail);
+  NCCLCHECKGOTO(ncclCalloc(&outPlan->chunkBytes, totalChunks), ret, fail);
+  NCCLCHECKGOTO(ncclCalloc(&outPlan->chunkOff, totalChunks), ret, fail);
+  NCCLCHECKGOTO(ncclCalloc(&remaining, numCtx), ret, fail);
+  NCCLCHECKGOTO(ncclCalloc(&consumed, numCtx), ret, fail);
+
+  outPlan->chunkStart[0] = 0;
+  outPlan->chunkStart[1] = totalChunks;
+  for (int c = 0; c < leadingChunks; c++) {
+    outPlan->chunkBytes[c] = basePlan->chunkBytes[c];
+    outPlan->chunkOff[c] = basePlan->chunkOff[c];
+  }
+  for (int k = 0; k < numCtx; k++) remaining[k] = basePlan->chunkBytes[leadingChunks + k];
+
+  for (int level = 0; level < nLevels; level++) {
+    for (int k = 0; k < numCtx; k++) {
+      size_t part = remaining[k];
+      if (level + 1 < nLevels) {
+        part = ncclHierCollSplitBytes(remaining[k]);
+      }
+      int dst = leadingChunks + level * numCtx + k;
+      outPlan->chunkBytes[dst] = part;
+      outPlan->chunkOff[dst] = basePlan->chunkOff[leadingChunks + k] + consumed[k];
+      consumed[k] += part;
+      remaining[k] -= part;
+    }
+  }
+exit:
+  free(remaining);
+  free(consumed);
   return ret;
 fail:
   free(outPlan->chunkStart);
@@ -1085,6 +1211,7 @@ static int ncclHierCollRingNumCtx(struct ncclRmaProxyState* rmaProxyState, size_
   int64_t numCtxOverride = ncclParamHierCeCollNumCtx();
   int numCtx = ncclHierCollNumCtx(rmaProxyState, perRankBytes, rmaProxyState->numIntCtx);
   if (numCtxOverride > 0) return numCtx;
+  numCtx = std::min(numCtx, HIER_COLL_AG_NUM_CTX_DEFAULT);
   if (persistent) return 1;
   int64_t threshold = ncclParamRmaMultiCtxThreshold();
   if (threshold < 0) threshold = HIER_COLL_AG_RING_MULTI_CTX_THRESHOLD_DEFAULT;
@@ -1132,6 +1259,30 @@ static size_t ncclHierCollRingChunkWidth(size_t perRankBytes, size_t cwBytes, si
   return std::min(maxChunk, halfAware);
 }
 
+ncclHierCeChunkConfig ncclHierCeAllGatherChunkConfig(size_t perRankBytes, int numCtx, ncclCeMethodId method) {
+  size_t bytes = perRankBytes;
+  size_t width, roundChunks = 0;
+  bool pipe = method == ncclCeMethodId_AllGather_HierPipe;
+  if (pipe && bytes == 0) return {1, 0, 0};
+  if (method == ncclCeMethodId_AllGather_HierRing) {
+    size_t cw = perRankBytes <= 1 ? perRankBytes : perRankBytes / 2;
+    size_t ccw = perRankBytes - cw;
+    width = ncclHierCollRingChunkWidth(perRankBytes, cw, ccw, numCtx);
+    bytes = std::max(cw, ccw);
+    roundChunks = DIVUP(cw, width) + DIVUP(ccw, width);
+  } else {
+    width = ncclHierCollChunkWidth(perRankBytes, pipe ? numCtx : 1);
+  }
+  size_t count = DIVUP(bytes, width);
+  int tailSplits = 0;
+  if (pipe && ncclParamHierCeCollAgGeometricTail()) {
+    size_t uniform = ncclHierCollUniformChunkBytes(bytes, count);
+    size_t last = bytes - (count - 1) * uniform;
+    tailSplits = ncclHierCollTailSplits(count, numCtx, uniform, last, HIER_COLL_GEOMETRIC_TAIL_MIN_CHUNK);
+  }
+  return {count, tailSplits, roundChunks};
+}
+
 // Cross-node rail-sync entry barrier for the hierarchical CE collectives.
 static ncclResult_t ncclRailSync(struct ncclComm* comm, struct ncclRmaProxyCtx* rmaProxyCtx,
                                  struct ncclKernelPlan* plan, int ctx, cudaStream_t stream) {
@@ -1171,7 +1322,7 @@ static ncclResult_t ncclRailSync(struct ncclComm* comm, struct ncclRmaProxyCtx* 
       NCCLCHECKGOTO(ncclRmaProxyPutBuildOp(comm, rmaProxyCtx, ctx, persistent,
                                            /*srcWin=*/nullptr, /*srcOff=*/0,
                                            /*peerWin=*/nullptr, /*peerOff=*/0,
-                                           /*size=*/0, railPeer, /*signalIdx=*/0, NCCL_SIGNAL, &groupOps[idx]),
+                                           /*size=*/0, railPeer, /*signalIdx=*/0, NCCL_SIGNAL_HOST, &groupOps[idx]),
                     ret, fail);
       idx++;
     }
@@ -1324,8 +1475,8 @@ static ncclResult_t ncclHierCeAllGatherDirect(struct ncclComm* comm, struct nccl
   // so whole peers land on contexts at full chunk width (ncclHierCollChunkCtx).
   // Both ranks build the same chunk plan, so sender and receiver agree on each
   // chunk's context (a signal raised on context c is awaited on context c).
-  // RailSync (the entry barrier) stays on the first internal context. A
-  // collective with fewer rail peers than contexts uses one (ncclHierCollNumCtx).
+  // RailSync stays on the first internal context. Direct defaults to one
+  // context; an explicit context override can distribute chunks across more.
   struct ncclRmaProxyState* rmaProxyState = &comm->rmaState.rmaProxyState;
   int baseCtx = comm->config.numRmaCtx;
   int railCtx = baseCtx;
@@ -1343,7 +1494,7 @@ static ncclResult_t ncclHierCeAllGatherDirect(struct ncclComm* comm, struct nccl
   struct ncclDevrWindow* sendWin = args->sendWin;
   struct ncclDevrWindow* recvWin = args->recvWin;
   size_t perRankBytes = args->nElts * args->eltSize;
-  int numCtx = ncclHierCollNumCtx(rmaProxyState, perRankBytes, nRemoteNodes);
+  int numCtx = ncclHierCeAllGatherNumCtx(comm, perRankBytes, persistent, ncclCeMethodId_AllGather_HierDirect);
 
   struct ncclRmaProxyCtx* railProxyCtx = (struct ncclRmaProxyCtx*)rmaProxyState->rmaProxyCtxs[railCtx];
 
@@ -1435,7 +1586,7 @@ static ncclResult_t ncclHierCeAllGatherDirect(struct ncclComm* comm, struct nccl
 
         NCCLCHECKGOTO(ncclRmaProxyPutBuildOp(comm, (struct ncclRmaProxyCtx*)rmaProxyState->rmaProxyCtxs[baseCtx + k],
                                              baseCtx + k, persistent, sendWin, srcWinOffset + off, recvWin,
-                                             peerWinOffset + off, subBytes, railPeer, /*signalIdx=*/0, NCCL_SIGNAL,
+                                             peerWinOffset + off, subBytes, railPeer, /*signalIdx=*/0, NCCL_SIGNAL_HOST,
                                              &groupOps[k][ctxFill[k]++]),
                       ret, fail);
       }
@@ -1462,15 +1613,6 @@ static ncclResult_t ncclHierCeAllGatherDirect(struct ncclComm* comm, struct nccl
   // ====================================================================
   NCCLCHECKGOTO(ncclMemOpSync(comm, stream, args), ret, fail);
 
-  // Multicast/unicast switch for the intra-node scatters in Phase 4 + Phase 5.
-  // Same heuristic as ncclCeAllGather: short transfers fit nicely in a single
-  // multicast write to the LSA team, longer ones stay on the original N-1
-  // unicast loop (which is better at hiding tail latency).
-  // declare-then-assign: NCCLCHECKGOTO's goto can't cross a scalar initialization.
-  bool agUseMulticast;
-  agUseMulticast = ncclCeAllGatherUseMulticast(comm, perRankBytes, ncclCudaGraphValid(comm->planner.capturingGraph),
-                                               ncclAllGatherIsInPlace(sendbuff, recvbuff, myRank, perRankBytes));
-
   // ====================================================================
   // Phase 4: Self-broadcast (intra-node CE Broadcast of own chunk)
   // ====================================================================
@@ -1479,7 +1621,7 @@ static ncclResult_t ncclHierCeAllGatherDirect(struct ncclComm* comm, struct nccl
     uint8_t* myRecvSlot = (uint8_t*)recvbuff + myRank * perRankBytes;
     size_t offset = myRecvSlot - (uint8_t*)recvWin->userPtr;
 
-    if (agUseMulticast) {
+    if (args->hierCeCopy.selfMc) {
       // Single multicast write covers self + all LSA peers; no self-copy needed.
       void* mcDstPtr;
       NCCLCHECKGOTO(ncclDevrGetLsaTeamPtrMC(comm, recvWin, offset, ncclTeamLsa(comm), &mcDstPtr), ret, fail);
@@ -1584,7 +1726,7 @@ static ncclResult_t ncclHierCeAllGatherDirect(struct ncclComm* comm, struct nccl
 
         // ----- CE scatter this sub-chunk to all other LSA peers -----
         NCCLCHECKGOTO(ncclCeInitBatchOpsParams(&ceScatterOps, lsaSize), ret, fail);
-        if (agUseMulticast) {
+        if (args->hierCeCopy.remoteMc) {
           // One multicast write covers all LSA peers (including self, which
           // already has the data — harmless self-store).
           void* mcDstPtr;
@@ -1654,6 +1796,313 @@ fail:
   goto exit;
 }
 
+static int ncclHierAllGatherPipeNumCtx(struct ncclRmaProxyState* rmaProxyState, size_t perPeerBytes) {
+  int64_t numCtxOverride = ncclParamHierCeCollNumCtx();
+  int target = numCtxOverride > 0 ? (int)numCtxOverride : HIER_COLL_AG_NUM_CTX_DEFAULT;
+  int numCtx = std::min(target, rmaProxyState->numIntCtx);
+  int64_t threshold = ncclParamHierCeCollAgMultiCtxThreshold();
+  if (threshold < 0) threshold = HIER_COLL_AG_MULTI_CTX_THRESHOLD_DEFAULT;
+  if (perPeerBytes < (size_t)threshold) numCtx = 1;
+  return numCtx;
+}
+
+int ncclHierCeAllGatherNumCtx(struct ncclComm* comm, size_t perRankBytes, bool captured, ncclCeMethodId method) {
+  struct ncclRmaProxyState* proxy = &comm->rmaState.rmaProxyState;
+  if (method == ncclCeMethodId_AllGather_HierDirect)
+    return ncclParamHierCeCollNumCtx() > 0 ? ncclHierCollNumCtx(proxy, perRankBytes, comm->nNodes - 1) : 1;
+  if (method == ncclCeMethodId_AllGather_HierPipe) return ncclHierAllGatherPipeNumCtx(proxy, perRankBytes);
+  return ncclHierCollRingNumCtx(proxy, perRankBytes, captured);
+}
+
+template <typename Plan>
+static ncclResult_t ncclProxyWaitOnePeer(struct ncclComm* comm, struct ncclRmaProxyCtx* proxyCtx, Plan* plan,
+                                         cudaStream_t stream, int peer, int nsignals) {
+  ncclResult_t ret = ncclSuccess;
+  struct ncclRmaProxyDesc* desc = nullptr;
+  CUstreamBatchMemOpParams* params = nullptr;
+  int nOps;
+  NCCLCHECKGOTO(ncclProxyBuildWaitPeersRing(comm, proxyCtx, plan, 1, &peer, &nsignals, &desc), ret, fail);
+  if (desc == nullptr) goto exit;
+  nOps = ncclRmaProxyWaitNumStreamOps(desc);
+  NCCLCHECKGOTO(ncclCalloc(&params, nOps), ret, fail);
+  NCCLCHECKGOTO(ncclRmaProxyWaitParams(proxyCtx, desc, params), ret, fail);
+  NCCLCHECKGOTO(ncclRmaProxyEnqueueDesc(proxyCtx, &desc), ret, fail);
+  NCCLCHECKGOTO(ncclCuStreamBatchMemOp(stream, nOps, params), ret, fail);
+exit:
+  free(params);
+  if (desc != nullptr) (void)ncclRmaProxyDestroyDesc(comm, &desc);
+  return ret;
+fail:
+  goto exit;
+}
+
+// Resources shared by the paced algorithm's repeated send-issue calls.
+struct ncclHierCeAllGatherPipeSendCtx {
+  int numCtx;
+  int baseCtx;
+  int* ctxOps; // [numCtx]
+  int* ctxFill; // [numCtx]
+  struct ncclRmaProxyDesc** groupDesc; // [numCtx]
+  struct ncclRmaPutSignalOp** groupOps; // [numCtx]
+  CUstreamBatchMemOpParams* groupStartParams; // [numCtx * startOps]
+  CUstreamBatchMemOpParams* groupDoneParams; // [(nNodes-1) * numCtx * doneOps]
+  int nDoneGroups;
+};
+
+// Build this rank's slice put group to sendPeer, spread its chunks across the
+// internal contexts, and fire this peer's start memops.
+template <typename Plan>
+static ncclResult_t ncclHierCeAllGatherPipeIssueSend(struct ncclComm* comm, ncclCeCollArgs* args, Plan* plan,
+                                                     bool persistent, cudaStream_t stream,
+                                                     const struct ncclHierChunkPlan* chunkPlan,
+                                                     struct ncclHierCeAllGatherPipeSendCtx* sendCtx, int sendPeer) {
+  ncclResult_t ret = ncclSuccess;
+  struct ncclRmaProxyState* rmaProxyState = &comm->rmaState.rmaProxyState;
+  struct ncclDevrWindow* sendWin = args->sendWin;
+  struct ncclDevrWindow* recvWin = args->recvWin;
+  size_t perRankBytes = args->nElts * args->eltSize;
+  size_t srcWinOffset = (const uint8_t*)args->sendBuff - (const uint8_t*)sendWin->userPtr;
+  size_t peerWinOffset =
+    ((const uint8_t*)args->recvBuff + (size_t)comm->rank * perRankBytes) - (const uint8_t*)recvWin->userPtr;
+  int numCtx = sendCtx->numCtx;
+  int baseCtx = sendCtx->baseCtx;
+  int nChunks = chunkPlan->chunkStart[1];
+  int startOps = ncclRmaProxyPutGroupStartNumOps(persistent);
+  int doneOps = ncclRmaProxyPutGroupDoneNumOps(persistent);
+  int nActiveCtx = 0;
+
+  memset(sendCtx->ctxOps, 0, (size_t)numCtx * sizeof(int));
+  memset(sendCtx->ctxFill, 0, (size_t)numCtx * sizeof(int));
+  for (int c = 0; c < nChunks; c++) sendCtx->ctxOps[c % numCtx]++;
+
+  for (int k = 0; k < numCtx; k++) {
+    if (sendCtx->ctxOps[k] == 0) continue;
+    NCCLCHECKGOTO(ncclCalloc(&sendCtx->groupOps[k], sendCtx->ctxOps[k]), ret, fail);
+    NCCLCHECKGOTO(ncclCalloc(&sendCtx->groupDesc[k], 1), ret, fail);
+  }
+
+  for (int c = 0; c < nChunks; c++) {
+    int k = c % numCtx;
+    size_t subBytes = chunkPlan->chunkBytes[c];
+    size_t off = chunkPlan->chunkOff[c];
+    NCCLCHECKGOTO(ncclRmaProxyPutBuildOp(comm, (struct ncclRmaProxyCtx*)rmaProxyState->rmaProxyCtxs[baseCtx + k],
+                                         baseCtx + k, persistent, sendWin, srcWinOffset + off, recvWin,
+                                         peerWinOffset + off, subBytes, sendPeer, /*signalIdx=*/0, NCCL_SIGNAL_HOST,
+                                         &sendCtx->groupOps[k][sendCtx->ctxFill[k]++]),
+                  ret, fail);
+  }
+
+  for (int k = 0; k < numCtx; k++) {
+    if (sendCtx->ctxOps[k] == 0) continue;
+    struct ncclRmaProxyCtx* proxyCtx = (struct ncclRmaProxyCtx*)rmaProxyState->rmaProxyCtxs[baseCtx + k];
+    NCCLCHECKGOTO(ncclRmaProxyPutGroupBuildDesc(comm, proxyCtx, plan, sendCtx->ctxOps[k], &sendCtx->groupOps[k],
+                                                baseCtx + k, sendCtx->groupDesc[k]),
+                  ret, fail);
+    NCCLCHECKGOTO(ncclRmaProxyPutGroupStartParams(sendCtx->groupDesc[k],
+                                                  sendCtx->groupStartParams + nActiveCtx * startOps),
+                  ret, fail);
+    NCCLCHECKGOTO(ncclRmaProxyPutGroupDoneParams(sendCtx->groupDesc[k],
+                                                 sendCtx->groupDoneParams + sendCtx->nDoneGroups * doneOps),
+                  ret, fail);
+    NCCLCHECKGOTO(ncclRmaProxyEnqueueDesc(proxyCtx, &sendCtx->groupDesc[k]), ret, fail);
+    nActiveCtx++;
+    sendCtx->nDoneGroups++;
+  }
+  NCCLCHECKGOTO(ncclCuStreamBatchMemOp(stream, nActiveCtx * startOps, sendCtx->groupStartParams), ret, fail);
+exit:
+  return ret;
+fail:
+  goto exit;
+}
+
+// Paced direct all-to-all variant of the hierarchical AllGather rail exchange.
+// It keeps only a bounded number of peer sends in flight and clocks each later
+// send from observed receive progress.
+template <typename Plan>
+static ncclResult_t runHierCeAllGatherPipe(struct ncclComm* comm, struct ncclCeCollArgs* args, cudaStream_t stream,
+                                           Plan* plan, bool captured) {
+  ncclResult_t ret = ncclSuccess;
+  struct ncclHierCeAllGatherPipeSendCtx sendCtx = {};
+  struct ncclHierChunkPlan chunkPlan = {};
+  struct ncclHierChunkPlan tailChunkPlan = {};
+  struct ncclCeBatchOpsParams batchOps = {};
+
+  struct ncclRmaProxyState* rmaProxyState = &comm->rmaState.rmaProxyState;
+  const void* sendbuff = args->sendBuff;
+  void* recvbuff = args->recvBuff;
+  struct ncclDevrWindow* recvWin = args->recvWin;
+  size_t perRankBytes = args->nElts * args->eltSize;
+  int myRank = comm->rank;
+  int localRank = comm->localRank;
+  int nNodes = comm->nNodes;
+  int nRemoteNodes = nNodes - 1;
+  int numCtx = ncclHierAllGatherPipeNumCtx(rmaProxyState, perRankBytes);
+  int baseCtx = comm->config.numRmaCtx;
+  int startOps = ncclRmaProxyPutGroupStartNumOps(captured);
+  int doneOps = ncclRmaProxyPutGroupDoneNumOps(captured);
+  size_t maxChunk;
+  int lsaSize = comm->devrState.lsaTeamSize;
+  int myLsaRank = comm->devrState.lsaTeamSelf;
+  int copiesPerChunk = args->hierCeCopy.remoteMc ? 1 : std::max(lsaSize - 1, 0);
+  int64_t depthOverride = ncclParamHierCeCollAgRailPipeDepth();
+  int depth = depthOverride > 0 ? (int)depthOverride : (nNodes >= 16 ? 4 : 1);
+  if (depth > nRemoteNodes) depth = nRemoteNodes;
+
+  sendCtx.numCtx = numCtx;
+  sendCtx.baseCtx = baseCtx;
+  NCCLCHECKGOTO(ncclCalloc(&sendCtx.ctxOps, numCtx), ret, fail);
+  NCCLCHECKGOTO(ncclCalloc(&sendCtx.ctxFill, numCtx), ret, fail);
+  NCCLCHECKGOTO(ncclCalloc(&sendCtx.groupDesc, numCtx), ret, fail);
+  NCCLCHECKGOTO(ncclCalloc(&sendCtx.groupOps, numCtx), ret, fail);
+  NCCLCHECKGOTO(ncclCalloc(&sendCtx.groupStartParams, (size_t)numCtx * startOps), ret, fail);
+  NCCLCHECKGOTO(ncclCalloc(&sendCtx.groupDoneParams, (size_t)nRemoteNodes * numCtx * doneOps), ret, fail);
+
+  // ====================================================================
+  // Phase 1: Rail sync (cross-node entry barrier)
+  // ====================================================================
+  NCCLCHECKGOTO(ncclRailSync(comm, (struct ncclRmaProxyCtx*)rmaProxyState->rmaProxyCtxs[baseCtx], plan, baseCtx,
+                             stream),
+                ret, fail);
+
+  maxChunk = ncclHierCollChunkWidth(perRankBytes, numCtx);
+  NCCLCHECKGOTO(ncclHierCollBuildChunk(perRankBytes, 1, maxChunk, &chunkPlan), ret, fail);
+  if (ncclParamHierCeCollAgGeometricTail() != 0) {
+    NCCLCHECKGOTO(ncclHierCollBuildGeometricTail(&chunkPlan, numCtx, HIER_COLL_GEOMETRIC_TAIL_MIN_CHUNK,
+                                                 &tailChunkPlan),
+                  ret, fail);
+  }
+
+  // ====================================================================
+  // Phase 2: Start initial inter-node puts (one group descriptor per context and peer)
+  // ====================================================================
+  for (int s = 1; s <= depth; s++) {
+    int sendNode = (comm->node + s) % nNodes;
+    const struct ncclHierChunkPlan* sendPlan =
+      tailChunkPlan.chunkStart != nullptr && s == nRemoteNodes ? &tailChunkPlan : &chunkPlan;
+    NCCLCHECKGOTO(ncclHierCeAllGatherPipeIssueSend(comm, args, plan, captured, stream, sendPlan, &sendCtx,
+                                                   comm->nodeRanks[sendNode].localRankToRank[localRank]),
+                  ret, fail);
+  }
+
+  // ====================================================================
+  // Phase 3: Initial intra-node barrier
+  // ====================================================================
+  NCCLCHECKGOTO(ncclMemOpSync(comm, stream, args), ret, fail);
+
+  // ====================================================================
+  // Phase 4: Self-broadcast (intra-node CE broadcast of own chunk)
+  // ====================================================================
+  {
+    uint8_t* selfSlot = (uint8_t*)recvbuff + (size_t)myRank * perRankBytes;
+    size_t selfOffset = selfSlot - (uint8_t*)recvWin->userPtr;
+    NCCLCHECKGOTO(ncclCeLsaBcast(comm, args, stream, recvWin, selfOffset, sendbuff, perRankBytes,
+                                 args->hierCeCopy.selfMc),
+                  ret, fail);
+  }
+
+  // ====================================================================
+  // Phase 5: Consume inbound chunks, issue remaining puts, and scatter locally
+  // ====================================================================
+  for (int s = 1; s < nNodes; s++) {
+    int nextSendStep = s + depth;
+    int nextSendPeer = -1;
+    if (nextSendStep <= nRemoteNodes) {
+      int sendNode = (comm->node + nextSendStep) % nNodes;
+      nextSendPeer = comm->nodeRanks[sendNode].localRankToRank[localRank];
+    }
+
+    const struct ncclHierChunkPlan* recvPlan =
+      tailChunkPlan.chunkStart != nullptr && s == nRemoteNodes ? &tailChunkPlan : &chunkPlan;
+    const struct ncclHierChunkPlan* sendPlan =
+      tailChunkPlan.chunkStart != nullptr && nextSendStep == nRemoteNodes ? &tailChunkPlan : &chunkPlan;
+    int recvNode = (comm->node - s + nNodes) % nNodes;
+    int recvPeer = comm->nodeRanks[recvNode].localRankToRank[localRank];
+    int nChunks = recvPlan->chunkStart[1];
+
+    if (copiesPerChunk > 0 && nChunks > 0) {
+      int waveChunks = std::min(nChunks, numCtx);
+      NCCLCHECKGOTO(ncclCeInitBatchOpsParams(&batchOps, waveChunks * copiesPerChunk), ret, fail);
+    }
+
+    for (int c = 0; c < nChunks; c++) {
+      size_t subBytes = recvPlan->chunkBytes[c];
+      size_t off = recvPlan->chunkOff[c];
+      int k = c % numCtx;
+
+      NCCLCHECKGOTO(ncclProxyWaitOnePeer(comm, (struct ncclRmaProxyCtx*)rmaProxyState->rmaProxyCtxs[baseCtx + k], plan,
+                                         stream, recvPeer, /*nsignals=*/1),
+                    ret, fail);
+
+      if (c == 0 && nextSendPeer >= 0) {
+        NCCLCHECKGOTO(ncclHierCeAllGatherPipeIssueSend(comm, args, plan, captured, stream, sendPlan, &sendCtx,
+                                                       nextSendPeer),
+                      ret, fail);
+      }
+
+      uint8_t* chunkSlot = (uint8_t*)recvbuff + (size_t)recvPeer * perRankBytes + off;
+      size_t winOffset = chunkSlot - (uint8_t*)recvWin->userPtr;
+      if (args->hierCeCopy.remoteMc) {
+        void* mcDstPtr = nullptr;
+        NCCLCHECKGOTO(ncclDevrGetLsaTeamPtrMC(comm, recvWin, winOffset, ncclTeamLsa(comm), &mcDstPtr), ret, fail);
+        batchOps.srcs[batchOps.numOps] = chunkSlot;
+        batchOps.dsts[batchOps.numOps] = mcDstPtr;
+        batchOps.sizes[batchOps.numOps++] = subBytes;
+      } else {
+        for (int r = 1; r < lsaSize; r++) {
+          int targetLsaRank = (myLsaRank + r) % lsaSize;
+          void* peerBuf = nullptr;
+          NCCLCHECKGOTO(ncclDevrGetLsaRankPtr(comm, recvWin, winOffset, targetLsaRank, &peerBuf), ret, fail);
+          batchOps.srcs[batchOps.numOps] = chunkSlot;
+          batchOps.dsts[batchOps.numOps] = peerBuf;
+          batchOps.sizes[batchOps.numOps++] = subBytes;
+        }
+      }
+
+      bool waveDone = ((c + 1) % numCtx == 0) || c + 1 == nChunks;
+      if (waveDone && batchOps.numOps > 0) {
+        NCCLCHECKGOTO(ncclCeLaunchBatchOps(comm, &batchOps, stream, args), ret, fail);
+        batchOps.numOps = 0;
+      }
+    }
+    ncclCeFreeBatchOpsParams(&batchOps);
+  }
+
+  // ====================================================================
+  // Phase 6: Wait for all outgoing data puts to complete
+  // ====================================================================
+  NCCLCHECKGOTO(ncclCuStreamBatchMemOp(stream, sendCtx.nDoneGroups * doneOps, sendCtx.groupDoneParams), ret, fail);
+
+  // ====================================================================
+  // Phase 7: Final intra-node barrier
+  // ====================================================================
+  NCCLCHECKGOTO(ncclMemOpSync(comm, stream, args), ret, fail);
+
+exit:
+  ncclCeFreeBatchOpsParams(&batchOps);
+  for (int k = 0; sendCtx.groupOps && k < numCtx; k++) free(sendCtx.groupOps[k]);
+  if (sendCtx.groupDesc) {
+    for (int k = 0; k < numCtx; k++) {
+      if (sendCtx.groupDesc[k] != nullptr) (void)ncclRmaProxyDestroyDesc(comm, &sendCtx.groupDesc[k]);
+    }
+  }
+  free(sendCtx.groupOps);
+  free(sendCtx.groupStartParams);
+  free(sendCtx.groupDoneParams);
+  free(sendCtx.groupDesc);
+  free(sendCtx.ctxOps);
+  free(sendCtx.ctxFill);
+  ncclHierCollFreeChunkPlan(&chunkPlan);
+  ncclHierCollFreeChunkPlan(&tailChunkPlan);
+  return ret;
+fail:
+  goto exit;
+}
+
+ncclResult_t ncclHierCeAllGatherPipe(ncclComm* comm, ncclCeCollArgs* args, cudaStream_t stream,
+                                     ncclCeSchedStreamPlan* plan, bool captured) {
+  return runHierCeAllGatherPipe(comm, args, stream, plan, captured);
+}
+
 struct ncclHierCeAllGatherRingRound {
   int originRankSendCw;
   int originRankSendCcw;
@@ -1717,7 +2166,7 @@ static ncclResult_t ncclHierCeAllGatherRingIssueRound(struct ncclComm* comm, str
                                            st->baseCtx + k, plan->persistent, round->srcWinHostCw,
                                            round->srcBaseOffsetCw + off, recvWin, round->dstBaseOffsetCw + off,
                                            subBytes, st->sendRailPeerCw,
-                                           /*signalIdx=*/0, NCCL_SIGNAL, &st->groupOps[k][st->ctxFill[k]++]),
+                                           /*signalIdx=*/0, NCCL_SIGNAL_HOST, &st->groupOps[k][st->ctxFill[k]++]),
                     ret, fail);
     }
   }
@@ -1730,7 +2179,7 @@ static ncclResult_t ncclHierCeAllGatherRingIssueRound(struct ncclComm* comm, str
                                            st->baseCtx + k, plan->persistent, round->srcWinHostCcw,
                                            round->srcBaseOffsetCcw + off, recvWin, round->dstBaseOffsetCcw + off,
                                            subBytes, st->sendRailPeerCcw,
-                                           /*signalIdx=*/0, NCCL_SIGNAL, &st->groupOps[k][st->ctxFill[k]++]),
+                                           /*signalIdx=*/0, NCCL_SIGNAL_HOST, &st->groupOps[k][st->ctxFill[k]++]),
                     ret, fail);
     }
   }
@@ -1792,9 +2241,6 @@ static ncclResult_t ncclHierCeAllGatherRing(struct ncclComm* comm, struct ncclKe
   size_t perRankBytes = args->nElts * args->eltSize;
   size_t cwBytes = perRankBytes <= 1 ? perRankBytes : perRankBytes / 2;
   size_t ccwBytes = perRankBytes - cwBytes;
-  bool agUseMulticast =
-    ncclCeAllGatherUseMulticast(comm, perRankBytes, ncclCudaGraphValid(comm->planner.capturingGraph),
-                                (const uint8_t*)sendbuff == (const uint8_t*)recvbuff + myRank * perRankBytes);
   int numCtx = ncclHierCollRingNumCtx(rmaProxyState, perRankBytes, persistent);
 
   struct ncclRmaProxyCtx* railProxyCtx = (struct ncclRmaProxyCtx*)rmaProxyState->rmaProxyCtxs[railCtx];
@@ -1906,11 +2352,12 @@ static ncclResult_t ncclHierCeAllGatherRing(struct ncclComm* comm, struct ncclKe
   // ====================================================================
   NCCLCHECKGOTO(ncclMemOpSync(comm, stream, args), ret, fail);
 
-  if (agUseMulticast) {
+  if (args->hierCeCopy.selfMc || args->hierCeCopy.remoteMc) {
     void* mcBase = nullptr;
     NCCLCHECKGOTO(ncclDevrGetLsaTeamPtrMC(comm, recvWin, 0, ncclTeamLsa(comm), &mcBase), ret, fail);
     scatterMcBase = (uint8_t*)mcBase;
-  } else if (lsaSize > 1) {
+  }
+  if ((!args->hierCeCopy.selfMc || !args->hierCeCopy.remoteMc) && lsaSize > 1) {
     for (int r = 1; r < lsaSize; r++) {
       int targetLsaRank = (myLsaRank + r) % lsaSize;
       void* peerBase = nullptr;
@@ -1927,7 +2374,7 @@ static ncclResult_t ncclHierCeAllGatherRing(struct ncclComm* comm, struct ncclKe
     uint8_t* myRecvSlot = (uint8_t*)recvbuff + myRank * perRankBytes;
     size_t offset = myRecvSlot - (uint8_t*)recvWin->userPtr;
 
-    if (agUseMulticast) {
+    if (args->hierCeCopy.selfMc) {
       ceBcastOps.srcs[ceBcastOps.numOps] = (void*)sendbuff;
       ceBcastOps.dsts[ceBcastOps.numOps] = (void*)(scatterMcBase + offset);
       ceBcastOps.sizes[ceBcastOps.numOps] = perRankBytes;
@@ -1964,7 +2411,7 @@ static ncclResult_t ncclHierCeAllGatherRing(struct ncclComm* comm, struct ncclKe
     int recvRailPeerCcw = comm->nodeRanks[nextNode].localRankToRank[localRank];
     int nRoundChunks = (cwChunkPlan.chunkStart ? (cwChunkPlan.chunkStart[1] - cwChunkPlan.chunkStart[0]) : 0) +
                        (ccwChunkPlan.chunkStart ? (ccwChunkPlan.chunkStart[1] - ccwChunkPlan.chunkStart[0]) : 0);
-    int scatterCapacity = agUseMulticast ? nRoundChunks : nRoundChunks * (lsaSize - 1);
+    int scatterCapacity = args->hierCeCopy.remoteMc ? nRoundChunks : nRoundChunks * (lsaSize - 1);
 
     for (int ai = 0; ai < nActiveCtx; ai++) {
       int k = activeCtxs[ai];
@@ -2098,7 +2545,7 @@ static ncclResult_t ncclHierCeAllGatherRing(struct ncclComm* comm, struct ncclKe
             uint8_t* chunkSlot = (uint8_t*)recvbuff + meta->originRankRecvCw * perRankBytes + off;
             size_t winOffset = chunkSlot - (uint8_t*)recvWin->userPtr;
 
-            if (agUseMulticast) {
+            if (args->hierCeCopy.remoteMc) {
               ceScatterOps.srcs[ceScatterOps.numOps] = chunkSlot;
               ceScatterOps.dsts[ceScatterOps.numOps] = (void*)(scatterMcBase + winOffset);
               ceScatterOps.sizes[ceScatterOps.numOps] = subBytes;
@@ -2121,7 +2568,7 @@ static ncclResult_t ncclHierCeAllGatherRing(struct ncclComm* comm, struct ncclKe
             uint8_t* chunkSlot = (uint8_t*)recvbuff + meta->originRankRecvCcw * perRankBytes + cwBytes + off;
             size_t winOffset = chunkSlot - (uint8_t*)recvWin->userPtr;
 
-            if (agUseMulticast) {
+            if (args->hierCeCopy.remoteMc) {
               ceScatterOps.srcs[ceScatterOps.numOps] = chunkSlot;
               ceScatterOps.dsts[ceScatterOps.numOps] = (void*)(scatterMcBase + winOffset);
               ceScatterOps.sizes[ceScatterOps.numOps] = subBytes;
@@ -2209,14 +2656,23 @@ fail:
   goto exit;
 }
 
-ncclResult_t ncclHierCeAllGather(struct ncclComm* comm, struct ncclKernelPlan* plan, cudaStream_t stream) {
-  size_t perRankBytes = plan->ceCollArgs->nElts * plan->ceCollArgs->eltSize;
-  bool useRing = ncclParamHierCeCollAgRailRingEnable() > 0;
-  const char* railAlgo = useRing ? "Ring" : "Direct";
-  if (comm->rank == 0)
-    INFO(NCCL_TUNING, "AllGather [Hierarchical CE]: %zu Bytes -> Rail %s RMA proxy + CE", perRankBytes, railAlgo);
+void ncclLogHierCeAllGatherLaunch(const ncclComm* comm, const ncclCeCollArgs* args, bool captured) {
+  if (comm->rank != 0) return;
+  const size_t bytes = args->nElts * args->eltSize;
+  const char* rail = args->method == ncclCeMethodId_AllGather_HierRing ? "Ring" :
+                     args->method == ncclCeMethodId_AllGather_HierPipe ? "Pipe" :
+                                                                         "Direct";
+  INFO(NCCL_TUNING,
+       "AllGather [Hierarchical CE]: %zu Bytes -> Rail %s RMA proxy + CE self=%s remote=%s graph=%d inPlace=%d", bytes,
+       rail, args->hierCeCopy.selfMc ? "MC" : "UC", args->hierCeCopy.remoteMc ? "MC" : "UC", captured,
+       ncclAllGatherIsInPlace(args->sendBuff, args->recvBuff, comm->rank, bytes));
+}
 
-  if (useRing) return ncclHierCeAllGatherRing(comm, plan, stream);
+static ncclResult_t ncclHierCeAllGather(ncclComm* comm, ncclKernelPlan* plan, cudaStream_t stream) {
+  const auto method = (ncclCeMethodId)plan->ceCollArgs->method;
+  if (method == ncclCeMethodId_AllGather_HierRing) return ncclHierCeAllGatherRing(comm, plan, stream);
+  if (method == ncclCeMethodId_AllGather_HierPipe)
+    return runHierCeAllGatherPipe(comm, plan->ceCollArgs, stream, plan, plan->persistent);
   return ncclHierCeAllGatherDirect(comm, plan, stream);
 }
 
@@ -2370,7 +2826,7 @@ ncclResult_t ncclHierCeAlltoAll(struct ncclComm* comm, struct ncclKernelPlan* pl
 
           NCCLCHECKGOTO(ncclRmaProxyPutBuildOp(comm, (struct ncclRmaProxyCtx*)rmaProxyState->rmaProxyCtxs[baseCtx + k],
                                                baseCtx + k, persistent, sendWin, srcWinOffset + off, recvWin,
-                                               peerWinOffset + off, subBytes, peer, /*signalIdx=*/0, NCCL_SIGNAL,
+                                               peerWinOffset + off, subBytes, peer, /*signalIdx=*/0, NCCL_SIGNAL_HOST,
                                                &groupOps[k][ctxFill[k]++]),
                         ret, fail);
         }
@@ -2553,6 +3009,7 @@ ncclResult_t ncclLaunchCeColl(struct ncclComm* comm, struct ncclKernelPlan* plan
     switch (args->func) {
     case ncclFuncAllGather:
       NCCLCHECKGOTO(ncclHierCeAllGather(comm, plan, stream), ret, fail);
+      ncclLogHierCeAllGatherLaunch(comm, args, plan->persistent);
       break;
     case ncclFuncAlltoAll:
       NCCLCHECKGOTO(ncclHierCeAlltoAll(comm, plan, stream), ret, fail);
@@ -2593,10 +3050,13 @@ fail:
 ncclResult_t scheduleCeCollTaskToPlan(struct ncclComm* comm, struct ncclKernelPlan* plan) {
   struct ncclKernelPlanner* planner = &comm->planner;
   struct ncclTaskColl* task = ncclIntruQueueHead(&planner->collCeTaskQueue);
+  ncclProgressCounterMarkUninstrumented(comm, task->func);
 
   plan->isCeColl = true;
   plan->ceCollArgs = ncclMemoryStackAlloc<struct ncclCeCollArgs>(&comm->memScoped);
   plan->ceCollArgs->rootRank = task->root;
+  plan->ceCollArgs->method = task->ceMethodId;
+  plan->ceCollArgs->hierCeCopy = task->hierCeCopy;
   plan->ceCollArgs->datatype = task->datatype;
   plan->ceCollArgs->nElts = task->count;
   plan->ceCollArgs->eltSize = ncclTypeSize(task->datatype);
@@ -2605,7 +3065,7 @@ ncclResult_t scheduleCeCollTaskToPlan(struct ncclComm* comm, struct ncclKernelPl
   plan->ceCollArgs->func = task->func;
   plan->ceCollArgs->sendWin = task->sendWin;
   plan->ceCollArgs->recvWin = task->recvWin;
-  plan->ceCollArgs->collApiEventHandle = task->collApiEventHandle;
+  plan->ceCollArgs->apiEventHandle = task->apiEventHandle;
   plan->ceCollArgs->userTag = task->profilerTag;
 
   if (comm->rank == 0) {

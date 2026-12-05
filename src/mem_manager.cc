@@ -14,11 +14,15 @@
 #include "bootstrap.h"
 #include "proxy.h"
 #include "transport.h"
+#include "net.h"
 #include "nvtx.h"
 #include "param.h"
 #include "group.h"
 #include "enqueue.h"
 #include "compiler.h"
+#include "gdrwrap.h"
+#include "progress_monitor.h"
+#include "rma/rma_proxy.h"
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <string.h>
@@ -43,11 +47,9 @@ ncclResult_t ncclMemManagerInit(struct ncclComm* comm) {
   mgr->released = 0;
   mgr->refCount = 1;
   mgr->totalPersist = 0;
-  mgr->totalPersistImported = 0;
+  mgr->totalImported = 0;
   mgr->totalScratch = 0;
-  mgr->totalScratchImported = 0;
   mgr->totalOffload = 0;
-  mgr->totalOffloadImported = 0;
   mgr->cpuBackupUsage = 0;
   mgr->commCudaDev = comm->cudaDev;
 
@@ -95,16 +97,8 @@ ncclResult_t ncclMemManagerDestroy(struct ncclComm* comm) {
       ncclCudaHostFree(entry->cpuBackup);
     }
 
-    // Close shareable FD if valid (defensive cleanup for POSIX FD handle type)
-    if (!entry->isImportedFromPeer && entry->desc.local.shareableHandleValid &&
-        entry->handleType == CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR && entry->desc.local.shareableHandle.fd >= 0) {
-      close(entry->desc.local.shareableHandle.fd);
-      entry->desc.local.shareableHandle.fd = -1;
-      entry->desc.local.shareableHandleValid = false;
-    }
-
     // Only local entries have exportedPeerRanks (imported entries use desc.imported union member)
-    if (!entry->isImportedFromPeer && entry->desc.local.exportedPeerRanks != nullptr) {
+    if (entry->memType != ncclMemImported && entry->desc.local.exportedPeerRanks != nullptr) {
       free(entry->desc.local.exportedPeerRanks);
     }
 
@@ -126,232 +120,101 @@ ncclResult_t ncclMemManagerDestroy(struct ncclComm* comm) {
   return ncclSuccess;
 }
 
-// Internal helper to create and track memory entry
-static ncclResult_t ncclMemTrackInternal(struct ncclMemManager* manager, void* ptr, size_t size,
+// Keep the public memory-stat buckets compatible while separating flags from type.
+static size_t* memStatCounter(ncclMemManager* manager, ncclMemType_t type, unsigned flags) {
+  if (type == ncclMemImported) return &manager->totalImported;
+  if (flags & (ncclMemPersistHint | ncclMemNicRegistered)) return &manager->totalPersist;
+  return type == ncclMemScratch ? &manager->totalScratch : &manager->totalOffload;
+}
+
+static ncclResult_t ncclMemTrackInternal(ncclMemManager* manager, void* ptr, size_t size,
                                          CUmemGenericAllocationHandle handle, CUmemAllocationHandleType handleType,
-                                         ncclMemType_t memType, bool isImportedFromPeer, int ownerRank, int ownerDev,
+                                         ncclMemType_t memType, unsigned flags, int ownerRank, int ownerDev,
                                          void* ownerPtr) {
   if (ncclParamMemManagerDisable()) return ncclSuccess;
   if (manager == nullptr || ptr == nullptr) return ncclInternalError;
-  if (!COMPILER_ATOMIC_LOAD(&manager->initialized, std::memory_order_acquire)) {
-    WARN("MemManager: Cannot track allocation ptr=%p, manager not initialized", ptr);
-    return ncclInternalError;
-  }
+  if (!COMPILER_ATOMIC_LOAD(&manager->initialized, std::memory_order_acquire)) return ncclInternalError;
+  if (memType != ncclMemScratch && memType != ncclMemOffload && memType != ncclMemImported) return ncclInvalidArgument;
 
-  // Persistent memory: atomic update only
-  if (memType == ncclMemPersist) {
-    if (isImportedFromPeer) {
-      (void)COMPILER_ATOMIC_ADD_FETCH(&manager->totalPersistImported, size, std::memory_order_relaxed);
-      TRACE(NCCL_ALLOC, "MemManager: Track Persistent Import ptr=%p size=%zu from rank=%d", ptr, size, ownerRank);
-    } else {
-      (void)COMPILER_ATOMIC_ADD_FETCH(&manager->totalPersist, size, std::memory_order_relaxed);
-      TRACE(NCCL_ALLOC, "MemManager: Track Persistent ptr=%p size=%zu dev=%d", ptr, size, manager->commCudaDev);
-    }
-    return ncclSuccess;
-  }
-
-  // Scratch/Offload: create linked list entry
-  ncclDynMemEntry* entry = (ncclDynMemEntry*)malloc(sizeof(ncclDynMemEntry));
-  if (entry == nullptr) {
-    WARN("MemManager: Failed to allocate memory entry");
-    return ncclSystemError;
-  }
-
-  // Initialize common fields
-  memset(entry, 0, sizeof(ncclDynMemEntry));
+  ncclDynMemEntry* entry;
+  NCCLCHECK(ncclCalloc(&entry, 1));
   entry->ptr = ptr;
   entry->size = size;
   entry->handle = handle;
   entry->handleType = handleType;
   entry->memType = memType;
+  entry->flags = flags;
   entry->state = ncclDynMemStateActive;
   entry->cudaDev = manager->commCudaDev;
-  entry->cpuBackup = nullptr;
-  entry->isImportedFromPeer = isImportedFromPeer;
-
-  // Initialize ownership-specific fields
-  if (isImportedFromPeer) {
+  if (memType == ncclMemScratch || memType == ncclMemOffload) {
+    CUresult result = CUPFN(cuMemGetAllocationPropertiesFromHandle(&entry->allocationProp, handle));
+    if (result != CUDA_SUCCESS) {
+      free(entry);
+      return ncclUnhandledCudaError;
+    }
+  }
+  if (memType == ncclMemImported) {
     entry->desc.imported.ownerRank = ownerRank;
     entry->desc.imported.ownerDev = ownerDev;
     entry->desc.imported.ownerPtr = ownerPtr;
-  } else {
-    if (handleType == CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR) {
-      entry->desc.local.shareableHandle.fd = -1;  // avoid using 0 which is stdin
-    }
-    entry->desc.local.shareableHandleValid = false;
-    entry->desc.local.numExportedPeers = 0;
-    entry->desc.local.exportedPeersCapacity = 0;
-    entry->desc.local.exportedPeerRanks = nullptr;
   }
-
-  { // lock the mutex to add the entry to the linked list
+  {
     std::lock_guard<std::mutex> lock(manager->lock);
-    // Add to linked list (prepend)
     entry->next = manager->entries;
     manager->entries = entry;
     manager->numEntries++;
-  } // lock_guard automatically releases mutex
-
-  // Update statistics
-  if (isImportedFromPeer) {
-    if (memType == ncclMemScratch) {
-      (void)COMPILER_ATOMIC_ADD_FETCH(&manager->totalScratchImported, size, std::memory_order_relaxed);
-    } else if (memType == ncclMemOffload) {
-      (void)COMPILER_ATOMIC_ADD_FETCH(&manager->totalOffloadImported, size, std::memory_order_relaxed);
-    }
-    TRACE(NCCL_ALLOC, "MemManager: Track imported ptr=%p size=%zu type=%d from rank=%d entries=%d", ptr, size, memType,
-          ownerRank, manager->numEntries);
-  } else {
-    if (memType == ncclMemScratch) {
-      (void)COMPILER_ATOMIC_ADD_FETCH(&manager->totalScratch, size, std::memory_order_relaxed);
-    } else if (memType == ncclMemOffload) {
-      (void)COMPILER_ATOMIC_ADD_FETCH(&manager->totalOffload, size, std::memory_order_relaxed);
-    }
-    TRACE(NCCL_ALLOC, "MemManager: Track ptr=%p size=%zu type=%d dev=%d entries=%d", ptr, size, memType,
-          manager->commCudaDev, manager->numEntries);
+    COMPILER_ATOMIC_ADD_FETCH(memStatCounter(manager, memType, entry->flags), size, std::memory_order_relaxed);
   }
-
+  TRACE(NCCL_ALLOC, "MemManager: Track ptr=%p size=%zu type=%d flags=%x", ptr, size, memType, entry->flags);
   return ncclSuccess;
 }
 
-// Track a new allocation
-ncclResult_t ncclMemTrack(struct ncclMemManager* manager, void* ptr, size_t size, CUmemGenericAllocationHandle handle,
-                          CUmemAllocationHandleType handleType, ncclMemType_t memType) {
-  return ncclMemTrackInternal(manager, ptr, size, handle, handleType, memType, false, -1, -1, nullptr);
+ncclResult_t ncclMemTrack(ncclMemManager* manager, void* ptr, size_t size, CUmemGenericAllocationHandle handle,
+                          CUmemAllocationHandleType handleType, ncclMemType_t memType, unsigned flags) {
+  if (memType != ncclMemScratch && memType != ncclMemOffload) return ncclInvalidArgument;
+  return ncclMemTrackInternal(manager, ptr, size, handle, handleType, memType, flags, -1, -1, nullptr);
 }
 
-// Track imported allocation from peer
-ncclResult_t ncclMemTrackImportFromPeer(struct ncclMemManager* manager, void* ptr, size_t size,
+ncclResult_t ncclMemTrackImportFromPeer(ncclMemManager* manager, void* ptr, size_t size,
                                         CUmemGenericAllocationHandle handle, CUmemAllocationHandleType handleType,
-                                        ncclMemType_t memType, int ownerRank, int ownerDev, void* ownerPtr) {
-  return ncclMemTrackInternal(manager, ptr, size, handle, handleType, memType, true, ownerRank, ownerDev, ownerPtr);
+                                        unsigned flags, int ownerRank, int ownerDev, void* ownerPtr) {
+  return ncclMemTrackInternal(manager, ptr, size, handle, handleType, ncclMemImported, flags, ownerRank, ownerDev,
+                              ownerPtr);
 }
 
-// Untrack a dynamic (scratch/offload) allocation
-ncclResult_t ncclMemUntrackDynamic(struct ncclMemManager* manager, void* ptr, struct ncclMemUntrackInfo* info) {
-  if (info != nullptr) {
-    info->memType = ncclMemPersist;
-    info->dynMemState = ncclDynMemStateActive;
-    info->dynMemSize = 0;
-  }
-
+ncclResult_t ncclMemUntrackDynamic(ncclMemManager* manager, void* ptr, ncclMemUntrackInfo* info) {
+  if (info) *info = {};
   if (ncclParamMemManagerDisable()) return ncclSuccess;
   if (manager == nullptr || ptr == nullptr) return ncclInternalError;
-
-  // Atomic check to avoid locking destroyed mutex
-  if (!COMPILER_ATOMIC_LOAD(&manager->initialized, std::memory_order_acquire)) {
-    WARN("MemManager: Cannot untrack allocation ptr=%p, manager not initialized", ptr);
-    return ncclInternalError;
+  if (!COMPILER_ATOMIC_LOAD(&manager->initialized, std::memory_order_acquire)) return ncclInternalError;
+  std::lock_guard<std::mutex> lock(manager->lock);
+  ncclDynMemEntry** link = &manager->entries;
+  while (*link && (*link)->ptr != ptr) link = &(*link)->next;
+  ncclDynMemEntry* entry = *link;
+  if (!entry) return ncclSuccess;
+  if (info) {
+    info->found = true;
+    info->memType = entry->memType;
+    info->flags = entry->flags;
+    info->dynMemState = entry->state;
+    info->dynMemSize = entry->size;
   }
-
-  // Variables to save values before releasing lock
-  bool found = false;
-  size_t entrySize = 0;
-  int numEntries COMPILER_ATTRIBUTE_UNUSED = 0;  // May be unused if TRACE compiled out
-  bool isImportedFromPeer = false;
-  ncclMemType_t memType = ncclMemScratch;
-
-  {
-    std::lock_guard<std::mutex> lock(manager->lock);
-
-    ncclDynMemEntry* prev = nullptr;
-    ncclDynMemEntry* entry = manager->entries;
-
-    while (entry != nullptr) {
-      if (entry->ptr == ptr) {
-        // Remove from linked list
-        if (prev == nullptr) {
-          manager->entries = entry->next;
-        } else {
-          prev->next = entry->next;
-        }
-        manager->numEntries--;
-
-        // Free CPU backup if exists
-        if (entry->cpuBackup != nullptr) {
-          manager->cpuBackupUsage -= entry->size;
-          ncclCudaHostFree(entry->cpuBackup);
-        }
-
-        // Close shareable FD if valid (defensive cleanup for POSIX FD handle type)
-        if (!entry->isImportedFromPeer && entry->desc.local.shareableHandleValid &&
-            entry->handleType == CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR &&
-            entry->desc.local.shareableHandle.fd >= 0) {
-          close(entry->desc.local.shareableHandle.fd);
-          entry->desc.local.shareableHandle.fd = -1;
-          entry->desc.local.shareableHandleValid = false;
-        }
-
-        // Only local entries have exportedPeerRanks (imported entries use desc.imported union member)
-        if (!entry->isImportedFromPeer && entry->desc.local.exportedPeerRanks != nullptr) {
-          free(entry->desc.local.exportedPeerRanks);
-        }
-
-        // Save values before unlock for logging (may be unused if TRACE is compiled out)
-        found = true;
-        entrySize = entry->size;
-        numEntries = manager->numEntries;
-        isImportedFromPeer = entry->isImportedFromPeer;
-        memType = entry->memType;
-        if (info != nullptr) {
-          info->memType = entry->memType;
-          info->dynMemState = entry->state;
-          info->dynMemSize = entry->size;
-        }
-
-        free(entry);
-        break;
-      }
-      prev = entry;
-      entry = entry->next;
-    }
-  } // lock_guard automatically releases mutex
-
-  // Update statistics for the dynamic entry we just removed (if any)
-  if (found) {
-    if (isImportedFromPeer) {
-      if (memType == ncclMemScratch) {
-        (void)COMPILER_ATOMIC_SUB_FETCH(&manager->totalScratchImported, entrySize, std::memory_order_relaxed);
-      } else if (memType == ncclMemOffload) {
-        (void)COMPILER_ATOMIC_SUB_FETCH(&manager->totalOffloadImported, entrySize, std::memory_order_relaxed);
-      }
-    } else {
-      if (memType == ncclMemScratch) {
-        (void)COMPILER_ATOMIC_SUB_FETCH(&manager->totalScratch, entrySize, std::memory_order_relaxed);
-      } else if (memType == ncclMemOffload) {
-        (void)COMPILER_ATOMIC_SUB_FETCH(&manager->totalOffload, entrySize, std::memory_order_relaxed);
-      }
-    }
-
-    TRACE(NCCL_ALLOC, "MemManager: Untrack ptr=%p size=%zu entries=%d", ptr, entrySize, numEntries);
+  *link = entry->next;
+  manager->numEntries--;
+  COMPILER_ATOMIC_SUB_FETCH(memStatCounter(manager, entry->memType, entry->flags), entry->size,
+                            std::memory_order_relaxed);
+  if (entry->cpuBackup) {
+    manager->cpuBackupUsage -= entry->size;
+    ncclCudaHostFree(entry->cpuBackup);
   }
-
+  if (entry->memType != ncclMemImported) {
+    free(entry->desc.local.exportedPeerRanks);
+  }
+  free(entry);
   return ncclSuccess;
 }
 
-// Decrement the persistent-memory counter. No linked-list traversal.
-ncclResult_t ncclMemUntrackPersist(struct ncclMemManager* manager, void* ptr, size_t size) {
-  if (ncclParamMemManagerDisable()) return ncclSuccess;
-  if (manager == nullptr || ptr == nullptr) return ncclInternalError;
-
-  // Atomic check to avoid touching a destroyed manager
-  if (!COMPILER_ATOMIC_LOAD(&manager->initialized, std::memory_order_acquire)) {
-    WARN("MemManager: Cannot untrack persistent allocation ptr=%p, manager not initialized", ptr);
-    return ncclInternalError;
-  }
-
-  if (size > 0) {
-    (void)COMPILER_ATOMIC_SUB_FETCH(&manager->totalPersist, size, std::memory_order_relaxed);
-    TRACE(NCCL_ALLOC, "MemManager: Untrack Persistent ptr=%p size=%zu", ptr, size);
-  }
-
-  return ncclSuccess;
-}
-
-// Track that a buffer is being shared with a peer (for suspend/resume coordination)
-// NOTE: Only for dynamic memory (scratch/offload) that's in the linked list.
-// Persistent memory doesn't need export tracking since it's never suspended.
-// Call this after allocating dynamic memory and the peer imports it.
+// Track owner peers so MEM resume can restore same-process device access.
 ncclResult_t ncclDynMemMarkExportToPeer(struct ncclMemManager* manager, void* ptr, int peerRank) {
   if (ncclParamMemManagerDisable()) return ncclSuccess;
   if (manager == nullptr || ptr == nullptr) return ncclInternalError;
@@ -361,7 +224,7 @@ ncclResult_t ncclDynMemMarkExportToPeer(struct ncclMemManager* manager, void* pt
   }
   std::lock_guard<std::mutex> lock(manager->lock);
 
-  // Find entry in linked list (only contains scratch/offload, not persistent)
+  // Find the owned allocation entry.
   ncclDynMemEntry* entry = manager->entries;
   while (entry != nullptr && entry->ptr != ptr) {
     entry = entry->next;
@@ -369,13 +232,13 @@ ncclResult_t ncclDynMemMarkExportToPeer(struct ncclMemManager* manager, void* pt
 
   if (entry == nullptr) {
     WARN("MemManager: Cannot mark export for ptr=%p - not found in tracked entries. "
-         "Only dynamic memory (scratch/offload) needs export tracking for suspend/resume.",
+         "Exported backing must have a memory-manager entry.",
          ptr);
     return ncclInternalError;
   }
 
   // Verify this is a local entry, not an imported one
-  if (entry->isImportedFromPeer) {
+  if (entry->memType == ncclMemImported) {
     WARN("MemManager: Cannot mark export for ptr=%p - this is an imported buffer, not a local one", ptr);
     return ncclInternalError;
   }
@@ -408,14 +271,16 @@ ncclResult_t ncclDynMemMarkExportToPeer(struct ncclMemManager* manager, void* pt
   return ncclSuccess;
 }
 
+static ncclResult_t gpuSuspendPreflight(struct ncclComm* comm);
+
 /*
  * Internal: Suspend all dynamic memory with P2P coordination
  *
  * Order of operations:
  * 1. First pass: Unmap all peer-imported buffers
- * 2. Second pass: Offload local buffers to CPU and suspend physical memory
+ * 2. Release owned scratch in either mode; MEM also offloads owned offload buffers
  */
-ncclResult_t ncclCommMemSuspend(struct ncclComm* comm) {
+ncclResult_t ncclCommMemSuspend(struct ncclComm* comm, int flags) {
   if (ncclParamMemManagerDisable()) {
     WARN("MemManager: Suspend failed, memory manager is disabled");
     return ncclInvalidUsage;
@@ -424,7 +289,8 @@ ncclResult_t ncclCommMemSuspend(struct ncclComm* comm) {
   if (comm->memManager == nullptr) return ncclInvalidUsage;
   ncclMemManager* manager = comm->memManager;
 
-  if (manager->released) {
+  if (flags != NCCL_SUSPEND_MEM && flags != NCCL_SUSPEND_GPU) return ncclInvalidArgument;
+  if (manager->suspendMode >= NCCL_SUSPEND_GPU || (manager->released && flags == NCCL_SUSPEND_MEM)) {
     WARN("MemManager: Already suspended");
     return ncclInvalidUsage;
   }
@@ -437,23 +303,37 @@ ncclResult_t ncclCommMemSuspend(struct ncclComm* comm) {
   int peerImportCount = 0;
   ncclDynMemEntry* entry = nullptr;
 
+  if (flags >= NCCL_SUSPEND_GPU) {
+    NCCLCHECK(gpuSuspendPreflight(comm));
+    manager->suspendMode = flags;
+    CUDACHECK(cudaDeviceSynchronize());
+    NCCLCHECK(bootstrapBarrier(comm->bootstrap, comm->rank, comm->nRanks, 0x4751));
+    NCCLCHECK(ncclProxySuspend(comm));
+    NCCLCHECK(ncclProgressCounterMonitorDestroy(comm));
+    NCCLCHECK(ncclDevrSuspend(comm));
+    NCCLCHECK(ncclGdrCloseIdle());
+  }
+  manager->suspendMode = flags;
+  // Escalation preserves existing MEM backups; CUDA Checkpoint saves active owned backing.
+
   CUDACHECK(cudaDeviceSynchronize());
   NCCLCHECKGOTO(bootstrapBarrier(comm->bootstrap, comm->rank, comm->nRanks, 0xBEEF), ret, fail);
 
   // Step 1: Unmap all peer-imported buffers first
   entry = manager->entries;
   while (entry != nullptr) {
-    if (entry->isImportedFromPeer && entry->state == ncclDynMemStateActive) {
+    if (entry->memType == ncclMemImported && entry->state == ncclDynMemStateActive &&
+        ncclMemReleaseOnSuspend(entry, flags)) {
       TRACE(NCCL_ALLOC, "MemManager: Unmapping peer-imported buffer ptr=%p from rank %d", entry->ptr,
             entry->desc.imported.ownerRank);
 
       // Unmap our local mapping of the peer's memory
-      CUCHECKIGNORE(cuMemUnmap((CUdeviceptr)entry->ptr, entry->size));
+      CUCHECKGOTO(cuMemUnmap((CUdeviceptr)entry->ptr, entry->size), ret, fail);
 
       // Release our reference to the peer's handle if we have one
       // For same-process imports, handle may be 0 if the reference was already released after mapping
       if (entry->handle != 0) {
-        CUCHECKIGNORE(cuMemRelease(entry->handle));
+        CUCHECKGOTO(cuMemRelease(entry->handle), ret, fail);
         entry->handle = 0;  // Clear invalid handle
       }
 
@@ -464,17 +344,22 @@ ncclResult_t ncclCommMemSuspend(struct ncclComm* comm) {
     entry = entry->next;
   }
 
-  // Step 2: Offload and release local memory
+  // Step 2: Discard owned scratch in either mode. Only MEM offloads owned state.
   entry = manager->entries;
   while (entry != nullptr) {
     // Skip buffer imported from peer
-    if (entry->isImportedFromPeer) {
+    if (entry->memType == ncclMemImported) {
       entry = entry->next;
       continue;
     }
 
     // Skip already released
     if (entry->state == ncclDynMemStateReleased) {
+      entry = entry->next;
+      continue;
+    }
+
+    if (!ncclMemReleaseOnSuspend(entry, flags)) {
       entry = entry->next;
       continue;
     }
@@ -504,19 +389,11 @@ ncclResult_t ncclCommMemSuspend(struct ncclComm* comm) {
       releasedScratch += entry->size;
     }
 
-    // Close the shareable FD if valid (for POSIX handles)
-    if (entry->desc.local.shareableHandleValid && entry->handleType == CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR &&
-        entry->desc.local.shareableHandle.fd >= 0) {
-      close(entry->desc.local.shareableHandle.fd);
-      entry->desc.local.shareableHandle.fd = -1;
-      entry->desc.local.shareableHandleValid = false;
-    }
-
-    // Unmap physical memory but keep virtual address reservation
-    CUCHECKIGNORE(cuMemUnmap((CUdeviceptr)entry->ptr, entry->size));
+    // Keep the VA reservation so resume can recreate backing at the same address.
+    CUCHECKGOTO(cuMemUnmap((CUdeviceptr)entry->ptr, entry->size), ret, fail);
+    CUCHECKGOTO(cuMemRelease(entry->handle), ret, fail);
 
     // Release physical memory handle
-    CUCHECKIGNORE(cuMemRelease(entry->handle));
     entry->handle = 0;  // Clear invalid handle
 
     entry->state = ncclDynMemStateReleased;
@@ -533,18 +410,24 @@ ncclResult_t ncclCommMemSuspend(struct ncclComm* comm) {
        comm->rank, releasedCount, peerImportCount, releasedScratch, releasedOffload, releasedPeerImport,
        manager->cpuBackupUsage);
 
+  if (flags >= NCCL_SUSPEND_GPU) {
+    NCCLCHECK(bootstrapBarrier(comm->bootstrap, comm->rank, comm->nRanks, 0x4750));
+  }
   return ncclSuccess;
 
 fail:
   return ret;
 }
 
+static ncclResult_t ncclCommMemResumeReimport(struct ncclComm* comm, ncclDynMemEntry* entry,
+                                              ncclDynMemP2pHandleInfo* matchedInfo);
+
 /*
  * Internal: Resume previously suspended dynamic memory with P2P coordination
  *
  * Order of operations:
  * 1. First pass: Resume local memory (re-allocate, re-map, restore offloaded data)
- * 2. Exchange: AllGather new handle info for P2P buffers
+ * 2. Exchange: Request fresh owner exports for all released imports
  * 3. Second pass: Re-import peer buffers using new handles
  */
 ncclResult_t ncclCommMemResume(struct ncclComm* comm) {
@@ -560,24 +443,46 @@ ncclResult_t ncclCommMemResume(struct ncclComm* comm) {
     WARN("MemManager: Not in suspended state");
     return ncclInvalidUsage;
   }
+  if (comm->bootstrap == nullptr) {
+    WARN("MemManager: communicator has no bootstrap network");
+    return ncclInvalidUsage;
+  }
 
   ncclResult_t ret = ncclSuccess;
+  bool gpuResume = manager->suspendMode >= NCCL_SUSPEND_GPU;
   int restoredLocalCount = 0;
   int restoredPeerCount = 0;
   size_t restoredLocalBytes = 0;
   size_t restoredPeerBytes = 0;
 
-  int localBroadcastCount = 0;
-  int* allCounts = nullptr;
-  int totalInfoCount = 0;
+  int localRequestCount = 0;
+  int remoteRequestCount = 0;
+  int* importCountByRank = nullptr;
   ncclDynMemP2pHandleInfo* localInfos = nullptr;
-  ncclDynMemP2pHandleInfo* allInfos = nullptr;
+  ncclDynMemP2pHandleInfo* remoteInfos = nullptr;
+  int localInfoSize = 0;
+  int remoteInfoSize = 0;
+  ncclDynMemEntry** restoreEntries = nullptr;
+  ncclDynMemEntry* entry = nullptr;
+  int entryCount = 0;
+
+  CUmemGenericAllocationHandle* exportedHandles = nullptr;
+  size_t exportedHandleCount = 0;
+  size_t exportedHandleCapacity = 0;
+
+  NCCLCHECKGOTO(ncclCalloc(&importCountByRank, comm->nRanks), ret, fail);
+  for (entry = manager->entries; entry != nullptr; entry = entry->next) {
+    entryCount++;
+    if (entry->memType == ncclMemImported && entry->state == ncclDynMemStateReleased) {
+      importCountByRank[entry->desc.imported.ownerRank]++;
+    }
+  }
 
   // Step 1: Restore all local memory
-  ncclDynMemEntry* entry = manager->entries;
+  entry = manager->entries;
   while (entry != nullptr) {
     // Skip peer-imported entries
-    if (entry->isImportedFromPeer) {
+    if (entry->memType == ncclMemImported) {
       entry = entry->next;
       continue;
     }
@@ -589,11 +494,7 @@ ncclResult_t ncclCommMemResume(struct ncclComm* comm) {
     }
 
     // Re-create physical allocation
-    CUmemAllocationProp prop = {};
-    prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
-    prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-    prop.location.id = entry->cudaDev;
-    prop.requestedHandleTypes = entry->handleType;
+    CUmemAllocationProp prop = entry->allocationProp;
 
     CUmemGenericAllocationHandle newHandle;
     CUCHECKGOTO(cuMemCreate(&newHandle, entry->size, &prop, 0), ret, fail);
@@ -605,6 +506,9 @@ ncclResult_t ncclCommMemResume(struct ncclComm* comm) {
       entry->handle = 0;  // Clear to avoid dangling handle
       goto fail;
     }
+
+    // Update handle before restoring peer access, which may fail.
+    entry->handle = newHandle;
 
     // Restore peer access for all previously exported peers
     for (int i = 0; i < entry->desc.local.numExportedPeers; i++) {
@@ -618,43 +522,20 @@ ncclResult_t ncclCommMemResume(struct ncclComm* comm) {
           peerAccessDesc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
           peerAccessDesc.location.id = peerDev;
           peerAccessDesc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-          CUCHECKIGNORE(cuMemSetAccess((CUdeviceptr)entry->ptr, entry->size, &peerAccessDesc, 1));
+          CUCHECKGOTO(cuMemSetAccess((CUdeviceptr)entry->ptr, entry->size, &peerAccessDesc, 1), ret, fail);
           TRACE(NCCL_ALLOC, "MemManager: Restored peer access for ptr=%p to rank %d dev %d", entry->ptr, peerRank,
                 peerDev);
         }
       }
     }
 
-    // Update handle
-    entry->handle = newHandle;
-
     // For OFFLOAD type: restore data from CPU backup
     if (entry->memType == ncclMemOffload && entry->cpuBackup != NULL) {
-      cudaError_t err = cudaMemcpy(entry->ptr, entry->cpuBackup, entry->size, cudaMemcpyHostToDevice);
-      if (err != cudaSuccess) {
-        WARN("MemManager: Failed to restore from CPU backup: %s (backup preserved)", cudaGetErrorString(err));
-        ret = ncclUnhandledCudaError;
-        goto fail;
-      }
+      CUDACHECKGOTO(cudaMemcpy(entry->ptr, entry->cpuBackup, entry->size, cudaMemcpyHostToDevice), ret, fail);
       // Free CPU backup on successful restore
-      ncclCudaHostFree(entry->cpuBackup);
+      NCCLCHECKGOTO(ncclCudaHostFree(entry->cpuBackup), ret, fail);
       entry->cpuBackup = nullptr;
       manager->cpuBackupUsage -= entry->size;
-    }
-
-    entry->desc.local.shareableHandleValid = false;
-    if (entry->handleType == CU_MEM_HANDLE_TYPE_FABRIC) {
-      CUresult exportRet = CUPFN(cuMemExportToShareableHandle(&entry->desc.local.shareableHandle.fabricHandle,
-                                                              newHandle, CU_MEM_HANDLE_TYPE_FABRIC, 0));
-      if (exportRet != CUDA_SUCCESS) {
-        WARN("MemManager: cuMemExportToShareableHandle (FABRIC) failed for ptr=%p", entry->ptr);
-        CUCHECKIGNORE(cuMemUnmap((CUdeviceptr)entry->ptr, entry->size));
-        CUCHECKIGNORE(cuMemRelease(newHandle));
-        entry->handle = 0;
-        ret = ncclUnhandledCudaError;
-        goto fail;
-      }
-      entry->desc.local.shareableHandleValid = true;
     }
 
     entry->state = ncclDynMemStateActive;
@@ -667,278 +548,306 @@ ncclResult_t ncclCommMemResume(struct ncclComm* comm) {
     entry = entry->next;
   }
 
-  // Step 2: Barrier to ensure all ranks have resumed their local memory
-  if (comm->bootstrap != nullptr) {
-    INFO(NCCL_ALLOC, "MemManager: rank %d resumed %d local entries, waiting at barrier", comm->rank,
-         restoredLocalCount);
-    ret = bootstrapBarrier(comm->bootstrap, comm->rank, comm->nRanks, 0xBEEF);
-    if (ret != ncclSuccess) {
-      WARN("MemManager: Barrier failed during resume");
-      return ret;
-    }
+  // Step 3: Importers request fresh handles for their released views.
+
+  // allocate buffers:
+  for (int i = 0; i < comm->nRanks; i++) {
+    localInfoSize = localInfoSize < importCountByRank[i] ? importCountByRank[i] : localInfoSize;
   }
+  NCCLCHECKGOTO(ncclCalloc(&localInfos, localInfoSize), ret, fail);
+  NCCLCHECKGOTO(ncclCalloc(&restoreEntries, localInfoSize), ret, fail);
+  remoteInfoSize = localInfoSize; // Estimate. We can re-alloc later.
+  NCCLCHECKGOTO(ncclCalloc(&remoteInfos, remoteInfoSize), ret, fail);
 
-  /*
-   * Step 3: Exchange new handle info for P2P coordination
-   *
-   * Each rank broadcasts info about its local buffers that have peers.
-   * We use a simple approach: each rank sends to all peers that imported its buffers.
-   */
+  // Iterate from 1:Nranks-1
+  //  <build request>
+  //  send to self+r: importRequestCount and then importRequests
+  //  recv from self-r: exportRequestCount and then exportRequests
+  //  <build response>
+  //  send to self-r: importRequestResponse
+  //  recv from self+r: exportRequestResponse
+  //  <import>
 
-  // Count local buffers that have peers (need to broadcast new handle info)
-  localBroadcastCount = 0;
-  entry = manager->entries;
-  while (entry != nullptr) {
-    if (!entry->isImportedFromPeer && entry->desc.local.numExportedPeers > 0 && entry->state == ncclDynMemStateActive) {
-      localBroadcastCount++;
-    }
-    entry = entry->next;
-  }
+  for (int peerOffset = 1; peerOffset < comm->nRanks; peerOffset++) {
+    int nextRank = (comm->rank + peerOffset) % comm->nRanks;
+    int prevRank = (comm->rank - peerOffset + comm->nRanks) % comm->nRanks;
 
-  // Gather counts from all ranks using AllGather
-  if (comm->bootstrap != nullptr && comm->nRanks > 1) {
-    // Allocate buffer for all counts
-    allCounts = (int*)malloc(comm->nRanks * sizeof(int));
-    if (allCounts == nullptr) {
-      WARN("MemManager: Failed to allocate allCounts");
-      return ncclSystemError;
-    }
-    memset(allCounts, 0, comm->nRanks * sizeof(int));
-    allCounts[comm->rank] = localBroadcastCount;
-
-    // AllGather counts: each rank contributes sizeof(int) at its position
-    ret = bootstrapAllGather(comm->bootstrap, allCounts, sizeof(int));
-    if (ret != ncclSuccess) {
-      free(allCounts);
-      WARN("MemManager: AllGather counts failed");
-      return ret;
-    }
-
-    // Calculate total and offsets
-    int* offsets = (int*)malloc(comm->nRanks * sizeof(int));
-    if (offsets == nullptr) {
-      free(allCounts);
-      return ncclSystemError;
-    }
-
-    totalInfoCount = 0;
-    for (int r = 0; r < comm->nRanks; r++) {
-      offsets[r] = totalInfoCount;
-      totalInfoCount += allCounts[r];
-    }
-
-    if (totalInfoCount > 0) {
-      // Prepare local info to send
-      int localAllocCount = localBroadcastCount > 0 ? localBroadcastCount : 1;
-      localInfos = (ncclDynMemP2pHandleInfo*)malloc(localAllocCount * sizeof(ncclDynMemP2pHandleInfo));
-      if (localInfos == nullptr) {
-        free(allCounts);
-        free(offsets);
-        return ncclSystemError;
+    entry = manager->entries;
+    localRequestCount = 0;
+    while (entry != nullptr) {
+      if (entry->memType == ncclMemImported && entry->state == ncclDynMemStateReleased &&
+          entry->desc.imported.ownerRank == nextRank) {
+        localInfos[localRequestCount].ptr = entry->desc.imported.ownerPtr;
+        localInfos[localRequestCount].ownerRank = entry->desc.imported.ownerRank;
+        localInfos[localRequestCount].ownerDev = entry->desc.imported.ownerDev;
+        localInfos[localRequestCount].size = entry->size;
+        localInfos[localRequestCount].handleType = entry->handleType;
+        restoreEntries[localRequestCount] = entry;
+        localRequestCount++;
       }
+      entry = entry->next;
+    }
 
-      int idx = 0;
-      entry = manager->entries;
-      while (entry != nullptr && idx < localBroadcastCount) {
-        if (!entry->isImportedFromPeer && entry->desc.local.numExportedPeers > 0 &&
-            entry->state == ncclDynMemStateActive) {
-          localInfos[idx].ptr = entry->ptr;
-          localInfos[idx].ownerRank = comm->rank;
-          localInfos[idx].ownerDev = entry->cudaDev;
-          localInfos[idx].size = entry->size;
-          localInfos[idx].handleType = entry->handleType;
+    // Bootstrap messages use separate connections; distinguish count, request,
+    // and response so matching does not depend on connection arrival order.
+    // Send: count, then infos
+    NCCLCHECKGOTO(bootstrapSend(comm->bootstrap, nextRank, 0xF0D0, &localRequestCount, sizeof(localRequestCount)), ret,
+                  fail);
+    if (localRequestCount > 0) {
+      NCCLCHECKGOTO(bootstrapSend(comm->bootstrap, nextRank, 0xF0D1, localInfos,
+                                  localRequestCount * sizeof(*localInfos)),
+                    ret, fail);
+    }
 
-          if (entry->handleType == CU_MEM_HANDLE_TYPE_FABRIC) {
-            // For FABRIC: copy the exported fabric handle (can be shared directly)
-            if (entry->desc.local.shareableHandleValid) {
-              memcpy(&localInfos[idx].fabricHandle, &entry->desc.local.shareableHandle.fabricHandle,
-                     sizeof(CUmemFabricHandle));
-            } else {
-              ATTN("MemManager: FABRIC handle not valid for entry ptr=%p", entry->ptr);
-            }
-          } else {
-            // For POSIX FD: store the cuMem handle (for FD conversion via proxy)
-            memcpy(&localInfos[idx].handleData, &entry->handle, sizeof(CUmemGenericAllocationHandle));
-          }
+    // Recv count, then infos
+    NCCLCHECKGOTO(bootstrapRecv(comm->bootstrap, prevRank, 0xF0D0, &remoteRequestCount, sizeof(remoteRequestCount)),
+                  ret, fail);
+    if (remoteRequestCount > remoteInfoSize) {
+      NCCLCHECKGOTO(ncclRealloc(&remoteInfos, remoteInfoSize, remoteRequestCount), ret, fail);
+      remoteInfoSize = remoteRequestCount;
+    }
+    if (remoteRequestCount > 0) {
+      NCCLCHECKGOTO(bootstrapRecv(comm->bootstrap, prevRank, 0xF0D1, remoteInfos,
+                                  remoteRequestCount * sizeof(*remoteInfos)),
+                    ret, fail);
 
-          idx++;
-        }
-        entry = entry->next;
+      // Keep one retained reference per request until all peers finish importing.
+      if (exportedHandleCount + remoteRequestCount > exportedHandleCapacity) {
+        size_t capacity = exportedHandleCapacity * 2;
+        if (capacity < exportedHandleCount + remoteRequestCount) capacity = exportedHandleCount + remoteRequestCount;
+        NCCLCHECKGOTO(ncclRealloc(&exportedHandles, exportedHandleCapacity, capacity), ret, fail);
+        exportedHandleCapacity = capacity;
       }
+      // fill response: export our memory
+      for (int jreq = 0; jreq < remoteRequestCount; jreq++) {
+        ncclDynMemP2pHandleInfo* info = &remoteInfos[jreq];
+        CUmemGenericAllocationHandle handle;
+        CUCHECKGOTO(cuMemRetainAllocationHandle(&handle, info->ptr), ret, fail);
+        exportedHandles[exportedHandleCount++] = handle;
 
-      // Allocate buffer for all infos
-      allInfos = (ncclDynMemP2pHandleInfo*)malloc(totalInfoCount * sizeof(ncclDynMemP2pHandleInfo));
-      if (allInfos == nullptr) {
-        free(allCounts);
-        free(offsets);
-        free(localInfos);
-        return ncclSystemError;
-      }
-
-      // Copy local data to correct position
-      if (localBroadcastCount > 0) {
-        memcpy(allInfos + offsets[comm->rank], localInfos, localBroadcastCount * sizeof(ncclDynMemP2pHandleInfo));
-      }
-
-      // Exchange using Send/Recv (send first, then receive to avoid deadlock)
-      for (int r = 0; r < comm->nRanks; r++) {
-        if (r != comm->rank && localBroadcastCount > 0) {
-          ret = bootstrapSend(comm->bootstrap, r, 0xFEED, localInfos,
-                              localBroadcastCount * sizeof(ncclDynMemP2pHandleInfo));
-          if (ret != ncclSuccess) {
-            WARN("MemManager: Send to rank %d failed - handle exchange incomplete", r);
-            free(offsets);
-            free(allCounts);
-            free(localInfos);
-            free(allInfos);
-            return ret;
-          }
+        info->ownerDev = comm->cudaDev;
+        if (info->handleType == CU_MEM_HANDLE_TYPE_FABRIC) {
+          CUCHECKGOTO(cuMemExportToShareableHandle(&info->fabricHandle, handle, CU_MEM_HANDLE_TYPE_FABRIC, 0), ret,
+                      fail);
+        } else {
+          memcpy(&info->handleData, &handle, sizeof(handle));
         }
       }
 
-      for (int r = 0; r < comm->nRanks; r++) {
-        if (r != comm->rank && allCounts[r] > 0) {
-          ret = bootstrapRecv(comm->bootstrap, r, 0xFEED, allInfos + offsets[r],
-                              allCounts[r] * sizeof(ncclDynMemP2pHandleInfo));
-          if (ret != ncclSuccess) {
-            WARN("MemManager: Recv from rank %d failed - handle exchange incomplete", r);
-            free(offsets);
-            free(allCounts);
-            free(localInfos);
-            free(allInfos);
-            return ret;
-          }
-        }
-      }
+      // Send response:
+      NCCLCHECKGOTO(bootstrapSend(comm->bootstrap, prevRank, 0xF0D2, remoteInfos,
+                                  remoteRequestCount * sizeof(*remoteInfos)),
+                    ret, fail);
     }
 
-    free(offsets);
-  }
+    // recv our own request response, and re-map.
+    if (localRequestCount > 0) {
+      NCCLCHECKGOTO(bootstrapRecv(comm->bootstrap, nextRank, 0xF0D2, localInfos,
+                                  localRequestCount * sizeof(*localInfos)),
+                    ret, fail);
 
-  /*
-   * Step 4: Re-import peer buffers using exchanged handle info
-   */
-
-  entry = manager->entries;
-  while (entry != nullptr) {
-    if (entry->isImportedFromPeer && entry->state == ncclDynMemStateReleased) {
-      // Find matching info from AllGather results
-      ncclDynMemP2pHandleInfo* matchedInfo = nullptr;
-
-      if (allInfos != nullptr) {
-        for (int i = 0; i < totalInfoCount; i++) {
-          if (allInfos[i].ownerRank == entry->desc.imported.ownerRank &&
-              allInfos[i].ptr == entry->desc.imported.ownerPtr && allInfos[i].size == entry->size) {
-            matchedInfo = &allInfos[i];
-            break;
-          }
-        }
+      for (int jreq = 0; jreq < localRequestCount; jreq++) {
+        entry = restoreEntries[jreq];
+        NCCLCHECKGOTO(ncclCommMemResumeReimport(comm, entry, &localInfos[jreq]), ret, fail);
+        restoredPeerCount++;
+        restoredPeerBytes += entry->size;
+        TRACE(NCCL_ALLOC, "MemManager: Successfully re-imported peer buffer ptr=%p from rank %d", entry->ptr,
+              entry->desc.imported.ownerRank);
       }
-
-      if (matchedInfo == nullptr) {
-        ATTN("MemManager: Could not find matching handle info for ptr=%p from rank %d", entry->ptr,
-             entry->desc.imported.ownerRank);
-        entry = entry->next;
-        continue;
-      }
-
-      TRACE(NCCL_ALLOC, "MemManager: Re-importing peer buffer ptr=%p from rank %d (owner ptr=%p)", entry->ptr,
-            entry->desc.imported.ownerRank, matchedInfo->ptr);
-
-      CUmemGenericAllocationHandle newHandle;
-      CUresult curet;
-
-      if (matchedInfo->handleType == CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR) {
-        // POSIX FD handles only work within the same node - check hostHash
-        if (comm->peerInfo && comm->peerInfoValid &&
-            comm->peerInfo[entry->desc.imported.ownerRank].hostHash != comm->peerInfo[comm->rank].hostHash) {
-          ATTN("MemManager: Cannot re-import peer buffer from rank %d (different node) using POSIX FD - skipping",
-               entry->desc.imported.ownerRank);
-          entry = entry->next;
-          continue;
-        }
-
-        // For POSIX FD: We need to get the FD from the owner
-        // Use proxy to convert cuMem handle to FD
-        ncclIpcFd fd = NCCL_INVALID_IPC_FD;
-
-        // The handleData contains the cuMem handle - request FD conversion
-        ret = ncclProxyClientGetFdBlocking(comm, entry->desc.imported.ownerRank, &matchedInfo->handleData, &fd);
-        if (ret != ncclSuccess || fd < 0) {
-          ATTN("MemManager: Failed to get FD from rank %d for ptr=%p", entry->desc.imported.ownerRank, entry->ptr);
-          entry = entry->next;
-          continue;
-        }
-
-        curet = CUPFN(cuMemImportFromShareableHandle(&newHandle, (void*)(uintptr_t)fd,
-                                                     CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR));
-        ncclIpcFdClose(fd);
-      } else if (matchedInfo->handleType == CU_MEM_HANDLE_TYPE_FABRIC) {
-        // For FABRIC: Import directly using the fabric handle
-        curet =
-          CUPFN(cuMemImportFromShareableHandle(&newHandle, &matchedInfo->fabricHandle, CU_MEM_HANDLE_TYPE_FABRIC));
-      } else {
-        ATTN("MemManager: Unknown handle type %d for peer import", matchedInfo->handleType);
-        entry = entry->next;
-        continue;
-      }
-
-      if (curet != CUDA_SUCCESS) {
-        ATTN("MemManager: cuMemImportFromShareableHandle failed for ptr=%p (curet=%d)", entry->ptr, curet);
-        entry = entry->next;
-        continue;
-      }
-
-      // Re-map to the same virtual address and set access permissions
-      ncclResult_t mapResult = ncclCuMemMapAndSetAccess(entry->ptr, entry->size, newHandle, comm->cudaDev);
-      if (mapResult != ncclSuccess) {
-        CUCHECKIGNORE(cuMemRelease(newHandle));
-        entry->handle = 0;
-        ATTN("MemManager: ncclCuMemMapAndSetAccess failed for re-imported ptr=%p", entry->ptr);
-        entry = entry->next;
-        continue;
-      }
-
-      entry->handle = newHandle;
-      entry->state = ncclDynMemStateActive;
-      restoredPeerCount++;
-      restoredPeerBytes += entry->size;
-
-      TRACE(NCCL_ALLOC, "MemManager: Successfully re-imported peer buffer ptr=%p from rank %d", entry->ptr,
-            entry->desc.imported.ownerRank);
     }
-    entry = entry->next;
   }
 
   manager->released = 0;
 
   // Final barrier to ensure all ranks have completed peer import setup
-  if (comm->bootstrap != nullptr) {
-    INFO(NCCL_ALLOC, "MemManager: rank %d resumed %d local + %d peer entries (%zu + %zu bytes)", comm->rank,
-         restoredLocalCount, restoredPeerCount, restoredLocalBytes, restoredPeerBytes);
-    ret = bootstrapBarrier(comm->bootstrap, comm->rank, comm->nRanks, 0xCAFE);
-    if (ret != ncclSuccess) {
-      // Cleanup
-      free(allCounts);
-      free(localInfos);
-      free(allInfos);
-      WARN("MemManager: Final barrier failed during resume");
-      return ret;
-    }
+  INFO(NCCL_ALLOC, "MemManager: rank %d resumed %d local + %d peer entries (%zu + %zu bytes)", comm->rank,
+       restoredLocalCount, restoredPeerCount, restoredLocalBytes, restoredPeerBytes);
+  NCCLCHECKGOTO(bootstrapBarrier(comm->bootstrap, comm->rank, comm->nRanks, 0xCAFE), ret, fail);
+
+  if (gpuResume) {
+    NCCLCHECKGOTO(ncclDevrResume(comm), ret, fail);
+    NCCLCHECKGOTO(ncclProgressCounterMonitorInit(comm), ret, fail);
+    // FD exchanges use the service threads, which remain live while progress is parked.
+    NCCLCHECKGOTO(ncclProxyResume(comm), ret, fail);
   }
+  manager->suspendMode = 0;
 
-  // Cleanup
-  free(allCounts);
+exit:
+  for (size_t i = 0; i < exportedHandleCount; i++) {
+    CUCHECKIGNORE(cuMemRelease(exportedHandles[i]));
+  }
+  free(exportedHandles);
+  free(importCountByRank);
   free(localInfos);
-  free(allInfos);
-
-  return ncclSuccess;
+  free(remoteInfos);
+  free(restoreEntries);
+  return ret;
 
 fail:
-  free(allCounts);
-  free(localInfos);
-  free(allInfos);
+  goto exit;
+}
+
+static ncclResult_t ncclCommMemResumeReimport(struct ncclComm* comm, ncclDynMemEntry* entry,
+                                              ncclDynMemP2pHandleInfo* matchedInfo) {
+  ncclResult_t ret = ncclSuccess;
+  ncclIpcFd fd = NCCL_INVALID_IPC_FD;
+  CUmemGenericAllocationHandle newHandle = 0;
+  int peer = entry->desc.imported.ownerRank;
+
+  TRACE(NCCL_ALLOC, "MemManager: Re-importing peer buffer ptr=%p from rank %d (owner ptr=%p)", entry->ptr, peer,
+        matchedInfo->ptr);
+
+  if (entry->desc.imported.ownerPtr != matchedInfo->ptr) {
+    WARN("While importing peer memory, response ptr does not match request.");
+    ret = ncclInternalError;
+    goto fail;
+  }
+
+  if (matchedInfo->handleType == CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR) {
+    // POSIX FD handles only work within the same node - check hostHash
+    if (comm->peerInfo && comm->peerInfoValid && comm->peerInfo[peer].hostHash != comm->peerInfo[comm->rank].hostHash) {
+      WARN("MemManager: Cannot re-import peer buffer from rank %d (different node) using POSIX FD", peer);
+      ret = ncclInternalError;
+      goto fail;
+    }
+
+    // For POSIX FD: We need to get the FD from the owner
+    // Use proxy to convert cuMem handle to FD
+    NCCLCHECKGOTO(ncclProxyClientGetFdBlocking(comm, peer, &matchedInfo->handleData, &fd), ret, fail);
+
+    CUCHECKGOTO(cuMemImportFromShareableHandle(&newHandle, (void*)(uintptr_t)fd,
+                                               CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR),
+                ret, fail);
+  } else if (matchedInfo->handleType == CU_MEM_HANDLE_TYPE_FABRIC) {
+    // For FABRIC: Import directly using the fabric handle
+    CUCHECKGOTO(cuMemImportFromShareableHandle(&newHandle, &matchedInfo->fabricHandle, CU_MEM_HANDLE_TYPE_FABRIC), ret,
+                fail);
+  } else {
+    WARN("MemManager: Unknown handle type %d for peer import", matchedInfo->handleType);
+    ret = ncclInternalError;
+    goto fail;
+  }
+
+  // Re-map to the same virtual address and set access permissions
+  NCCLCHECKGOTO(ncclCuMemMapAndSetAccess(entry->ptr, entry->size, newHandle, comm->cudaDev), ret, fail);
+  entry->handle = newHandle;
+  entry->state = ncclDynMemStateActive;
+
+exit:
+  if (fd != NCCL_INVALID_IPC_FD) {
+    /* always close fd after import */
+    ncclIpcFdClose(fd);
+  }
   return ret;
+
+fail:
+  if (newHandle != 0) {
+    /* only release handle on failure */
+    CUCHECKIGNORE(cuMemRelease(newHandle));
+  }
+  goto exit;
+}
+
+static ncclResult_t gpuSuspendPreflight(struct ncclComm* comm) {
+  NCCLCHECK(ncclDevrSuspendCheck(comm));
+  if (!ncclCuMemEnable()) {
+    WARN("GPU suspend unsupported: cuMem is disabled");
+    return ncclInvalidUsage;
+  }
+  if (comm->collNetSharedRes) {
+    WARN("GPU suspend unsupported: CollNet resources are active");
+    return ncclInvalidUsage;
+  }
+  if (comm->rmaState.rmaProxyState.connected) {
+    WARN("GPU suspend unsupported: Host-RMA proxy is connected");
+    return ncclInvalidUsage;
+  }
+  if (comm->ginState.connected) {
+    WARN("GPU suspend unsupported: GIN is connected");
+    return ncclInvalidUsage;
+  }
+  if (COMPILER_ATOMIC_LOAD(&comm->memManager->gdrMappingCount, std::memory_order_relaxed)) {
+    WARN("GPU suspend unsupported: GPU CPU-alias mappings are active");
+    return ncclInvalidUsage;
+  }
+  if (comm->memManager->refCount > 1) {
+    WARN("GPU suspend unsupported: memory manager is shared between communicators");
+    return ncclInvalidUsage;
+  }
+  if (comm->proxyState && comm->proxyState->refCount > 1) {
+    WARN("GPU suspend unsupported: proxy state is shared between communicators");
+    return ncclInvalidUsage;
+  }
+#if CUDART_VERSION >= 12010
+  if (comm->nvlsResources) {
+    WARN("GPU suspend unsupported: NVLS resources are active");
+    return ncclInvalidUsage;
+  }
+#endif
+  for (int i = 0; i < comm->regCache.population; i++) {
+    struct ncclReg* reg = comm->regCache.slots[i];
+    if (reg->state & NET_REG_COMPLETE) {
+      WARN("GPU suspend unsupported: NET buffer registration is active (registration %d)", i);
+      return ncclInvalidUsage;
+    }
+    if (reg->state & COLLNET_REG_COMPLETE) {
+      WARN("GPU suspend unsupported: CollNet buffer registration is active (registration %d)", i);
+      return ncclInvalidUsage;
+    }
+    if (reg->state & NVLS_REG_COMPLETE) {
+      WARN("GPU suspend unsupported: NVLS buffer registration is active (registration %d)", i);
+      return ncclInvalidUsage;
+    }
+    // cuMem IPC registrations are tracked peer views. Legacy cudaIpc imports
+    // cannot be released and reconstructed by the memory manager.
+    for (int peer = 0; peer < reg->ipcInfosSize; peer++) {
+      if (reg->ipcInfos[peer] && reg->ipcInfos[peer]->impInfo.legacyIpcCap) {
+        WARN("GPU suspend unsupported: legacy CUDA IPC import is active (registration %d, IPC slot %d)", i, peer);
+        return ncclInvalidUsage;
+      }
+    }
+  }
+  for (struct ncclDynMemEntry* e = comm->memManager->entries; e; e = e->next) {
+    if (e->flags & ncclMemNicRegistered) {
+      WARN("GPU suspend unsupported: tracked memory is NIC-registered");
+      return ncclInvalidUsage;
+    }
+    if (e->memType == ncclMemImported && e->handleType != CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR &&
+        e->handleType != CU_MEM_HANDLE_TYPE_FABRIC) {
+      WARN("GPU suspend unsupported: imported memory has unsupported handle type %u", (unsigned)e->handleType);
+      return ncclInvalidUsage;
+    }
+  }
+  for (int c = 0; c < MAXCHANNELS; c++) {
+    struct ncclChannel* channel = comm->channels + c;
+    if (channel->id == -1 || !channel->peers) continue;
+    for (int r = 0; r < comm->nRanks; r++) {
+      struct ncclChannelPeer* peer = channel->peers[r];
+      if (!peer) continue;
+      for (int b = 0; b < NCCL_MAX_CONNS; b++) {
+        struct ncclConnector* conns[] = {peer->send + b, peer->recv + b};
+        for (int direction = 0; direction < 2; direction++) {
+          struct ncclConnector* conn = conns[direction];
+          if (!conn->connected) continue;
+          if (conn->transportComm == &netTransport.send || conn->transportComm == &netTransport.recv) {
+            // Host-staged internal IB keeps its host buffers, registrations and
+            // endpoints alive. GPU-backed NIC registrations are outside the MVP.
+            if (comm->ncclNet != &ncclNetIb) {
+              WARN("GPU suspend unsupported: NET provider %s is not internal IB", comm->ncclNet->name);
+              return ncclInvalidUsage;
+            }
+            NCCLCHECK(ncclNetCheckGpuSuspend(conn));
+          } else if (conn->transportComm != &p2pTransport.send && conn->transportComm != &p2pTransport.recv &&
+                     conn->transportComm != &shmTransport.send && conn->transportComm != &shmTransport.recv) {
+            WARN("GPU suspend unsupported: channel %d peer %d connection %d %s uses an unsupported transport", c, r, b,
+                 direction == 0 ? "send" : "recv");
+            return ncclInvalidUsage;
+          }
+        }
+      }
+    }
+  }
+  return ncclSuccess;
 }
 
 /*
@@ -948,6 +857,7 @@ fail:
 struct ncclMemManagerSuspendAsyncJob {
   struct ncclAsyncJob base;
   struct ncclComm* comm;
+  int flags;
 };
 
 static void ncclMemManagerSuspendAsyncJobFree(void* _job) {
@@ -959,7 +869,7 @@ static ncclResult_t ncclCommMemSuspendJob(struct ncclAsyncJob* job_) {
   ncclResult_t ret = ncclSuccess;
 
   CUDACHECKGOTO(cudaSetDevice(job->comm->cudaDev), ret, fail);
-  NCCLCHECKGOTO(ncclCommMemSuspend(job->comm), ret, fail);
+  NCCLCHECKGOTO(ncclCommMemSuspend(job->comm, job->flags), ret, fail);
 
 exit:
   return ret;
@@ -993,8 +903,12 @@ NCCL_API(ncclResult_t, ncclCommSuspend, ncclComm_t comm, int flags);
 ncclResult_t ncclCommSuspend(ncclComm_t comm, int flags) {
   NCCL_NVTX3_FUNC_RANGE;
 
+  if (flags != NCCL_SUSPEND_MEM && flags != NCCL_SUSPEND_GPU) return ncclGroupErrCheck(ncclInvalidArgument);
   NCCLCHECK(CommCheck(comm, "ncclCommSuspend", "comm"));
   NCCLCHECK(ncclCommEnsureReady(comm));
+  if (comm->memManager && (comm->memManager->suspendMode >= NCCL_SUSPEND_GPU ||
+                           (flags == NCCL_SUSPEND_MEM && comm->memManager->suspendMode)))
+    return ncclGroupErrCheck(ncclInvalidUsage);
 
   ncclResult_t ret = ncclSuccess;
   int saveDev;
@@ -1004,28 +918,30 @@ ncclResult_t ncclCommSuspend(ncclComm_t comm, int flags) {
   NCCLCHECK(ncclGroupStartInternal());
   CUDACHECKGOTO(cudaSetDevice(comm->cudaDev), ret, fail);
 
-  if (flags & NCCL_SUSPEND_MEM) {
+  if (flags == NCCL_SUSPEND_MEM || flags >= NCCL_SUSPEND_GPU) {
     if (ncclParamMemManagerDisable()) {
       WARN("MemManager: Suspend not supported, memory manager is disabled");
       ret = ncclInvalidUsage;
       goto fail;
     }
     // Check if manager is shared
-    if (comm->memManager && comm->memManager->refCount > 1) {
+    if (flags == NCCL_SUSPEND_MEM && comm->memManager && comm->memManager->refCount > 1) {
       WARN("Memory suspend not supported with split_share communicators (refCount=%d)", comm->memManager->refCount);
       ret = ncclInvalidUsage;
       goto fail;
     }
-    INFO(NCCL_INIT, "ncclCommSuspend: rank %d suspending memory", comm->rank);
-    if (ncclParamEnqueueRearchEnable()) {
+    INFO(NCCL_INIT, "ncclCommSuspend: rank %d mode %d", comm->rank, flags);
+    if (ncclCommEnqueueRearch(comm)) {
       NEW_NOTHROW_GOTO(suspendJob, ncclMemManagerSuspendAsyncJob, ret, fail);
       suspendJob->comm = comm;
+      suspendJob->flags = flags;
       NCCLCHECKGOTO(ncclMgmtTaskEnqueue((struct ncclAsyncJob*)suspendJob, ncclCommMemSuspendJob,
                                         ncclMemManagerSuspendAsyncJobFree, comm),
                     ret, fail);
     } else {
       NCCLCHECKGOTO(ncclCalloc(&task, 1), ret, fail);
       task->comm = comm;
+      task->suspendMode = flags;
       ncclIntruQueueEnqueue(&comm->suspendTaskQueue, task);
       ncclGroupCommJoin(comm, ncclGroupTaskTypeSymRegister); // Reuse to avoid creating a new task type
     }
@@ -1033,8 +949,7 @@ ncclResult_t ncclCommSuspend(ncclComm_t comm, int flags) {
 
 exit:
   ncclGroupErrCheck(ret);
-  NCCLCHECK(ncclGroupEndInternal());
-  if (comm && !comm->config.blocking) NCCLCHECK(ncclCommGetAsyncError(comm, &ret));
+  NCCLCHECKUPDATE(ncclGroupEndInternal(), ret);
   CUDACHECK(cudaSetDevice(saveDev));
   return ret;
 fail:
@@ -1049,6 +964,7 @@ ncclResult_t ncclCommResume(ncclComm_t comm) {
 
   NCCLCHECK(CommCheck(comm, "ncclCommResume", "comm"));
   NCCLCHECK(ncclCommEnsureReady(comm));
+  if (!comm->memManager || !comm->memManager->released) return ncclGroupErrCheck(ncclInvalidUsage);
 
   ncclResult_t ret = ncclSuccess;
   int saveDev;
@@ -1068,7 +984,7 @@ ncclResult_t ncclCommResume(ncclComm_t comm) {
     goto fail;
   }
   INFO(NCCL_INIT, "ncclCommResume: rank %d resuming all resources", comm->rank);
-  if (ncclParamEnqueueRearchEnable()) {
+  if (ncclCommEnqueueRearch(comm)) {
     struct ncclMemManagerResumeAsyncJob* resumeJob;
     NEW_NOTHROW_GOTO(resumeJob, ncclMemManagerResumeAsyncJob, ret, fail);
     resumeJob->comm = comm;
@@ -1085,8 +1001,7 @@ ncclResult_t ncclCommResume(ncclComm_t comm) {
 
 exit:
   ncclGroupErrCheck(ret);
-  NCCLCHECK(ncclGroupEndInternal());
-  if (comm && !comm->config.blocking) NCCLCHECK(ncclCommGetAsyncError(comm, &ret));
+  NCCLCHECKUPDATE(ncclGroupEndInternal(), ret);
   CUDACHECK(cudaSetDevice(saveDev));
   return ret;
 fail:

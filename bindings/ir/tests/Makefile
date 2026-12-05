@@ -10,12 +10,18 @@
 #		2. Add a host program devapi_<name>.cu in bindings/ir/tests. With -DUSE_IR it loads devapi_<name>_ir.cubin; with -DUSE_LTO_IR it loads devapi_<name>.ltoir.
 #		3. Add <name> to TESTS
 #
-# 	To run all tests:
+# 	To build all tests:
 #   	make src.build ir.build NCCL_EMIT_LLVM_IR=1 NCCL_EMIT_LTO_IR=1   	once, from the repo root to build libnccl_device.bc and libnccl_device.ltoir
 #   	make -C bindings/ir/tests            							build devapi_<name>_ir and devapi_<name>_ltoir executable for each name
-#   	make -C bindings/ir/tests run        							mpirun -np 2 each of those programs
+#       Use llvm_ir / ltoir to build one format.
+#
+# 	On sm_100+ GPUs (e.g. GB200), build the library and the tests for sm_100. The cft test also needs
+# 	CUDA 13.3+ and LLVM 23:
+#   	make src.build ir.build NCCL_EMIT_LLVM_IR=1 NCCL_EMIT_LTO_IR=1 IR_ARCH=sm_100
+#   	make -C bindings/ir/tests ARCH=sm_100
+# 	Without CFT support, the cft test prints SKIP. With a library built without IR_ARCH=sm_100, it fails.
 
-TESTS := barrier barrier_lsa data_ring data_ring2 reduce_copy signal_ring
+TESTS := barrier barrier_lsa cft data_ring data_ring2 reduce_copy signal_ring
 
 ARCH         ?= sm_90
 NVCC_GENCODE ?= -gencode=arch=compute_$(ARCH:sm_%=%),code=$(ARCH)
@@ -42,15 +48,11 @@ HOST_LIBS := -L$(BUILDDIR)/lib -lnccl $(NVLDFLAGS) -L$(MPI_HOME)/lib -lmpi -lcud
 # ---- actual make commands
 
 # For every test, we want to build $(DST)/devapi_<name>_ir and $(DST)/devapi_<name>_ltoir
-all: $(foreach test,$(TESTS),$(DST)/devapi_$(test)_ir $(DST)/devapi_$(test)_ltoir)
+all: llvm_ir ltoir
 
-# Each devapi_* test is executed with `mpirun -np 2`
-run: all
-	@set -e; for name in $(TESTS); do \
-	  echo "=== $$name"; \
-	  mpirun -np 2 $(DST)/devapi_$${name}_ir; \
-	  mpirun -np 2 $(DST)/devapi_$${name}_ltoir; \
-	done
+llvm_ir: $(TESTS:%=$(DST)/devapi_%_ir)
+
+ltoir: $(TESTS:%=$(DST)/devapi_%_ltoir)
 
 clean:
 	rm -rf $(DST)
@@ -62,6 +64,7 @@ clean:
 # 	llvm link with libnccl_device.bc
 #	optimization pass
 # 	nvlink to get the final cubin
+$(DST)/devapi_cft_ir.cubin: PTX := ptx93
 $(DST)/%_ir.cubin: %_ir.cu $(HDRS) $(BUILDDIR)/lib/libnccl_device.bc
 	mkdir -p $(DST)
 	$(CLANG) -c -emit-llvm -std=c++17 -x cuda --cuda-path=$(CUDA_HOME) --cuda-device-only \
@@ -69,6 +72,11 @@ $(DST)/%_ir.cubin: %_ir.cu $(HDRS) $(BUILDDIR)/lib/libnccl_device.bc
 	$(LLVM_LINK) --only-needed $(DST)/$*_ir.bc $(BUILDDIR)/lib/libnccl_device.bc -o $(DST)/$*_ir.linked.bc
 	$(OPT) -passes='$(OPT_PASSES)' $(DST)/$*_ir.linked.bc -S -o $(DST)/$*_ir.ll
 	$(LLC) -O3 --disable-tail-calls -mcpu=$(ARCH) -mattr=$(PTX) $(DST)/$*_ir.ll -o $(DST)/$*_ir.ptx
+	# CUDA 13.5 CFT inline assembly needs PTX 9.5, while LLVM 23 emits at most 9.3.
+	@if [ "$*" = devapi_cft ] && grep -Fq 'fabric.submit.commit_group;' $(DST)/$*_ir.ptx; then \
+	  sed -E 's/^\.version ([0-8]\.[0-9]+|9\.[0-4])$$/.version 9.5/' $(DST)/$*_ir.ptx > $(DST)/$*_ir.ptx.tmp && \
+	    mv $(DST)/$*_ir.ptx.tmp $(DST)/$*_ir.ptx; \
+	fi
 	$(PTXAS) -c -arch=$(ARCH) $(DST)/$*_ir.ptx -o $(DST)/$*_ir.unlinked.cubin
 	$(NVLINK) -arch=$(ARCH) $(DST)/$*_ir.unlinked.cubin -o $@
 
@@ -89,4 +97,4 @@ $(DST)/devapi_%_ir: devapi_%.cu $(HDRS) $(DST)/devapi_%_ir.cubin
 $(DST)/devapi_%_ltoir: devapi_%.cu $(HDRS) $(DST)/devapi_%.ltoir $(DST)/libnccl_device.ltoir
 	$(NVCC) $(NVCUFLAGS) $(HOST_INC) -DUSE_LTO_IR -DLTO_IR_ARCH=\"$(ARCH)\" $< -o $@ $(HOST_LIBS) -lnvJitLink
 
-.PHONY: all run clean
+.PHONY: all llvm_ir ltoir clean

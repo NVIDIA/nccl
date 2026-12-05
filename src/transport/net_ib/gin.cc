@@ -46,6 +46,7 @@ static ncclResult_t ncclGinIbGdrGpuSupport(bool gdaki) {
 
 NCCL_PARAM(GinType, "GIN_TYPE", -1);
 NCCL_PARAM(GinIbTc, "GIN_IB_TC", -1);
+NCCL_PARAM(GinIbOooAll, "GIN_IB_OOO_OPT", -1);
 USE_NCCL_PARAM(ncclParamIbTc, int32_t);
 
 static std::mutex ncclGinIbGdakiLockMutex;
@@ -332,22 +333,72 @@ ncclResult_t ncclGinIbGdakiListen(void* ctx, int dev, void* opaqueHandle, void**
 
 static ncclResult_t ncclGinIbGdakiValidateDeviceSupport(struct ncclGinIbCollComm* cComm) {
   ncclResult_t status = ncclSuccess;
-  int* rankSupported = nullptr;
-  int localSupported = 1;
+  struct {
+    int gdakiSupported;
+    int ddpSupported;
+    int64_t ddpMode;
+    int writeImmSupported;
+  } localSupported = {1, 1, ncclParamGinIbOooAll(), 1};
+  decltype(localSupported)* rankSupported = nullptr;
   int allSupported = 1;
+  int ddpAllSupported = 1;
+  int writeImmAllSupported = 1;
+  int ddpMode = -1; // -2: invalid/conflicting, -1: auto, 0: off, 1: on.
 
-  if (ncclGinIbGdrGpuSupport(true) != ncclSuccess) localSupported = 0;
-  if (ncclGinGdakiCheckDeviceSupport(cComm) != ncclSuccess) localSupported = 0;
+  if (ncclGinIbGdrGpuSupport(true) != ncclSuccess) localSupported.gdakiSupported = 0;
+  if (ncclGinGdakiCheckDeviceSupport(cComm) != ncclSuccess) localSupported.gdakiSupported = 0;
+  if (ncclGinGdakiDdpCheckDeviceSupport(cComm) != ncclSuccess) localSupported.ddpSupported = 0;
+  if (ncclGinGdakiWriteImmCheckSupport() != ncclSuccess) localSupported.writeImmSupported = 0;
 
   NCCLCHECKGOTO(ncclIbMalloc((void**)&rankSupported, cComm->nranks * sizeof(*rankSupported)), status, out);
   NCCLCHECKGOTO(cComm->allGather(cComm, &localSupported, rankSupported, sizeof(localSupported)), status, out);
 
   for (int r = 0; r < cComm->nranks; r++) {
-    allSupported &= rankSupported[r];
+    allSupported &= rankSupported[r].gdakiSupported;
+
+    // DDP can be enabled only if every rank reports support.
+    ddpAllSupported &= rankSupported[r].ddpSupported;
+    // A sender may use Write with Immediate only if every receiver can deliver it.
+    writeImmAllSupported &= rankSupported[r].writeImmSupported;
+
+    // Reduce DDP mode across ranks:
+    //   Auto (-1) adopts any valid setting; off/on accepts only auto or the same setting.
+    //   Invalid or conflicting settings transition to error (-2), which remains unchanged.
+    switch (ddpMode) {
+    case 1:
+    case 0:
+      ddpMode = (rankSupported[r].ddpMode != -1 && rankSupported[r].ddpMode != ddpMode) ? -2 : ddpMode;
+      break;
+    case -1:
+      ddpMode = (rankSupported[r].ddpMode >= -1 && rankSupported[r].ddpMode <= 1) ? rankSupported[r].ddpMode : -2;
+      break;
+    case -2:
+      break;
+    }
   }
 
   if (!allSupported) {
     cComm->gdakiUnsupported = true;
+    goto out;
+  }
+  cComm->writeImmSupported = writeImmAllSupported;
+
+  if (ddpMode == -2) {
+    WARN("[%d] GIN/GDAKI: NCCL_GIN_IB_OOO_OPT must be -1, 0 or 1; 0 and 1 cannot coexist across ranks", cComm->rank);
+    status = ncclInvalidArgument;
+  } else if (ddpMode == 1 && !ddpAllSupported) {
+    WARN("[%d] GIN/GDAKI: NCCL_GIN_IB_OOO_OPT=1 requires DDP support on every rank", cComm->rank);
+    status = ncclInvalidUsage;
+  } else if (ddpMode == -1 && !ddpAllSupported) {
+    cComm->ddpEnabled = false;
+  } else if (ddpMode != 0 && ddpAllSupported) {
+    cComm->ddpEnabled = true;
+  }
+
+  if (status == ncclSuccess) {
+    INFO(NCCL_NET, "[%d] GIN/GDAKI: DDP %s, using %s ordering (device %s, mode %d, all ranks supported %d)",
+         cComm->rank, cComm->ddpEnabled ? "enabled" : "disabled", cComm->ddpEnabled ? "OOO_ALL" : "IBTA",
+         ncclIbDevs[cComm->dev].devName, ddpMode, ddpAllSupported);
   }
 
 out:
@@ -422,6 +473,11 @@ struct ncclRmaIbProxyMrHandle {
   struct ncclIbMrHandle* mrHandle;
   uintptr_t* base_vas;
   uint32_t* rkeys;
+};
+
+struct ncclRmaIbProxyMrExch {
+  uintptr_t base_va;
+  uint32_t rkey;
 };
 
 ncclResult_t ncclRmaIbProxyInit(void** ctx, uint64_t commId, ncclDebugLogger_t logFunction) {
@@ -519,6 +575,8 @@ static ncclResult_t ncclRmaIbProxyCommitWrs(struct ncclRmaIbProxyCtx* ctx, int n
   return ncclSuccess;
 }
 
+ncclResult_t ncclRmaIbProxyDestroyContext(void* rmaCtx);
+
 ncclResult_t ncclRmaIbProxyCreateContext(void* collComm, ncclRmaConfig_t* config, void** rmaCtx) {
   ncclResult_t ret = ncclSuccess;
   struct ncclGinIbCollComm* cComm = (struct ncclGinIbCollComm*)collComm;
@@ -599,7 +657,7 @@ ncclResult_t ncclRmaIbProxyCreateContext(void* collComm, ncclRmaConfig_t* config
 end:
   free(handles);
   if (lComm) ncclNetIb.closeListen(lComm);
-  if (ret != ncclSuccess) free(rmaProxyCtx);
+  if (ret != ncclSuccess) ncclRmaIbProxyDestroyContext(rmaProxyCtx);
   else *rmaCtx = rmaProxyCtx;
   return ret;
 }
@@ -626,6 +684,7 @@ ncclResult_t ncclRmaIbProxyDestroyContext(void* rmaCtx) {
       gc[c].fullSendComm = NULL;
     }
   }
+  free(gc);
   return ncclSuccess;
 }
 
@@ -634,6 +693,7 @@ ncclResult_t ncclRmaIbProxyRegMrSymDmaBuf(void* collComm, void* data, size_t siz
   ncclResult_t ret = ncclSuccess;
   struct ncclGinIbCollComm* cComm = (struct ncclGinIbCollComm*)collComm;
   struct ncclRmaIbProxyMrHandle* rmaMrHandle = NULL;
+  struct ncclRmaIbProxyMrExch local, *all = NULL;
   NCCLCHECKGOTO(ncclCalloc(&rmaMrHandle, 1), ret, fail);
 
   NCCLCHECKGOTONOWARN(ncclIbRegMrDmaBufInternal(cComm->recvComm, data, size, type, offset, fd, mr_flags,
@@ -643,14 +703,23 @@ ncclResult_t ncclRmaIbProxyRegMrSymDmaBuf(void* collComm, void* data, size_t siz
   NCCLCHECKGOTO(ncclCalloc(&rmaMrHandle->base_vas, cComm->nranks), ret, fail);
   NCCLCHECKGOTO(ncclCalloc(&rmaMrHandle->rkeys, cComm->nranks), ret, fail);
 
-  NCCLCHECKGOTO(cComm->allGather(cComm, &data, rmaMrHandle->base_vas, sizeof(uintptr_t)), ret, fail);
-  NCCLCHECKGOTO(cComm->allGather(cComm, &rmaMrHandle->mrHandle->mrs[0]->rkey, rmaMrHandle->rkeys, sizeof(uint32_t)),
-                ret, fail);
+  // Exchange the base address and the rkey with a single AllGather.
+  memset(&local, 0, sizeof(local));
+  local.base_va = (uintptr_t)data;
+  local.rkey = rmaMrHandle->mrHandle->mrs[0]->rkey;
+  NCCLCHECKGOTO(ncclIbMalloc((void**)&all, cComm->nranks * sizeof(local)), ret, fail);
+  NCCLCHECKGOTO(cComm->allGather(cComm, &local, all, sizeof(local)), ret, fail);
+  for (int r = 0; r < cComm->nranks; r++) {
+    rmaMrHandle->base_vas[r] = all[r].base_va;
+    rmaMrHandle->rkeys[r] = all[r].rkey;
+  }
+  free(all);
 
   *mhandle = rmaMrHandle;
 
   return ncclSuccess;
 fail:
+  free(all);
   if (rmaMrHandle) {
     if (rmaMrHandle->mrHandle) ncclNetIb.deregMr(cComm->recvComm, rmaMrHandle->mrHandle);
     free(rmaMrHandle->base_vas);

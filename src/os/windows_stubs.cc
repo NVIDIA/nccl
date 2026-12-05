@@ -24,9 +24,13 @@
 /* --------------------------------------------------------------------------
  * RAS (Linux-only) stubs
  * -------------------------------------------------------------------------- */
-ncclResult_t ncclRasCommInit(struct ncclComm* comm, struct rasRankInit* myRank) {
-  (void)comm;
+ncclResult_t ncclRasInit(struct rasRankInit* myRank) {
   (void)myRank;
+  return ncclSuccess;
+}
+
+ncclResult_t ncclRasCommInit(struct ncclComm* comm) {
+  (void)comm;
   return ncclSuccess;
 }
 
@@ -61,9 +65,18 @@ ncclResult_t ncclProgressCounterMonitorDestroy(struct ncclComm* comm) {
   return ncclSuccess;
 }
 
+void ncclProgressCounterMarkUninstrumented(struct ncclComm* comm, int func) {
+  (void)comm;
+  (void)func;
+}
+
 /* --------------------------------------------------------------------------
  * Env plugin stubs
  * -------------------------------------------------------------------------- */
+ncclResult_t ncclInitEnv(void) {
+  return ncclSuccess;
+}
+
 bool ncclEnvPluginInitialized(void) {
   return false;
 }
@@ -286,6 +299,16 @@ ncclResult_t ncclProfilerStopCollApiEvent(void) {
   return ncclSuccess;
 }
 
+ncclResult_t ncclApiProfilerStart(struct ncclApiProfiler* profiler) {
+  (void)profiler;
+  return ncclSuccess;
+}
+
+ncclResult_t ncclApiProfilerStop(struct ncclApiProfiler* profiler) {
+  (void)profiler;
+  return ncclSuccess;
+}
+
 ncclResult_t ncclProfilerStartKernelLaunchEvent(struct ncclKernelPlan* plan, cudaStream_t stream) {
   (void)plan;
   (void)stream;
@@ -424,6 +447,19 @@ void ncclProfilerReserveSymCounters(struct ncclComm* comm, struct ncclKernelPlan
   (void)plan;
 }
 
+ncclResult_t ncclProfilerSchedPreLaunch(struct ncclSchedProfilerLaunch* launch, cudaStream_t stream) {
+  (void)launch;
+  (void)stream;
+  return ncclSuccess;
+}
+
+ncclResult_t ncclProfilerSchedPostLaunch(struct ncclSchedProfilerLaunch* launch, cudaStream_t stream, bool launched) {
+  (void)launch;
+  (void)stream;
+  (void)launched;
+  return ncclSuccess;
+}
+
 /* CE profiler stubs (ncclCeCollArgs / ncclCeBatchOpsParams forward-declared in profiler.h) */
 ncclResult_t ncclProfilerStartCeCollEvent(struct ncclComm* comm, struct ncclCeCollArgs* args, cudaStream_t stream) {
   (void)comm;
@@ -484,6 +520,25 @@ ncclResult_t ncclTunerPluginLoad(struct ncclComm* comm) {
 }
 
 ncclResult_t ncclTunerPluginUnload(struct ncclComm* comm) {
+  (void)comm;
+  return ncclSuccess;
+}
+
+ncclResult_t ncclTunerOobCreate(struct ncclComm* comm) {
+  (void)comm;
+  return ncclSuccess;
+}
+
+const ncclOob_t* ncclTunerOobGet(struct ncclComm* comm) {
+  (void)comm;
+  return NULL;
+}
+
+void ncclTunerOobAbort(struct ncclComm* comm) {
+  (void)comm;
+}
+
+ncclResult_t ncclTunerOobDestroy(struct ncclComm* comm) {
   (void)comm;
   return ncclSuccess;
 }

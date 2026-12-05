@@ -11,6 +11,7 @@
 #include "utils.h"
 #include "proxy.h"
 #include "profiler.h"
+#include "enqueue/sched_profiler.h"
 #include "transport.h"
 #include "plugin.h"
 #include "compiler.h"
@@ -345,7 +346,7 @@ static bool profilerClockProbe(struct ncclProfilerClockCalib* c, uint32_t mode, 
 // ~1ns/tick, so a sane slope is within a few percent of 1.0; values
 // outside that come from a perturbed sample and are rejected.
 static void profilerClockCalibUpdate(struct ncclProfilerClockCalib* c, uint32_t mode) {
-  uint64_t gpu, cpu, unc;
+  uint64_t gpu = 0, cpu = 0, unc = 0;
   if (!profilerClockProbe(c, mode, &gpu, &cpu, &unc)) return;
   if (c->havePrev && gpu > c->prevGpu) {
     double s = (double)(cpu - c->prevCpu) / (double)(gpu - c->prevGpu);
@@ -1008,7 +1009,7 @@ static void profilerStopNet(void** eHandle) {
 // plugins are responsible for ignoring or handling NULL handles
 static void profilerRecordNet(void* eHandle, ncclProfilerEventState_t eState, ncclProfilerEventStateArgs_t* args) {
   if (!eHandle) {
-    for (int slot = 0; slot < profilerPluginCount; slot++) {
+    for (int slot = 0; slot < profilerPluginCount && slot < NCCL_PROFILER_MAX_PLUGINS; slot++) {
       ncclProfilerEventStateArgs_t slotArgs = *args;
       uint32_t mode = profilerPluginCount <= 1 ?
                         profilerTsModeGet() :
@@ -1268,6 +1269,60 @@ ncclResult_t ncclProfilerStopCollApiEvent() {
   return ncclSuccess;
 }
 
+ncclResult_t ncclApiProfilerStart(struct ncclApiProfiler* profiler) {
+  struct ncclComm* comm = profiler->comm;
+  struct ncclInfo* info = profiler->info;
+  struct ncclProfilerApiCtx* ctx = &profiler->ctx;
+
+  // The caller has already set comm->planner.capturingGraph for this call's stream.
+  bool isGraphCaptured = ncclCudaGraphValid(comm->planner.capturingGraph);
+  NCCLCHECK(ncclProfilerStartGroupApiEvent(info, isGraphCaptured));
+  NCCLCHECK(ncclProfilerRecordGroupApiEventState(ncclProfilerGroupStartApiStop));
+  // From here on ncclApiProfilerStop has something to close, even if the API event start below fails.
+  profiler->started = true;
+  switch (info->coll) {
+  case ncclFuncSend:
+  case ncclFuncRecv:
+    NCCLCHECK(ncclProfilerStartP2pApiEvent(info, isGraphCaptured));
+    ctx->apiEventHandle = ncclProfilerApiState.p2pApiEventHandle;
+    break;
+  case ncclFuncPutSignal:
+  case ncclFuncSignal:
+  case ncclFuncWaitSignal:
+    ctx->apiEventHandle = {}; // no per-call API event type exists for RMA
+    break;
+  default:
+    NCCLCHECK(ncclProfilerStartCollApiEvent(info, isGraphCaptured));
+    ctx->apiEventHandle = ncclProfilerApiState.collApiEventHandle;
+    break;
+  }
+  ctx->eActivationMask = ncclProfilerApiState.eActivationMask;
+  ctx->groupApiEventHandle = ncclProfilerApiState.groupApiEventHandle;
+  ctx->userTag = info->collConfig.userProfilerTag;
+  return ncclSuccess;
+}
+
+ncclResult_t ncclApiProfilerStop(struct ncclApiProfiler* profiler) {
+  struct ncclInfo* info = profiler->info;
+
+  if (!profiler->started) return ncclSuccess;
+  profiler->started = false;
+  switch (info->coll) {
+  case ncclFuncSend:
+  case ncclFuncRecv:
+    NCCLCHECK(ncclProfilerStopP2pApiEvent());
+    break;
+  case ncclFuncPutSignal:
+  case ncclFuncSignal:
+  case ncclFuncWaitSignal:
+    break;
+  default:
+    NCCLCHECK(ncclProfilerStopCollApiEvent());
+    break;
+  }
+  return ncclSuccess;
+}
+
 ncclResult_t ncclProfilerStartKernelLaunchEvent(struct ncclKernelPlan* plan, cudaStream_t stream) {
   if (COMPILER_EXPECT(ncclProfiler == NULL, 1)) return ncclSuccess;
   ncclProfilerEventDescr_t eDescr = {0};
@@ -1350,10 +1405,12 @@ ncclResult_t ncclProfilerStopGroupEvent(struct ncclKernelPlan* plan) {
 ncclResult_t ncclProfilerStartTaskEvents(struct ncclKernelPlan* plan) {
   if (COMPILER_EXPECT(ncclProfiler == NULL, 1)) {
     // Captured callbacks may not run on every rank.
-    if (!plan->persistent) {
-      for (struct ncclTaskColl* ct = ncclIntruQueueHead(&plan->collTaskQueue); ct != nullptr; ct = ct->next) {
-        // RAS also uses these counters when no profiler plugin is loaded.
+    for (struct ncclTaskColl* ct = ncclIntruQueueHead(&plan->collTaskQueue); ct != nullptr; ct = ct->next) {
+      // RAS also uses these counters when no profiler plugin is loaded.
+      if (!plan->persistent) {
         COMPILER_ATOMIC_FETCH_ADD(&plan->comm->seqNumber[ct->func], 1ULL, std::memory_order_relaxed);
+      } else {
+        ncclProgressCounterMarkGraphUnsafe(plan->comm, ct->func);
       }
     }
     return ncclSuccess;
@@ -1388,15 +1445,17 @@ ncclResult_t ncclProfilerStartTaskEvents(struct ncclKernelPlan* plan) {
         eDescr.coll.kernelVariant = nullptr;
       }
       eDescr.coll.userTag = ct->profilerTag;
-      profilerStart(plan->comm->profilerContext, &ct->eventHandle, &eDescr, &ct->collApiEventHandle,
+      profilerStart(plan->comm->profilerContext, &ct->eventHandle, &eDescr, &ct->apiEventHandle,
                     &plan->groupEventHandle);
     }
     // Start callbacks must see the sequence number before this increment.
     // Captured callbacks may not run on every rank; KernelCh is the
     // exception because it forces proxy events on all ranks.
-    if (!plan->persistent || ((profilerLive(&plan->groupEventHandle) || profilerLive(&ct->collApiEventHandle)) &&
+    if (!plan->persistent || ((profilerLive(&plan->groupEventHandle) || profilerLive(&ct->apiEventHandle)) &&
                               (ct->eActivationMask & ncclProfileKernelCh))) {
       COMPILER_ATOMIC_FETCH_ADD(&plan->comm->seqNumber[ct->func], 1ULL, std::memory_order_relaxed);
+    } else {
+      ncclProgressCounterMarkGraphUnsafe(plan->comm, ct->func);
     }
     ct = ct->next;
   }
@@ -1416,7 +1475,7 @@ ncclResult_t ncclProfilerStartTaskEvents(struct ncclKernelPlan* plan) {
       eDescr.p2p.peer = pt->root;
       eDescr.p2p.nChannels = profNChannels;
       eDescr.p2p.userTag = pt->profilerTag;
-      profilerStart(plan->comm->profilerContext, &pt->eventHandle, &eDescr, &pt->p2pApiEventHandle,
+      profilerStart(plan->comm->profilerContext, &pt->eventHandle, &eDescr, &pt->apiEventHandle,
                     &plan->groupEventHandle);
     }
     pt = pt->next;
@@ -2118,6 +2177,132 @@ ncclResult_t ncclProfilerPostPlanWork(struct ncclComm* comm, struct ncclKernelPl
   return ncclSuccess;
 }
 
+// ---- Rearch scheduler launches (see ncclSchedProfilerLaunch) ----
+
+static void profilerSchedReserveSymCounters(struct ncclSchedProfilerLaunch* launch) {
+  struct ncclComm* comm = launch->comm;
+  if (!ncclProfilerPluginLoaded() || comm->profiler.profilerThread == nullptr) return;
+  if (launch->symArgs == nullptr || !launch->symArgs->profilerMode) return;
+  if (!(launch->eActivationMask & ncclProfileKernelCh)) return;
+  uint64_t* counters = ncclSymkGetProfilerCounters(launch->symArgs);
+  for (int c = 0; c < launch->symChannels; c++) counters[c] = ++comm->profiler.symWorkCounter[c];
+}
+
+static void profilerSchedStartCollEvent(struct ncclSchedProfilerLaunch* launch, struct ncclSchedProfilerTask* t,
+                                        bool headTask) {
+  struct ncclComm* comm = launch->comm;
+  int enable = t->api.eActivationMask & profilerEventGate(ncclProfileColl);
+  if (COMPILER_EXPECT(ncclProfiler != NULL, 0) && enable) {
+    ncclProfilerEventDescr_t eDescr = {0};
+    eDescr.type = ncclProfileColl;
+    eDescr.rank = comm->rank;
+    eDescr.coll.seqNumber = comm->seqNumber[t->func];
+    eDescr.coll.func = ncclFuncToString(t->func);
+    eDescr.coll.sendBuff = t->sendbuff;
+    eDescr.coll.recvBuff = t->recvbuff;
+    eDescr.coll.count = t->count;
+    eDescr.coll.root = t->root;
+    eDescr.coll.datatype = ncclDatatypeToString(t->datatype);
+    eDescr.coll.nWarps = t->nWarps;
+    eDescr.coll.userTag = t->api.userTag;
+    if (launch->symArgs != nullptr) {
+      // A sym launch spans all its channels; advertise the count on the head task (as the
+      // legacy path does) and report the kernel variant in place of algo/proto.
+      eDescr.coll.nChannels = headTask ? (uint8_t)launch->symChannels : 0;
+      eDescr.coll.isSymColl = true;
+      const char* variant = ncclSymkKernelIdToString(t->symKernelId);
+      eDescr.coll.kernelVariant = variant;
+      const char* underscore = strchr(variant, '_');
+      eDescr.coll.algo = underscore ? underscore + 1 : variant;
+      eDescr.coll.proto = "";
+    } else {
+      eDescr.coll.nChannels = t->nChannels;
+      eDescr.coll.algo = ncclAlgoToString(t->algo);
+      eDescr.coll.proto = ncclProtoToString(t->proto);
+    }
+    profilerStart(comm->profilerContext, &t->eventHandle, &eDescr, &t->api.apiEventHandle, &launch->groupEventHandle);
+  }
+  // comm->seqNumber also feeds RAS, so it advances even without a plugin. Graph-captured
+  // collectives are excluded for the same reason as in ncclProfilerStartTaskEvents, unless
+  // KernelCh events keep every rank's count consistent.
+  if (!launch->captured || (COMPILER_EXPECT(ncclProfiler != NULL, 0) &&
+                            (profilerLive(&launch->groupEventHandle) || profilerLive(&t->api.apiEventHandle)) &&
+                            (t->api.eActivationMask & ncclProfileKernelCh)))
+    COMPILER_ATOMIC_FETCH_ADD(&comm->seqNumber[t->func], 1ULL, std::memory_order_relaxed);
+}
+
+// Group event, collective events and the KernelCh work posts for one launch.
+static ncclResult_t profilerSchedStartTaskEvents(struct ncclSchedProfilerLaunch* launch) {
+  struct ncclComm* comm = launch->comm;
+  if (COMPILER_EXPECT(ncclProfiler != NULL, 0) && (launch->eActivationMask & profilerEventGate(ncclProfileGroup))) {
+    ncclProfilerEventDescr_t eDescr = {0};
+    eDescr.type = ncclProfileGroup;
+    profilerStart(comm->profilerContext, &launch->groupEventHandle, &eDescr, nullptr, nullptr);
+  }
+  for (int i = 0; i < launch->nTasks; i++) profilerSchedStartCollEvent(launch, &launch->tasks[i], i == 0);
+
+  // KernelCh: the sym kernel advances one counter per channel for the whole launch, so the
+  // ops are posted once per channel against the head task, mirroring the legacy sym plan.
+  if (launch->symArgs != nullptr && launch->symArgs->profilerMode && launch->nTasks > 0 && ncclProfilerPluginLoaded() &&
+      comm->profiler.profilerThread != nullptr && (launch->eActivationMask & ncclProfileKernelCh)) {
+    uint64_t* counters = ncclSymkGetProfilerCounters(launch->symArgs);
+    for (int c = 0; c < launch->symChannels; c++) {
+      profilerEnqueueOp(comm->profiler.profilerThread, comm, c, counters[c], launch->eActivationMask,
+                        launch->tasks[0].eventHandle, /*sym=*/true);
+    }
+  }
+  return ncclSuccess;
+}
+
+// profilerStop clears each handle: a replay re-creates them, keeping start/stop balanced.
+static ncclResult_t profilerSchedStopTaskEvents(struct ncclSchedProfilerLaunch* launch) {
+  if (COMPILER_EXPECT(ncclProfiler == NULL, 1)) return ncclSuccess;
+  for (int i = 0; i < launch->nTasks; i++) profilerStop(&launch->tasks[i].eventHandle);
+  profilerStop(&launch->groupEventHandle);
+  return ncclSuccess;
+}
+
+// cudaLaunchHostFunc callback of a captured launch: its group and collective events, start to
+// stop, and the KernelCh work posts, once per replay.
+static void CUDART_CB profilerSchedReplayCallback(void* launch_) {
+  struct ncclSchedProfilerLaunch* launch = (struct ncclSchedProfilerLaunch*)launch_;
+  ncclResult_t result = profilerSchedStartTaskEvents(launch);
+  if (result == ncclSuccess) result = profilerSchedStopTaskEvents(launch);
+  if (result != ncclSuccess) WARN("profilerSchedReplayCallback() failed : %s", ncclGetErrorString(result));
+}
+
+ncclResult_t ncclProfilerSchedPreLaunch(struct ncclSchedProfilerLaunch* launch, cudaStream_t stream) {
+  if (launch == nullptr) return ncclSuccess;
+  // Counters go into the args buffer before the driver snapshots it.
+  profilerSchedReserveSymCounters(launch);
+  // The group and collective events bracket the launch, with the kernel-launch event inside
+  // them. A captured launch emits its group and collective events on every replay instead.
+  if (!launch->captured) NCCLCHECK(profilerSchedStartTaskEvents(launch));
+  if (COMPILER_EXPECT(ncclProfiler != NULL, 0) && (launch->eActivationMask & ncclProfileKernelLaunch)) {
+    ncclProfilerEventDescr_t eDescr = {0};
+    eDescr.type = ncclProfileKernelLaunch;
+    eDescr.rank = launch->comm->rank;
+    eDescr.kernelLaunch.stream = (void*)stream;
+    profilerStart(launch->comm->profilerContext, &launch->kernelLaunchEventHandle, &eDescr,
+                  &launch->groupApiEventHandle, nullptr);
+  }
+  return ncclSuccess;
+}
+
+ncclResult_t ncclProfilerSchedPostLaunch(struct ncclSchedProfilerLaunch* launch, cudaStream_t stream, bool launched) {
+  if (launch == nullptr) return ncclSuccess;
+  if (COMPILER_EXPECT(ncclProfiler != NULL, 0)) profilerStop(&launch->kernelLaunchEventHandle);
+  // An eager launch closes the group and collective events PreLaunch opened, launched or not.
+  // A captured launch emits them on every replay; only KernelCh profiling adds that host
+  // callback, and a failed launch adds nothing to the graph.
+  if (!launch->captured) {
+    NCCLCHECK(profilerSchedStopTaskEvents(launch));
+  } else if (launched && (launch->eActivationMask & ncclProfileKernelCh)) {
+    CUDACHECK(cudaLaunchHostFunc(stream, profilerSchedReplayCallback, launch));
+  }
+  return ncclSuccess;
+}
+
 bool ncclProfilerPluginLoaded(void) {
   return (COMPILER_EXPECT(ncclProfiler != NULL, 0));
 }
@@ -2181,7 +2366,7 @@ ncclResult_t ncclProfilerStartCeCollEvent(struct ncclComm* comm, struct ncclCeCo
     eDescr.ceColl.ceSeqNum = comm->ceColl.ceSeqNum;
     eDescr.ceColl.stream = (void*)stream;
     eDescr.ceColl.userTag = args->userTag;
-    profilerStartNone(comm->profilerContext, &args->ceCollProfHandle, &eDescr, &args->collApiEventHandle, nullptr);
+    profilerStartNone(comm->profilerContext, &args->ceCollProfHandle, &eDescr, &args->apiEventHandle, nullptr);
   }
   return ncclSuccess;
 }

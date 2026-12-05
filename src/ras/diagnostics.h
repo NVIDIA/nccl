@@ -17,6 +17,8 @@
 struct ncclComm;
 struct ncclTopoNetPropertiesSnapshot;
 
+#define RAS_DIAG_HOST_NAME_LEN 64
+
 typedef enum {
   RAS_DIAG_CHECK_GPU_MODEL = 0,
   RAS_DIAG_CHECK_CUDA_DRIVER_VERSION = 1,
@@ -39,6 +41,9 @@ struct rasDiagnosticsContext {
   bool hasCommFilter;
   struct rasCommId commFilter;
   int commNRanks; // Rank count of the filtered communicator; 0 when unscoped.
+  int commNProcs; // Processes the filtered communicator spans; 0 when unscoped.
+  const struct rasDiagnosticsPeerEntry* peers; // Processes whose payloads are being summarized; else null.
+  int nPeers;
 };
 
 struct rasDiagnosticsLocalData {
@@ -65,11 +70,21 @@ struct rasDiagnosticsCheck {
   rasDiagnosticsSummarizeFn summarize;
 };
 
-// First field of every per-check record. A check payload is a flat array of fixed-size records.
+// First field of every per-check record. A check payload is a flat array of fixed-size records. In a record of a check
+// about GPUs or processes (rasDiagnosticsScope), commId.hostHash and commId.pidHash identify the host and the GPU (by
+// bus id) or the process instead of the communicator; the rest gives the rank the record is named by.
 struct rasDiagnosticsRankHeader {
   struct rasCommId commId;
   int commRank;
   int commNRanks;
+};
+
+#define RAS_DIAG_NET_PLUGIN_NAME_LEN 32
+
+// A process that answered a gather, so that records of GPUs and processes can name their host from its hash.
+struct rasDiagnosticsPeerEntry {
+  uint64_t hostHash;
+  char hostName[RAS_DIAG_HOST_NAME_LEN];
 };
 
 // Local-only view of a communicator. The collector builds this while holding ncclCommsMutex,
@@ -83,7 +98,9 @@ struct rasDiagnosticsCommSnapshot {
   int localRank;
   int localRanks;
   uint64_t hostHash;
+  char netPlugin[RAS_DIAG_NET_PLUGIN_NAME_LEN]; // name of the network plugin the communicator uses
   bool netIbVerbs; // known verbs plugin (InfiniBand or RoCE), so sysfs describes its devices (comm lock held)
+  bool netMergeByRail; // NCCL only merges the devices the plugin put on the same rail (comm lock held)
   struct ncclTopoNetPropertiesSnapshot* netProps; // owned; properties of every device the plugin exposes
   int nNetProps;
 };
@@ -95,6 +112,7 @@ struct rasDiagnosticsCommSnapshot {
 struct rasDiagnosticsPeerPayloadHeader {
   int nChecks;
   int payloadBytes; // Includes this header.
+  struct rasDiagnosticsPeerEntry peer;
 };
 
 struct rasDiagnosticsCheckPayloadHeader {

@@ -29,7 +29,6 @@ int64_t ncclParamEnqueueRearchEnable();
 int64_t ncclParamAllgathervEnable();
 int64_t ncclParamP2pLLThreshold();
 int64_t ncclParamChunkSize();
-int64_t ncclParamLaunchOrderImplicit();
 
 ncclResult_t ncclGroupJobLaunch(struct ncclIntruQueue<struct ncclAsyncJob, &ncclAsyncJob::next>* asyncJobsMain,
                                 volatile bool* groupAbortFlag);
@@ -70,8 +69,10 @@ static inline bool ncclAllGatherIsInPlace(const void* sendbuff, const void* recv
 }
 
 ncclResult_t ncclGetCollNetSupport(struct ncclComm* comm, struct ncclTaskColl* task, int* collNetSupport);
+ncclResult_t ncclGetCollNetSupport(struct ncclComm* comm, const struct ncclRawTaskColl* raw, int* collNetSupport);
+// tunerOobAllowed: every rank of the communicator makes this call, in the same order (see ncclTuningInput_t).
 ncclResult_t ncclGetAlgoInfo(struct ncclComm* comm, struct ncclTaskColl* task, int collNetSupport, int nvlsSupport,
-                             int numPipeOps, ncclSimInfo_t* simInfo = NULL);
+                             int numPipeOps, ncclSimInfo_t* simInfo = NULL, bool tunerOobAllowed = false);
 bool ncclTestBudget(struct ncclKernelPlanBudget* budget, int nWorkBatches, ssize_t nWorkBytes);
 
 void ncclAddWorkBatchToPlan(struct ncclComm* comm, struct ncclKernelPlan* plan, int channelId,

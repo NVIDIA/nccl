@@ -44,10 +44,17 @@ ncclResult_t ncclRmaProxyPutBuildOp(struct ncclComm* comm, struct ncclRmaProxyCt
 
   if (signalMode == NCCL_SIGNAL_NONE) {
     op->signal.op = 0;
-  } else if (signalMode == NCCL_SIGNAL) {
+  } else if (signalMode == NCCL_SIGNAL_HOST) {
     op->signal.op = NCCL_NET_SIGNAL_OP_ADD;
     op->signal.offset = ncclRmaSignalOffset(comm->nRanks, signalIdx, comm->rank);
     op->signal.signalMhandle = persistent ? rmaProxyCtx->cpuAccessSignalsMhandle : rmaProxyCtx->signalsMhandle;
+    op->signal.val = 1;
+  } else {
+    // The consumer is a kernel polling its own memory, so unlike the host
+    // protocol above this does not depend on whether the producer was captured.
+    op->signal.op = NCCL_NET_SIGNAL_OP_ADD;
+    op->signal.offset = rmaProxyCtx->kernelSignalsOffset + ncclRmaSignalOffset(comm->nRanks, signalIdx, comm->rank);
+    op->signal.signalMhandle = rmaProxyCtx->signalsMhandle;
     op->signal.val = 1;
   }
   return ncclSuccess;
@@ -268,13 +275,15 @@ static ncclResult_t ncclRmaProxyDestroyDescPersistent(struct ncclComm* comm, str
   return ncclSuccess;
 }
 
-// Destroy a descriptor.
+// Destroy a descriptor. Captured descriptors own their sequence allocations
+// even when they are not attached to a kernel plan.
 ncclResult_t ncclRmaProxyDestroyDesc(struct ncclComm* comm, struct ncclRmaProxyDesc** desc) {
   ncclResult_t ret;
-  if ((*desc)->persistPlan == nullptr) {
-    ret = ncclRmaProxyDestroyDescNonPersistent(*desc);
-  } else {
+  bool ownsSeq = (*desc)->persistPlan != nullptr || (*desc)->reclaimToken != nullptr || (*desc)->captured;
+  if (ownsSeq) {
     ret = ncclRmaProxyDestroyDescPersistent(comm, *desc);
+  } else {
+    ret = ncclRmaProxyDestroyDescNonPersistent(*desc);
   }
   *desc = nullptr;
   return ret;
@@ -728,7 +737,7 @@ ncclResult_t ncclRmaProxyWaitLaunch(struct ncclComm* comm, struct ncclKernelPlan
     goto invalid_task;
   }
 
-  if (task->signalMode == NCCL_SIGNAL) {
+  if (task->signalMode == NCCL_SIGNAL_HOST) {
     NCCLCHECKGOTO(ncclCalloc(&desc, 1), ret, fail);
     NCCLCHECKGOTO(ncclRmaProxyWaitDescFromTask(comm, rmaProxyCtx, plan, task, desc), ret, fail);
 
@@ -821,4 +830,62 @@ ncclResult_t ncclRmaProxyReclaimPlan(struct ncclComm* comm, struct ncclKernelPla
   }
 
   return ncclSuccess;
+}
+
+// Free captured descriptors tagged with token. The proxy thread is paused so
+// the persistent queues are not being traversed. The proxy is resumed even
+// when a descriptor fails to free.
+ncclResult_t ncclRmaProxyReclaimDesc(struct ncclComm* comm, struct ncclRmaProxyReclaimToken* token) {
+  struct ncclRmaProxyState* proxyState = &comm->rmaState.rmaProxyState;
+  ncclResult_t ret = ncclSuccess;
+  if (token == nullptr || !proxyState->connected) return ncclSuccess;
+
+  {
+    std::unique_lock<std::mutex> lock(proxyState->mutex);
+    proxyState->rmaProgress = 2;
+    proxyState->cond.notify_one();
+    proxyState->cond.wait(lock, [&] { return proxyState->rmaProgress == 0; });
+  }
+
+  for (int c = 0; c < proxyState->rmaProxyCtxCount && ret == ncclSuccess; c++) {
+    struct ncclRmaProxyCtx* proxyCtx = (struct ncclRmaProxyCtx*)proxyState->rmaProxyCtxs[c];
+    if (proxyCtx == nullptr) continue;
+
+    for (int peer = 0; peer < proxyCtx->comm->nRanks && ret == ncclSuccess; peer++) {
+      struct ncclRmaProxyDesc* prev = nullptr;
+      struct ncclRmaProxyDesc* desc = ncclIntruQueueHead(&proxyCtx->persistentQueues[peer]);
+      while (desc != nullptr && ret == ncclSuccess) {
+        struct ncclRmaProxyDesc* next = desc->next;
+        if (desc->reclaimToken == token) {
+          if (prev == nullptr) {
+            proxyCtx->persistentQueues[peer].head = next;
+            if (next == nullptr) proxyCtx->persistentQueues[peer].tail = nullptr;
+          } else {
+            prev->next = next;
+            if (next == nullptr) proxyCtx->persistentQueues[peer].tail = prev;
+          }
+          ret = ncclRmaProxyDestroyDesc(comm, &desc);
+        } else {
+          prev = desc;
+        }
+        desc = next;
+      }
+    }
+  }
+
+  {
+    std::lock_guard<std::mutex> lock(proxyState->mutex);
+    proxyState->rmaProgress = 1;
+    proxyState->cond.notify_one();
+  }
+  return ret;
+}
+
+// Scheduler callback. args is the reclaim token, which this frees.
+ncclResult_t ncclRmaProxyReclaimDescCallback(struct ncclComm* comm, void* args) {
+  struct ncclRmaProxyReclaimToken* token = (struct ncclRmaProxyReclaimToken*)args;
+  ncclResult_t ret = ncclRmaProxyReclaimDesc(comm, token);
+  if (token != nullptr) token->comm->captureRef -= 1;
+  free(token);
+  return ret;
 }

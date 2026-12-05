@@ -92,6 +92,8 @@ struct ncclTopoLinkList {
 
 #define NCCL_TOPO_UNDEF (-1)
 
+#define NCCL_TOPO_MAX_NET_LOCAL_GPUS 2
+
 #define NCCL_TOPO_ID_LOCAL_ID_MASK 0x00ffffffffffffff
 #define NCCL_TOPO_ID_SYSTEM_ID(id) (id >> 56)
 #define NCCL_TOPO_ID_LOCAL_ID(id) (id & NCCL_TOPO_ID_LOCAL_ID_MASK)
@@ -138,7 +140,8 @@ struct ncclTopoNode {
       int gdrSupport;
       int collSupport;
       int maxChannels;
-      int localGpu;
+      int localGpus[NCCL_TOPO_MAX_NET_LOCAL_GPUS]; // GPUs whose first NET is this NET, or -1 if none
+      int localGpuCount; // number of localGpus
       int railId;
       int planeId;
     } net;
@@ -193,7 +196,13 @@ void ncclTopoRemovePaths(struct ncclTopoSystem* system);
 ncclResult_t ncclTopoConnectNodes(struct ncclTopoNode* node, struct ncclTopoNode* remNode, int type, float bw);
 ncclResult_t ncclTopoPrintPaths(struct ncclTopoSystem* system);
 ncclResult_t ncclTopoLoadSystem(const char* xmlTopoFile, struct ncclTopoSystem* system);
-ncclResult_t ncclTopoGetIntermediateRank(struct ncclTopoSystem* system, int rank, int64_t netId, int* intermediateRank);
+// Select a nearby, same-host, NVLink-reachable PXN GPU by destRank; use the first candidate for destRank == -1.
+// Set proxyGpu to -1 if no candidate is available.
+ncclResult_t ncclTopoGetPxnGpu(struct ncclTopoSystem* system, int gpuIndex, int netIndex, int destRank, int* proxyGpu);
+ncclResult_t ncclTopoGetIntermediateRank(struct ncclTopoSystem* system, int rank, int destRank, int64_t netId,
+                                         int* intermediateRank);
+ncclResult_t ncclTopoGetLocalGpus(struct ncclTopoSystem* system, int64_t netId, int gpus[NCCL_TOPO_MAX_NET_LOCAL_GPUS],
+                                  int* gpuCount);
 ncclResult_t ncclTopoGetGpuMinPath(struct ncclTopoSystem* system, int type, int* min);
 ncclResult_t ncclTopoGetGpuMaxPath(struct ncclTopoSystem* system, int type, int* max);
 ncclResult_t ncclTopoSplitNvLink(struct ncclTopoSystem* system, int* splitNvLink);
@@ -233,21 +242,25 @@ ncclResult_t ncclTopoProcessNet(ncclXml* xml, const char* dumpXmlFile, struct nc
 ncclResult_t ncclTopoGetXmlCpuArch(ncclXml* xml, int* cpuArch);
 ncclResult_t ncclTopoGetFusionEnv(int* mergeLevel, const char** forceMerge, int cudaCompCap, int cpuArch);
 
-// Owned subset of network properties that remains valid after the topology lock is released.
+// Owned plugin properties for a logical device or physical member.
 struct ncclTopoNetPropertiesSnapshot {
   bool propertiesValid;
   ncclNetVDeviceProps_t vProps;
   int speed;
   int port;
+  int16_t railId;
+  int16_t planeId;
   ncclNetDeviceType netDeviceType;
+  int ptrSupport;
   char name[PATH_MAX];
   char pciPath[PATH_MAX];
 };
 
-// Caller keeps comm and its network plugin alive. When requireCommInitialized is true, the plugin is queried only
-// after communicator initialization succeeds. The caller owns *snapshots.
-ncclResult_t ncclTopoGetNetPropertiesSnapshot(struct ncclComm* comm, bool requireCommInitialized,
-                                              struct ncclTopoNetPropertiesSnapshot** snapshots, int* nSnapshots);
+// Caller keeps the initialized plugin alive and owns *snapshots.
+// Failed device queries leave propertiesValid false.
+ncclResult_t ncclTopoGetPluginPropertiesSnapshot(ncclResult_t (*devices)(int*),
+                                                 ncclResult_t (*getProperties)(int, ncclNetProperties_t*),
+                                                 struct ncclTopoNetPropertiesSnapshot** snapshots, int* nSnapshots);
 
 #define NCCL_TOPO_XML_MAX_NODES 256
 #define NCCL_GRAPH_XML_MAX_NODES 65536
@@ -259,6 +272,7 @@ ncclResult_t ncclTopoGetXmlFromGraphs(int ngraphs, struct ncclTopoGraph** graphs
 
 ncclResult_t ncclTopoGetCompCap(struct ncclTopoSystem* system, int* ccMin, int* ccMax);
 ncclResult_t ncclTopoGetMinNetBw(struct ncclTopoSystem* system, int rank, float* bw);
+ncclResult_t ncclTopoGetMergePolicy(int* mergePolicy, int cudaCompCap, int cpuArch);
 
 static ncclResult_t ncclTopoIdToIndex(struct ncclTopoSystem* system, int type, int64_t id, int* index) {
   *index = -1;

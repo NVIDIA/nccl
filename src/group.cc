@@ -203,7 +203,7 @@ struct ncclPrepareTasksAndCollPreconnectJob {
   ncclSimInfo_t* simInfo;
 };
 
-struct ncclTaskPrepareJob {
+struct ncclTaskPrepareSchedJob {
   struct ncclAsyncJob base;
   struct ncclComm* comm;
   ncclSimInfo_t* simInfo;
@@ -292,12 +292,14 @@ ncclResult_t ncclPrepareTasksAndCollPreconnectFunc(struct ncclAsyncJob* job_) {
   return ncclSuccess;
 }
 
-static ncclResult_t ncclTaskPrepareJobFunc(struct ncclAsyncJob* job_) {
-  struct ncclTaskPrepareJob* job = (struct ncclTaskPrepareJob*)job_;
+static ncclResult_t ncclTaskPrepareSchedJobFunc(struct ncclAsyncJob* job_) {
+  struct ncclTaskPrepareSchedJob* job = (struct ncclTaskPrepareSchedJob*)job_;
   struct ncclComm* comm = job->comm;
   CUDACHECK(cudaSetDevice(comm->cudaDev));
   if (!job_->isThreadMain && ncclOsCpuCount(comm->cpuAffinity)) ncclOsSetAffinity(comm->cpuAffinity);
   NCCLCHECK(ncclTaskPrepare(comm, job->simInfo));
+  // A simulation only estimates tuner cost, so nothing is scheduled or launched.
+  if (job->simInfo == nullptr) NCCLCHECK(ncclTaskSchedLaunch(comm, &comm->classifiedTaskQueues));
   return ncclSuccess;
 }
 
@@ -337,7 +339,6 @@ ncclResult_t ncclCollPreconnectFunc(struct ncclAsyncJob* job_) {
   NCCLCHECKGOTO(ncclCollPreconnect(comm, job->algoNeedConnect), ret, fail);
 
 exit:
-  free(job->algoNeedConnect);
   return ret;
 fail:
   goto exit;
@@ -407,8 +408,9 @@ ncclResult_t ncclCommGroupRegisterSymmetric(struct ncclAsyncJob* job_) {
   while (!ncclIntruQueueEmpty(&comm->suspendTaskQueue)) {
     struct ncclMemManagerTask* task = ncclIntruQueueDequeue(&comm->suspendTaskQueue);
     struct ncclComm* taskComm = task->comm;
+    int suspendMode = task->suspendMode;
     free(task);
-    NCCLCHECKGOTO(ncclCommMemSuspend(taskComm), ret, fail);
+    NCCLCHECKGOTO(ncclCommMemSuspend(taskComm, suspendMode), ret, fail);
   }
 
   while (!ncclIntruQueueEmpty(&comm->resumeTaskQueue)) {
@@ -573,18 +575,18 @@ static void groupCleanup(struct ncclComm** groupCommHeadPtr,
             struct ncclRawTask* task = ncclIntruQueueDequeue(&comm->rawTaskQueue.genericQueue);
             ncclMemoryPoolFree(&comm->memPool_ncclRawTask, task);
           }
-          while (!ncclIntruQueueEmpty(&comm->rawTaskQueue.bcastQueue)) {
-            struct ncclRawTask* task = ncclIntruQueueDequeue(&comm->rawTaskQueue.bcastQueue);
-            ncclMemoryPoolFree(&comm->memPool_ncclRawTask, task);
+          if (comm->rawTaskQueue.bcastQueue != nullptr) {
+            for (auto& kv : *comm->rawTaskQueue.bcastQueue) {
+              while (!ncclIntruQueueEmpty(&kv.second)) {
+                struct ncclRawTask* task = ncclIntruQueueDequeue(&kv.second);
+                ncclMemoryPoolFree(&comm->memPool_ncclRawTask, task);
+              }
+            }
+            comm->rawTaskQueue.bcastQueue->clear();
           }
-          ncclIntruQueueConstruct(&comm->classifiedTaskQueues.symTaskQueue);
-          ncclIntruQueueConstruct(&comm->classifiedTaskQueues.legacyTaskQueue);
-          ncclIntruQueueConstruct(&comm->classifiedTaskQueues.allgathervTaskQueue);
-          ncclIntruQueueConstruct(&comm->classifiedTaskQueues.p2pTaskQueue);
-          ncclIntruQueueConstruct(&comm->classifiedTaskQueues.rmaTaskQueue);
-          ncclIntruQueueConstruct(&comm->classifiedTaskQueues.ceTaskQueue);
+          ncclClassifiedTaskQueuesConstruct(&comm->classifiedTaskQueues);
         }
-      } else if (type == ncclGroupTaskTypeMgmtTask) {
+      } else if (type == ncclGroupTaskTypeMgmtTask || type == ncclGroupTaskTypeDestroyTask) {
         while (!ncclIntruQueueEmpty(&comm->mgmtTaskQueue)) {
           struct ncclAsyncJob* task = ncclIntruQueueDequeue(&comm->mgmtTaskQueue);
           if (task->destructor) task->destructor((void*)task);
@@ -684,8 +686,8 @@ static void ncclPrepareTasksAndCollPreconnectJobFree(void* _job) {
   delete job;
 }
 
-static void ncclTaskPrepareJobFree(void* _job) {
-  delete (struct ncclTaskPrepareJob*)_job;
+static void ncclTaskPrepareSchedJobFree(void* _job) {
+  delete (struct ncclTaskPrepareSchedJob*)_job;
 }
 
 static void ncclMgmtTaskJobFree(void* _job) {
@@ -694,6 +696,7 @@ static void ncclMgmtTaskJobFree(void* _job) {
 
 static void ncclPreconnectJobFree(void* _job) {
   struct ncclPreconnectJob* job = (struct ncclPreconnectJob*)_job;
+  free(job->algoNeedConnect);
   delete job;
 }
 
@@ -702,10 +705,18 @@ static void ncclGroupSymmetricJobFree(void* _job) {
   delete job;
 }
 
+// A tuner with OOB collectives can block in getCollInfo until the other ranks of the communicator reach the same
+// call. When this thread drives several ranks of the clique, they must be prepared concurrently.
+static bool cliqueNeedsConcurrentPrepare(struct ncclComm* cliqueHead) {
+  if (!cliqueHead->tunerOobCapable) return false;
+  struct ncclComm* next = cliqueHead->groupNext[ncclGroupTaskTypeCollective];
+  return next != nullptr && next->intraComm0 == cliqueHead->intraComm0;
+}
+
 static ncclResult_t ncclPrepareTasksAndCollPreconnect(
-  struct ncclComm* comm, ncclSimInfo_t* simInfo,
+  struct ncclComm* comm, ncclSimInfo_t* simInfo, bool concurrentPrepare,
   struct ncclIntruQueue<struct ncclAsyncJob, &ncclAsyncJob::next>* asyncCollJobs) {
-  if (ncclParamSingleProcMemRegEnable()) {
+  if (concurrentPrepare || ncclParamSingleProcMemRegEnable()) {
     struct ncclPrepareTasksAndCollPreconnectJob* job;
     NEW_NOTHROW(job, ncclPrepareTasksAndCollPreconnectJob);
     job->base.func = ncclPrepareTasksAndCollPreconnectFunc;
@@ -765,6 +776,8 @@ static ncclResult_t groupLaunchLegacy(struct ncclAsyncJob* job_, ncclSimInfo_t* 
   struct ncclComm* groupCommPreconnectHeadMain = gjob->groupCommPreconnectHead;
   struct ncclIntruQueue<struct ncclAsyncJob, &ncclAsyncJob::next>* asyncJobsMain = &gjob->asyncJobs;
   bool* groupAbortFlag = &gjob->abortFlag;
+  struct ncclIntruQueue<struct ncclAsyncJob, &ncclAsyncJob::next> asyncCollJobs;
+  ncclIntruQueueConstruct(&asyncCollJobs);
 
   if (!simInfo && groupCommPreconnectHeadMain != nullptr) {
     struct ncclComm* comm = groupCommPreconnectHeadMain;
@@ -824,17 +837,16 @@ static ncclResult_t groupLaunchLegacy(struct ncclAsyncJob* job_, ncclSimInfo_t* 
   if (groupCommHeadMain[ncclGroupTaskTypeCollective] != nullptr) {
     struct ncclComm* cliqueHead = groupCommHeadMain[ncclGroupTaskTypeCollective];
     struct ncclComm* comm = NULL;
-    struct ncclIntruQueue<struct ncclAsyncJob, &ncclAsyncJob::next> asyncCollJobs;
     struct ncclIntruQueue<struct ncclAsyncJob, &ncclAsyncJob::next> asyncDebugJobs;
-    ncclIntruQueueConstruct(&asyncCollJobs);
     ncclIntruQueueConstruct(&asyncDebugJobs);
     do {
       // We need to preconnect connections for collectives clique by clique to avoid
       // race condition for split shared comms which can connect the same connections
       // at the same time.
       comm = cliqueHead;
+      bool concurrentPrepare = cliqueNeedsConcurrentPrepare(cliqueHead);
       do {
-        NCCLCHECKGOTO(ncclPrepareTasksAndCollPreconnect(comm, simInfo, &asyncCollJobs), ret, fail);
+        NCCLCHECKGOTO(ncclPrepareTasksAndCollPreconnect(comm, simInfo, concurrentPrepare, &asyncCollJobs), ret, fail);
         comm = comm->groupNext[ncclGroupTaskTypeCollective];
       } while (comm != nullptr && comm->intraComm0 == cliqueHead->intraComm0);
       // connect
@@ -895,7 +907,7 @@ static ncclResult_t groupLaunchLegacy(struct ncclAsyncJob* job_, ncclSimInfo_t* 
     if (job->destructor) job->destructor((void*)job);
   }
 
-  for (int type = 0; type < ncclGroupTaskTypeNum; ++type) {
+  for (int type = ncclGroupTaskTypeCollective; type <= ncclGroupTaskTypeSymRegister; ++type) {
     while (groupCommHeadMain[type] != nullptr) {
       struct ncclComm* comm = groupCommHeadMain[type];
       struct ncclComm* next = comm->groupNext[type];
@@ -918,6 +930,17 @@ static ncclResult_t groupLaunchLegacy(struct ncclAsyncJob* job_, ncclSimInfo_t* 
 exit:
   return ret;
 fail:
+  // Thread creation may fail after some jobs have started. Abort all jobs
+  // before joining any of them, then release their storage before comm cleanup.
+  for (struct ncclAsyncJob* job = ncclIntruQueueHead(&asyncCollJobs); job != nullptr; job = job->next) {
+    COMPILER_ATOMIC_STORE(job->abortFlag, uint32_t(1), std::memory_order_release);
+    COMPILER_ATOMIC_STORE(job->abortFlagDev, uint32_t(1), std::memory_order_release);
+  }
+  while (!ncclIntruQueueEmpty(&asyncCollJobs)) {
+    struct ncclAsyncJob* job = ncclIntruQueueDequeue(&asyncCollJobs);
+    if (job->thread.joinable()) NCCLCHECKIGNORE(ncclThreadJoin(job->thread), ret);
+    if (job->destructor) job->destructor((void*)job);
+  }
   groupCleanup(gjob->groupCommHead, &gjob->asyncJobs, ret);
   goto exit;
 }
@@ -932,28 +955,15 @@ static ncclResult_t groupValidateLaunchCompletionEvents(struct ncclComm* comm) {
   return ncclSuccess;
 }
 
-static ncclResult_t groupLaunchEnqueueRearch(struct ncclAsyncJob* job_, ncclSimInfo_t* simInfo = NULL) {
+// Runs the management jobs of the communicators on one group list, clique by clique: one job
+// per communicator, and the jobs of a clique launched together.
+static ncclResult_t groupLaunchMgmtTasks(struct ncclComm* head, int type, volatile bool* groupAbortFlag) {
   ncclResult_t ret = ncclSuccess;
-  struct ncclGroupJob* gjob = (struct ncclGroupJob*)job_;
-  struct ncclComm** groupCommHeadMain = gjob->groupCommHead;
-  bool* groupAbortFlag = &gjob->abortFlag;
+  struct ncclIntruQueue<struct ncclAsyncJob, &ncclAsyncJob::next> jobs;
 
-  struct ncclComm* comm = nullptr;
-  struct ncclComm* cliqueHead = nullptr;
-  bool destroyFlag = false;
-  struct ncclIntruQueue<struct ncclAsyncJob, &ncclAsyncJob::next> asyncMgmtTaskJobs;
-  struct ncclIntruQueue<struct ncclAsyncJob, &ncclAsyncJob::next> asyncPrepareJobs;
-  struct ncclIntruQueue<struct ncclAsyncJob, &ncclAsyncJob::next> asyncScheduleJobs;
-  ncclIntruQueueConstruct(&asyncMgmtTaskJobs);
-  ncclIntruQueueConstruct(&asyncPrepareJobs);
-  ncclIntruQueueConstruct(&asyncScheduleJobs);
-
-  NCCLCHECKGOTO(groupValidateLaunchCompletionEvents(groupCommHeadMain[ncclGroupTaskTypeRawTask]), ret, fail);
-
-  // launch management tasks
-  cliqueHead = groupCommHeadMain[ncclGroupTaskTypeMgmtTask];
-  while (cliqueHead) {
-    comm = cliqueHead;
+  ncclIntruQueueConstruct(&jobs);
+  for (struct ncclComm* cliqueHead = head; cliqueHead != nullptr;) {
+    struct ncclComm* comm = cliqueHead;
     do {
       struct ncclMgmtTaskJob* job;
       NEW_NOTHROW_GOTO(job, ncclMgmtTaskJob, ret, fail);
@@ -965,32 +975,71 @@ static ncclResult_t groupLaunchEnqueueRearch(struct ncclAsyncJob* job_, ncclSimI
       job->base.childAbortFlag = comm->childAbortFlag;
       job->base.childAbortFlagDev = comm->childAbortFlagDev;
       job->base.destroyFlag = comm->destroyFlag;
-      destroyFlag = comm->destroyFlag;
       job->comm = comm;
-      ncclIntruQueueEnqueue(&asyncMgmtTaskJobs, &job->base);
-      comm = comm->groupNext[ncclGroupTaskTypeMgmtTask];
+      ncclIntruQueueEnqueue(&jobs, &job->base);
+      comm = comm->groupNext[type];
     } while (comm != nullptr && comm->intraComm0 == cliqueHead->intraComm0);
-    NCCLCHECKGOTO(ncclGroupJobLaunch(&asyncMgmtTaskJobs, groupAbortFlag), ret, fail);
-    while (!ncclIntruQueueEmpty(&asyncMgmtTaskJobs)) {
-      struct ncclAsyncJob* mgmtTaskJob = ncclIntruQueueDequeue(&asyncMgmtTaskJobs);
-      if (mgmtTaskJob->destructor) mgmtTaskJob->destructor((void*)mgmtTaskJob);
+    NCCLCHECKGOTO(ncclGroupJobLaunch(&jobs, groupAbortFlag), ret, fail);
+    while (!ncclIntruQueueEmpty(&jobs)) {
+      struct ncclAsyncJob* job = ncclIntruQueueDequeue(&jobs);
+      if (job->destructor) job->destructor((void*)job);
     }
     cliqueHead = comm;
   }
+exit:
+  return ret;
+fail:
+  while (!ncclIntruQueueEmpty(&jobs)) {
+    struct ncclAsyncJob* job = ncclIntruQueueDequeue(&jobs);
+    if (job->destructor) job->destructor((void*)job);
+  }
+  goto exit;
+}
+
+static ncclResult_t groupLaunchEnqueueRearch(struct ncclAsyncJob* job_, ncclSimInfo_t* simInfo = NULL) {
+  ncclResult_t ret = ncclSuccess;
+  struct ncclGroupJob* gjob = (struct ncclGroupJob*)job_;
+  struct ncclComm** groupCommHeadMain = gjob->groupCommHead;
+  bool* groupAbortFlag = &gjob->abortFlag;
+
+  struct ncclComm* comm = nullptr;
+  struct ncclComm* cliqueHead = nullptr;
+  struct ncclIntruQueue<struct ncclAsyncJob, &ncclAsyncJob::next> asyncPrepareJobs;
+  struct ncclIntruQueue<struct ncclAsyncJob, &ncclAsyncJob::next> asyncScheduleJobs;
+  ncclIntruQueueConstruct(&asyncPrepareJobs);
+  ncclIntruQueueConstruct(&asyncScheduleJobs);
+  INFO(NCCL_COLL, "groupLaunchEnqueueRearch");
+
+  NCCLCHECKGOTO(groupValidateLaunchCompletionEvents(groupCommHeadMain[ncclGroupTaskTypeRawTask]), ret, fail);
+
+  // launch management tasks, then the destroy jobs
+  NCCLCHECKGOTO(groupLaunchMgmtTasks(groupCommHeadMain[ncclGroupTaskTypeMgmtTask], ncclGroupTaskTypeMgmtTask,
+                                     groupAbortFlag),
+                ret, fail);
+  // A destroy job frees its communicator, so the destroy list is dropped rather than walked once
+  // its jobs have been launched, whatever their result. The other lists leave the group below.
+  ret =
+    groupLaunchMgmtTasks(groupCommHeadMain[ncclGroupTaskTypeDestroyTask], ncclGroupTaskTypeDestroyTask, groupAbortFlag);
+  groupCommHeadMain[ncclGroupTaskTypeDestroyTask] = nullptr;
+  if (ret != ncclSuccess) goto fail;
   // prepare tasks clique by clique
   cliqueHead = groupCommHeadMain[ncclGroupTaskTypeRawTask];
   while (cliqueHead) {
     comm = cliqueHead;
     do {
-      struct ncclTaskPrepareJob* job;
-      NEW_NOTHROW_GOTO(job, ncclTaskPrepareJob, ret, fail);
-      job->base.func = ncclTaskPrepareJobFunc;
-      job->base.destructor = ncclTaskPrepareJobFree;
+      struct ncclTaskPrepareSchedJob* job;
+      NEW_NOTHROW_GOTO(job, ncclTaskPrepareSchedJob, ret, fail);
+      job->base.func = ncclTaskPrepareSchedJobFunc;
+      job->base.destructor = ncclTaskPrepareSchedJobFree;
       job->base.state = ncclGroupJobRunning;
       job->base.abortFlag = comm->abortFlag;
       job->base.abortFlagDev = comm->abortFlagDev;
       job->comm = comm;
-      job->simInfo = simInfo;
+      if (simInfo != nullptr) {
+        job->simInfo = (comm == cliqueHead) ? simInfo : reinterpret_cast<ncclSimInfo_t*>(NCCL_COMM_SIMULATION_SKIP);
+      } else {
+        job->simInfo = nullptr;
+      }
       ncclIntruQueueEnqueue(&asyncPrepareJobs, &job->base);
       comm = comm->groupNext[ncclGroupTaskTypeRawTask];
     } while (comm != nullptr && comm->intraComm0 == cliqueHead->intraComm0);
@@ -1001,36 +1050,25 @@ static ncclResult_t groupLaunchEnqueueRearch(struct ncclAsyncJob* job_, ncclSimI
     }
     cliqueHead = comm;
   }
-  // Schedule and launch tasks. Scheduler and launcher module of the enqueue framework
-  // is not yet implemented and falls back to the legacy launcher: a single phased
-  // doLaunches over the clique, run here on the user's thread.
-  if (!simInfo && groupCommHeadMain[ncclGroupTaskTypeRawTask] != nullptr) {
-    NCCLCHECKGOTO(doLaunches(groupCommHeadMain[ncclGroupTaskTypeRawTask], ncclGroupTaskTypeRawTask), ret, fail);
-  }
 
-  if (destroyFlag) {
-    for (int type = ncclGroupTaskTypeRawTask; type <= ncclGroupTaskTypeMgmtTask; ++type) {
-      groupCommHeadMain[type] = nullptr;
-    }
-  } else {
-    for (int type = ncclGroupTaskTypeRawTask; type <= ncclGroupTaskTypeMgmtTask; ++type) {
-      while (groupCommHeadMain[type] != nullptr) {
-        struct ncclComm* comm = groupCommHeadMain[type];
-        struct ncclComm* next = comm->groupNext[type];
-        // Poll for callbacks sent to us from other threads. Typically these free
-        // resources from our memory pools and UB
-        if (comm->reclaimSteps == GROUP_MAX_RECLAIM_STEPS) {
-          NCCLCHECKGOTO(ncclCommPollCallbacks(comm, /*waitSome=*/false), ret, fail);
-          comm->reclaimSteps = 0;
-        } else {
-          comm->reclaimSteps++;
-        }
-        (void)ncclGroupCommLeave(comm, type);
-        if (!comm->config.blocking) {
-          (void)ncclCommSetAsyncError(comm, ret);
-        }
-        groupCommHeadMain[type] = next;
+  // The destroy list was dropped above; every other list leaves the group.
+  for (int type = ncclGroupTaskTypeRawTask; type <= ncclGroupTaskTypeMgmtTask; ++type) {
+    while (groupCommHeadMain[type] != nullptr) {
+      struct ncclComm* comm = groupCommHeadMain[type];
+      struct ncclComm* next = comm->groupNext[type];
+      // Poll for callbacks sent to us from other threads. Typically these free
+      // resources from our memory pools and UB
+      if (comm->reclaimSteps == GROUP_MAX_RECLAIM_STEPS) {
+        NCCLCHECKGOTO(ncclCommPollCallbacks(comm, /*waitSome=*/false), ret, fail);
+        comm->reclaimSteps = 0;
+      } else {
+        comm->reclaimSteps++;
       }
+      (void)ncclGroupCommLeave(comm, type);
+      if (!comm->config.blocking) {
+        (void)ncclCommSetAsyncError(comm, ret);
+      }
+      groupCommHeadMain[type] = next;
     }
   }
 
@@ -1042,7 +1080,14 @@ fail:
 }
 
 static ncclResult_t groupLaunch(struct ncclAsyncJob* job_, ncclSimInfo_t* simInfo = NULL) {
-  return ncclParamEnqueueRearchEnable() ? groupLaunchEnqueueRearch(job_, simInfo) : groupLaunchLegacy(job_, simInfo);
+  struct ncclGroupJob* gjob = (struct ncclGroupJob*)job_;
+  if (ncclParamEnqueueRearchEnable()) {
+    if (gjob->hasLegacyColl) NCCLCHECK(groupLaunchLegacy(job_, simInfo));
+    NCCLCHECK(groupLaunchEnqueueRearch(job_, simInfo));
+    return ncclSuccess;
+  } else {
+    return groupLaunchLegacy(job_, simInfo);
+  }
 }
 
 static ncclResult_t groupLaunchNonBlocking(struct ncclAsyncJob* job_) {
@@ -1101,6 +1146,8 @@ ncclResult_t ncclGroupEndInternal(ncclSimInfo_t* simInfo) {
   memcpy(groupJob->groupCommHead, ncclGroupCommHead, sizeof(ncclGroupCommHead));
   groupJob->groupCommPreconnectHead = ncclGroupCommPreconnectHead;
   groupJob->groupError = ncclSuccess;
+  groupJob->hasLegacyColl = ncclGroupCommHead[ncclGroupTaskTypeCollective] != nullptr ||
+                            ncclGroupCommHead[ncclGroupTaskTypeSymRegister] != nullptr;
   groupJob->abortFlag = false;
   groupJob->joined = false;
   ncclIntruQueueTransfer(&groupJob->asyncJobs, &ncclAsyncJobs);
@@ -1112,7 +1159,8 @@ ncclResult_t ncclGroupEndInternal(ncclSimInfo_t* simInfo) {
       ret = ncclInternalError;
       goto fail;
     }
-    if (ncclGroupBlocking == 0) {
+    // Simulation must finish synchronously to return its estimate without launching work.
+    if (ncclGroupBlocking == 0 && simInfo == nullptr) {
       /* nonblocking group */
       if (!ncclIntruQueueEmpty(&groupJob->asyncJobs)) {
         ncclAsyncJob* job = ncclIntruQueueHead(&groupJob->asyncJobs);

@@ -5,9 +5,16 @@
 
 """Host argument preparation for CuTeDSL NCCL views.
 
-Use ``to_cute`` for explicit conversion of NCCL host objects to CuTeDSL values.
+Use :py:func:`to_cute` for explicit conversion of NCCL host objects to CuTeDSL
+values. Host resources (the device communicator, windows, and resource handles,
+but not ``NCCLTeam``) are also converted automatically when passed directly as
+arguments to a ``@cute.jit`` function, for parameters that are not annotated
+with a CuTeDSL type.
+
 The ``make_fake_*`` factories provide type-only arguments for ``cute.compile``,
-allowing compilation before NCCL resources are created.
+allowing compilation before NCCL resources are created. A placeholder is valid
+only as an argument to ``cute.compile``; it carries no NCCL state and is never a
+substitute for a real resource at execution.
 
 .. warning::
 
@@ -21,8 +28,10 @@ from typing import ClassVar, cast, overload
 import cutlass
 
 import nccl.core.resources as _resources
+from nccl.core import resources
 from nccl.core.team import NCCLTeam
 
+from . import _handles
 from ._comm import DevComm
 from ._handles import GinBarrierHandle, LsaBarrierHandle, MultimemHandle
 from ._team import Team
@@ -78,37 +87,54 @@ def to_cute(value: NCCLTeam) -> Team: ...
 
 
 @overload
-def to_cute(value: _resources.DevCommResource) -> DevComm: ...
+def to_cute(value: resources.DevCommResource) -> DevComm: ...
 
 
 @overload
-def to_cute(value: _resources.RegisteredWindowHandle) -> Window: ...
+def to_cute(value: resources.RegisteredWindowHandle) -> Window: ...
 
 
 @overload
-def to_cute(value: _resources.MultimemHandle) -> MultimemHandle: ...
+def to_cute(value: resources.MultimemHandle) -> _handles.MultimemHandle: ...
 
 
 @overload
-def to_cute(value: _resources.LsaBarrierHandle) -> LsaBarrierHandle: ...
+def to_cute(value: resources.LsaBarrierHandle) -> _handles.LsaBarrierHandle: ...
 
 
 @overload
-def to_cute(value: _resources.GinBarrierHandle) -> GinBarrierHandle: ...
+def to_cute(value: resources.GinBarrierHandle) -> _handles.GinBarrierHandle: ...
 
 
 def to_cute(value: object) -> object:
     """Convert a supported NCCL host object to its CuTeDSL view.
 
-    Call outside JIT. Supports ``NCCLTeam``,
-    ``DevCommResource``, ``RegisteredWindowHandle``, ``MultimemHandle``,
-    ``LsaBarrierHandle`` and ``GinBarrierHandle``. Teams copy their fields;
-    resource views retain the host object without taking ownership. Keep
-    resources open until device work completes. Conversion allocates no
-    NCCL resources or device storage.
+    Call outside JIT. Teams copy their fields; resource views retain the host
+    object without taking ownership. Keep resources open until device work
+    completes. Conversion allocates no NCCL resources or device storage. Each
+    supported host type maps to one device type:
+
+    - :py:class:`~nccl.core.NCCLTeam` -> :py:class:`~nccl.core.device.cute.Team`
+    - :py:class:`~nccl.core.DevCommResource` -> :py:class:`~nccl.core.device.cute.DevComm`
+    - :py:class:`~nccl.core.RegisteredWindowHandle` -> :py:class:`~nccl.core.device.cute.Window`
+    - :py:class:`~nccl.core.MultimemHandle` -> :py:class:`~nccl.core.device.cute.MultimemHandle`
+    - :py:class:`~nccl.core.LsaBarrierHandle` ->
+      :py:class:`~nccl.core.device.cute.LsaBarrierHandle`
+    - :py:class:`~nccl.core.GinBarrierHandle` ->
+      :py:class:`~nccl.core.device.cute.GinBarrierHandle`
+
+    Args:
+        value: The host object to convert, of one of the types listed above.
+
+    Returns:
+        The device-side view of ``value``, of the type listed above for its host
+        type.
 
     Raises:
         TypeError: If the object's type is not supported.
+
+    See Also:
+        :ref:`device_api_setup`
     """
     if isinstance(value, NCCLTeam):
         return Team(n_ranks=value.n_ranks, rank=value.rank, stride=value.stride)
@@ -188,40 +214,77 @@ class _FakeGinBarrierHandle(_CompileOnlyJitArgument):
 
 
 def make_fake_dev_comm() -> DevComm:
-    """Create a compile-only ``DevComm`` placeholder for ``cute.compile``.
+    """Create a compile-only :py:class:`~nccl.core.device.cute.DevComm`
+    placeholder.
 
-    Replace it with ``to_cute(dev_comm_resource)`` before execution.
+    Takes no arguments. Pass the result only as an argument to ``cute.compile``,
+    where it supplies the argument type without a device communicator. It is not
+    valid to call the compiled function with it: replace it with
+    ``to_cute(dev_comm_resource)`` before execution.
+
+    Returns:
+        A placeholder that type-checks as a
+        :py:class:`~nccl.core.device.cute.DevComm`.
     """
     return cast(DevComm, _FakeDevComm())
 
 
 def make_fake_window() -> Window:
-    """Create a compile-only ``Window`` placeholder for ``cute.compile``.
+    """Create a compile-only :py:class:`~nccl.core.device.cute.Window`
+    placeholder.
 
-    Replace it with ``to_cute(window_resource)`` before execution.
+    Takes no arguments. Pass the result only as an argument to ``cute.compile``,
+    where it supplies the argument type without a registered window. It is not
+    valid to call the compiled function with it: replace it with
+    ``to_cute(window_resource)`` before execution.
+
+    Returns:
+        A placeholder that type-checks as a
+        :py:class:`~nccl.core.device.cute.Window`.
     """
     return cast(Window, _FakeWindow())
 
 
 def make_fake_multimem_handle() -> MultimemHandle:
-    """Create a compile-only ``MultimemHandle`` placeholder for ``cute.compile``.
+    """Create a compile-only :py:class:`~nccl.core.device.cute.MultimemHandle`
+    placeholder.
 
-    Replace it with ``to_cute(host_handle)`` before execution.
+    Takes no arguments. Pass the result only as an argument to ``cute.compile``.
+    It is not valid to call the compiled function with it: replace it with
+    ``to_cute(host_handle)`` before execution.
+
+    Returns:
+        A placeholder that type-checks as a
+        :py:class:`~nccl.core.device.cute.MultimemHandle`.
     """
     return cast(MultimemHandle, _FakeMultimemHandle())
 
 
 def make_fake_lsa_barrier_handle() -> LsaBarrierHandle:
-    """Create a compile-only ``LsaBarrierHandle`` placeholder for ``cute.compile``.
+    """Create a compile-only :py:class:`~nccl.core.device.cute.LsaBarrierHandle`
+    placeholder.
 
-    Replace it with ``to_cute(host_handle)`` before execution.
+    Takes no arguments. Pass the result only as an argument to ``cute.compile``.
+    It is not valid to call the compiled function with it: replace it with
+    ``to_cute(host_handle)`` before execution.
+
+    Returns:
+        A placeholder that type-checks as a
+        :py:class:`~nccl.core.device.cute.LsaBarrierHandle`.
     """
     return cast(LsaBarrierHandle, _FakeLsaBarrierHandle())
 
 
 def make_fake_gin_barrier_handle() -> GinBarrierHandle:
-    """Create a compile-only ``GinBarrierHandle`` placeholder for ``cute.compile``.
+    """Create a compile-only :py:class:`~nccl.core.device.cute.GinBarrierHandle`
+    placeholder.
 
-    Replace it with ``to_cute(host_handle)`` before execution.
+    Takes no arguments. Pass the result only as an argument to ``cute.compile``.
+    It is not valid to call the compiled function with it: replace it with
+    ``to_cute(host_handle)`` before execution.
+
+    Returns:
+        A placeholder that type-checks as a
+        :py:class:`~nccl.core.device.cute.GinBarrierHandle`.
     """
     return cast(GinBarrierHandle, _FakeGinBarrierHandle())

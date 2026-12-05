@@ -15,6 +15,7 @@
 #include "nccl_device/impl/cft_barrier__funcs.h"
 #include "nccl_device/impl/comm__funcs.h"
 #include "nccl_device/impl/core__funcs.h"
+#include "nccl_device/impl/error__funcs.h"
 #include "nccl_device/impl/ll_a2a__funcs.h"
 #include "nccl_device/impl/lsa_barrier__funcs.h"
 #include "nccl_device/impl/flow__funcs.h"
@@ -25,6 +26,7 @@
 #include "nccl_device/impl/gin_flow__funcs.h"
 #endif
 #include "nccl_device/impl/ptr__funcs.h"
+#include "nccl_device/impl/rma__funcs.h"
 #include "nccl_device/impl/reduce_copy__funcs.h"
 
 #endif // _NCCL_DEVICE_H_

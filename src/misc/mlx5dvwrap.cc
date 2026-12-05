@@ -126,3 +126,13 @@ ncclResult_t wrap_mlx5dv_devx_obj_destroy(struct mlx5dv_devx_obj* obj) {
   MLX5DV_INT_CHECK_RET_ERRNO(mlx5dvSymbols, mlx5dv_internal_devx_obj_destroy, mlx5dv_internal_devx_obj_destroy(obj), 0,
                              "mlx5dv_devx_obj_destroy");
 }
+
+ncclResult_t wrap_mlx5dv_devx_qp_query(struct ibv_qp* qp, const void* in, size_t inlen, void* out, size_t outlen) {
+  CHECK_NOT_NULL(mlx5dvSymbols, mlx5dv_internal_devx_qp_query);
+  int ret = mlx5dvSymbols.mlx5dv_internal_devx_qp_query(qp, in, inlen, out, outlen);
+  if (ret != 0) {
+    INFO(NCCL_NET, "NET/MLX5: Call to mlx5dv_devx_qp_query failed with error %s", strerror(ret));
+    return ncclSystemError;
+  }
+  return ncclSuccess;
+}

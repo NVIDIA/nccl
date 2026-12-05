@@ -13,6 +13,10 @@
 #include "sym_kernels.h"
 #include "nccl.h"
 #include "config/collconfig.h"
+#include "tuning.h"
+#include "profiler.h"
+
+#include <map>
 
 struct ncclComm;
 
@@ -34,21 +38,27 @@ struct ncclRawTaskColl {
   ncclRedOp_t opHost;
   struct ncclDevRedOpFull opDev;
   cudaStream_t stream;
-  ncclCollConfig_t collConfig;
+  ncclTuningMask algMask;
 };
 
+// Per-root contribution stored when merging broadcasts into an AllGatherV.
+struct ncclRawTaskAllGatherVBcast {
+  void* sendbuff;
+  void* recvbuff;
+  size_t count;
+  cudaEvent_t launchCompletionEvent;
+  struct ncclProfilerApiCtx profiler; // from the originating broadcast call
+};
+
+using ncclRawTaskAllGatherVBcastMap = std::map<int, ncclRawTaskAllGatherVBcast>;
+
 // AllGatherV inputs built by merging broadcast raw tasks during pre-tuning.
-// Per-rank recvbuff and counts arrays are allocated with length nRanks.
-// sendbuff is set only when this rank is the broadcast root.
+// bcastTasks is heap-allocated so ncclRawTaskAllGatherV can live in the ncclRawTask union.
 struct ncclRawTaskAllGatherV {
-  ncclFunc_t func;
-  int nRanks;
-  void const* sendbuff;
-  void** recvbuff;
-  size_t* counts;
   size_t maxCount;
-  ncclDataType_t datatype;
   cudaStream_t stream;
+  ncclTuningMask algMask;
+  ncclRawTaskAllGatherVBcastMap* bcastTasks;
 };
 
 // Point-to-point API inputs captured at enqueue time.
@@ -62,8 +72,10 @@ struct ncclRawTaskSendRecv {
   size_t bytes;
   cudaStream_t stream;
   cudaEvent_t launchCompletionEvent;
+  // Whether the user buffer may be registered for this transfer (see p2pTaskAppend).
+  bool allowUB;
   int maxCTAs;
-  int collOpCount;
+  int collOpCount; // Zero for explicit P2P; otherwise identifies the originating collective.
 };
 
 // ncclPutSignal API inputs captured at enqueue time.
@@ -89,10 +101,10 @@ struct ncclRawTaskSignal {
   cudaStream_t stream;
 };
 
-// ncclWaitSignal API inputs captured at enqueue time.
+// ncclWaitSignal API inputs captured at enqueue time. A descriptor carries its own ctx
+// and peer, so a multi-descriptor ncclWaitSignal is split into one task per descriptor.
 struct ncclRawTaskWaitSignal {
-  int nDesc;
-  ncclWaitSignalDesc_t* signalDescs;
+  ncclWaitSignalDesc_t signalDesc;
   cudaStream_t stream;
 };
 
@@ -110,6 +122,8 @@ struct ncclRawTaskRma {
 struct ncclRawTask {
   struct ncclRawTask* next;
   ncclTaskKind kind;
+  ncclCollConfig_t collConfig;
+  struct ncclProfilerApiCtx profiler;
   union {
     struct ncclRawTaskColl coll;
     struct ncclRawTaskSendRecv sendRecv;
@@ -118,9 +132,11 @@ struct ncclRawTask {
   };
 };
 
+using ncclRawTaskBcastQueueMap = std::map<int, ncclIntruQueue<struct ncclRawTask, &ncclRawTask::next>>;
+
 struct ncclRawTaskQueue {
   struct ncclIntruQueue<struct ncclRawTask, &ncclRawTask::next> genericQueue;
-  struct ncclIntruQueue<struct ncclRawTask, &ncclRawTask::next> bcastQueue;
+  ncclRawTaskBcastQueueMap* bcastQueue;
 };
 
 #endif // NCCL_ENQUEUE_RAW_TASK_H_

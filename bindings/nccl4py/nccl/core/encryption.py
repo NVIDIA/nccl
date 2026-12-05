@@ -5,8 +5,6 @@
 
 """NCCL Socket Encryption configuration"""
 
-from __future__ import annotations
-
 from dataclasses import dataclass
 
 from nccl.bindings import nccl as _nccl_bindings

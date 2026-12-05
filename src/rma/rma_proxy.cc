@@ -146,16 +146,23 @@ static ncclResult_t ncclRmaProxyCtxAlloc(struct ncclComm* comm, ncclRma_t* rmaCo
   // The clean up in case of failure will be done by the ncclRmaProxyDestroyContext function invoked by the caller.
   // Allocate the signals on the GPU and then register the memory region with the RMA plugin.
   // Enforcing strong ordering on the signals mr is vital to ensure ordering between puts and signals.
+  // The host- and kernel-consumed tables share one allocation and one
+  // registration: a producer picks between them with the signal offset it hands
+  // the plugin.
   size_t signalSlots = (size_t)comm->nRanks * comm->config.numRmaSig;
-  size_t signalsBufSize = signalSlots * sizeof(uint64_t);
+  size_t signalsBufSize = 2 * signalSlots * sizeof(uint64_t);
   NCCLCHECK(ncclCuMemAlloc((void**)&rmaProxyCtx->signalsDev, &rmaProxyCtx->signalsCumemhandle, CU_MEM_HANDLE_TYPE_NONE,
-                           signalsBufSize, comm->memManager));
+                           signalsBufSize, comm->memManager, ncclMemOffload,
+                           ncclMemPersistHint | ncclMemNicRegistered));
   CUDACHECK(cudaMemset(rmaProxyCtx->signalsDev, 0, signalsBufSize));
   NCCLCHECK(ncclRmaProxyRegMrSym(
     rmaComm, rmaProxyCtx->rmaCollComm, rmaProxyCtx->props, rmaProxyCtx->signalsDev, signalsBufSize, NCCL_PTR_CUDA,
     NCCL_NET_MR_FLAG_FORCE_SO | NCCL_NET_MR_FLAG_SIGNAL_NEVER_RESET, &rmaProxyCtx->signalsMhandle));
-  // Allocate the host buffer to track the expected values of the signals
-  NCCLCHECK(ncclCalloc(&rmaProxyCtx->signalsHost, signalsBufSize));
+  rmaProxyCtx->kernelSignalsDev = rmaProxyCtx->signalsDev + signalSlots;
+  rmaProxyCtx->kernelSignalsOffset = signalSlots * sizeof(uint64_t);
+  // Allocate the host buffer to track the expected values of the signals. Only
+  // the host table has expected values to track.
+  NCCLCHECK(ncclCalloc(&rmaProxyCtx->signalsHost, signalSlots));
   // Allocate the sequence numbers for the per-rank network function descriptors
   // These are allocated as CPU-accessible memory (either GDR or host memory)
   NCCLCHECK(allocMemCPUAccessible(&rmaProxyCtx->opSeqs, &rmaProxyCtx->opSeqsDev, comm->nRanks, 0,
@@ -218,12 +225,13 @@ static ncclResult_t ncclRmaProxyCtxAllocGraph(struct ncclComm* comm, ncclRma_t* 
                                  rmaProxyCtx->cpuAccessSignalsDev, signalsBufSize, cpuAccessSignalsType,
                                  NCCL_NET_MR_FLAG_FORCE_SO, &rmaProxyCtx->cpuAccessSignalsMhandle));
   // Allocate the host buffer to track the expected values of the signals
-  NCCLCHECK(ncclCalloc(&rmaProxyCtx->cpuAccessSignalsHost, signalsBufSize));
+  NCCLCHECK(ncclCalloc(&rmaProxyCtx->cpuAccessSignalsHost, signalSlots));
 
   // Allocate the flush buffer on the GPU and then register the memory region with the RMA plugin.
   size_t flushBufSize = comm->nRanks * sizeof(uint64_t);
   NCCLCHECK(ncclCuMemAlloc((void**)&rmaProxyCtx->flushBufDev, &rmaProxyCtx->flushBufCumemhandle,
-                           CU_MEM_HANDLE_TYPE_NONE, flushBufSize, comm->memManager));
+                           CU_MEM_HANDLE_TYPE_NONE, flushBufSize, comm->memManager, ncclMemOffload,
+                           ncclMemPersistHint | ncclMemNicRegistered));
   CUDACHECK(cudaMemset(rmaProxyCtx->flushBufDev, 0, flushBufSize));
   NCCLCHECK(ncclRmaProxyRegMrSym(rmaComm, rmaProxyCtx->rmaCollComm, rmaProxyCtx->props, rmaProxyCtx->flushBufDev,
                                  flushBufSize, NCCL_PTR_CUDA, NCCL_NET_MR_FLAG_FORCE_SO,
@@ -556,7 +564,10 @@ ncclResult_t ncclRmaProxyConnectOnce(struct ncclComm* comm) {
        comm->rmaUserCtxStride, userRankStride);
 
 exit:
-  if (ret == ncclSuccess) rmaProxyState->connected = true;
+  if (ret == ncclSuccess) {
+    rmaProxyState->connected = true;
+    ret = ncclRmaDevStatePublish(comm);
+  }
   return ret;
 fail:
   free(allCommCounts);
@@ -616,8 +627,8 @@ ncclResult_t dumpRmaProxyState(struct ncclRmaProxyState* rmaProxyState) {
     for (int i = 0; i < rmaProxyState->rmaProxyCtxCount; i++) {
       struct ncclRmaProxyCtx* ctx = (struct ncclRmaProxyCtx*)rmaProxyState->rmaProxyCtxs[i];
       printf("  rmaCtx[%d]: %p\n", i, ctx);
-      printf("    rmaCollComms: %p\n", ctx->rmaCollComm);
       if (ctx && ctx->comm) {
+        printf("    rmaCollComms: %p\n", ctx->rmaCollComm);
         printf("    nRanks: %d, myRank: %d\n", ctx->comm->nRanks, ctx->comm->rank);
         printf("    rail: num_ranks_on_rail %d, my_index_on_rail %d, baseStride %d, ctxStride %d\n",
                (int)idivFast32((uint32_t)ctx->comm->nRanks, (uint32_t)ctx->comm->rmaBaseStride,

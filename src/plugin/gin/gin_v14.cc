@@ -30,7 +30,7 @@ static ncclResult_t ncclGin_v14_getGinProperties(ncclGinProperties_t* ginProps) 
   return ncclSuccess;
 }
 
-static ncclResult_t ncclGin_v14_createContext(void* collComm, ncclGinConfig_v15_t* config, void** ginCtx,
+static ncclResult_t ncclGin_v14_createContext(void* collComm, ncclGinConfig_v16_t* config, void** ginCtx,
                                               ncclNetDeviceHandle_v11_t** devHandle) {
   ncclGinConfig_v14_t config_v14;
   memset(&config_v14, 0, sizeof(config_v14));
@@ -45,8 +45,11 @@ static ncclResult_t ncclGin_v14_createContext(void* collComm, ncclGinConfig_v15_
 }
 
 ncclGin_t* getNcclGin_v14(void* lib) {
-  ncclGin_v14 = (ncclGin_v14_t*)dlsym(lib, "ncclGinPlugin_v14");
-  if (ncclGin_v14) {
+  // The wrappers above call through ncclGin_v14, so probing a library without this symbol (such as the
+  // NET plugin) must not clear the plugin that was already loaded.
+  ncclGin_v14_t* gin = (ncclGin_v14_t*)dlsym(lib, "ncclGinPlugin_v14");
+  if (gin) {
+    ncclGin_v14 = gin;
     INFO(NCCL_INIT | NCCL_NET, "GIN/Plugin: Loaded gin plugin %s (v14)", ncclGin_v14->name);
     ncclGin.name = ncclGin_v14->name;
     ncclGin.init = ncclGin_v14->init;

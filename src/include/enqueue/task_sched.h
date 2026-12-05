@@ -11,30 +11,29 @@
 #include "task_classify.h"
 #include "strongstream.h"
 
-ncclResult_t ncclScheduleSymTasks(struct ncclComm* comm,
-                                  struct ncclIntruQueue<struct ncclTaskTuningInfo, &ncclTaskTuningInfo::next>* queue,
-                                  struct ncclStrongStream* depStream, struct ncclStrongStream* launchOrderStream);
+ncclResult_t ncclSchedPollCallbacks(struct ncclComm* comm);
 
-ncclResult_t ncclScheduleLegacyTasks(struct ncclComm* comm,
-                                     struct ncclIntruQueue<struct ncclTaskTuningInfo, &ncclTaskTuningInfo::next>* queue,
-                                     struct ncclStrongStream* depStream, struct ncclStrongStream* launchOrderStream);
-
-ncclResult_t ncclScheduleAllGatherVTasks(
+typedef ncclResult_t (*ncclTaskSchedLaunchFn)(
   struct ncclComm* comm, struct ncclIntruQueue<struct ncclTaskTuningInfo, &ncclTaskTuningInfo::next>* queue,
   struct ncclStrongStream* depStream, struct ncclStrongStream* launchOrderStream);
 
-ncclResult_t ncclScheduleP2pTasks(struct ncclComm* comm,
-                                  struct ncclIntruQueue<struct ncclTaskTuningInfo, &ncclTaskTuningInfo::next>* queue,
-                                  struct ncclStrongStream* depStream, struct ncclStrongStream* launchOrderStream);
+// One scheduler for a classified queue. ncclTaskSchedLaunches in task_sched.cc is indexed by ncclTaskQueueType.
+struct ncclTaskSchedLaunch {
+  ncclTaskSchedLaunchFn schedLaunch;
+};
 
-ncclResult_t ncclScheduleRmaTasks(struct ncclComm* comm,
-                                  struct ncclIntruQueue<struct ncclTaskTuningInfo, &ncclTaskTuningInfo::next>* queue,
-                                  struct ncclStrongStream* depStream, struct ncclStrongStream* launchOrderStream);
+ncclResult_t ncclSchedLaunchSymTasks(struct ncclComm* comm,
+                                     struct ncclIntruQueue<struct ncclTaskTuningInfo, &ncclTaskTuningInfo::next>* queue,
+                                     struct ncclStrongStream* depStream, struct ncclStrongStream* launchOrderStream);
 
-ncclResult_t ncclScheduleCeTasks(struct ncclComm* comm,
-                                 struct ncclIntruQueue<struct ncclTaskTuningInfo, &ncclTaskTuningInfo::next>* queue,
-                                 struct ncclStrongStream* depStream, struct ncclStrongStream* launchOrderStream);
+ncclResult_t ncclSchedLaunchRmaTasks(struct ncclComm* comm,
+                                     struct ncclIntruQueue<struct ncclTaskTuningInfo, &ncclTaskTuningInfo::next>* queue,
+                                     struct ncclStrongStream* depStream, struct ncclStrongStream* launchOrderStream);
 
-ncclResult_t ncclTaskSchedule(struct ncclComm* comm, struct ncclClassifiedTaskQueues* ctq);
+ncclResult_t ncclSchedLaunchCeTasks(struct ncclComm* comm,
+                                    struct ncclIntruQueue<struct ncclTaskTuningInfo, &ncclTaskTuningInfo::next>* queue,
+                                    struct ncclStrongStream* depStream, struct ncclStrongStream* launchOrderStream);
+
+ncclResult_t ncclTaskSchedLaunch(struct ncclComm* comm, struct ncclClassifiedTaskQueues* ctq);
 
 #endif // NCCL_ENQUEUE_TASK_SCHED_H_

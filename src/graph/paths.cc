@@ -397,8 +397,15 @@ ncclResult_t ncclTopoCheckP2p(struct ncclComm* comm, struct ncclTopoSystem* syst
   // Use parent pointer comparison to handle multi-rank-per-GPU case:
   // Different topology indices (g1 != g2) may point to the same physical GPU
   // when multiple ranks share one device. Skip NVML P2P validation for same device.
+  // MLOPart siblings have distinct DEV parents but share GPU memory and can directly address
+  // each other's memory without enabling P2P. NVML's physical-GPU self-P2P status does not
+  // describe that capability. See https://docs.nvidia.com/deploy/mps/595/when-to-use-mps.html#p2p-with-mlopart.
+  bool mloPartSameGPU = gpu1->gpu.mloPart != NCCL_TOPO_UNDEF &&
+                        system->nodes[GPU].nodes[g2].gpu.mloPart != NCCL_TOPO_UNDEF &&
+                        NCCL_TOPO_ID_SYSTEM_ID(gpu1->id) == NCCL_TOPO_ID_SYSTEM_ID(system->nodes[GPU].nodes[g2].id) &&
+                        gpu1->gpu.dev == system->nodes[GPU].nodes[g2].gpu.dev; // NVML device index
   bool checkNvml =
-    (ncclParamIgnoreDisabledP2p() != 2 &&
+    (ncclParamIgnoreDisabledP2p() != 2 && !mloPartSameGPU &&
      system->nodes[GPU].nodes[g1].gpu.parent != system->nodes[GPU].nodes[g2].gpu.parent &&
      (comm == NULL || (info1->hostHash == comm->peerInfo[comm->rank].hostHash && info1->hostHash == info2->hostHash)));
   if (*p2p == 1) {
@@ -543,9 +550,11 @@ ncclResult_t ncclTopoCheckGdr(struct ncclTopoSystem* system, int rank, int64_t n
   if (ncclTopoUserGdrLevel != -2) netGdrLevel = ncclTopoUserGdrLevel;
   int distance = gpu->paths[NET][n].type;
   if (distance == PATH_PXN) {
-    // In case of PXN, use the intermediate GPU distance instead
+    // In case of PXN, use the intermediate GPU distance instead.
+    // destRank = -1 selects the first eligible proxy; this assumes equal proxy GPU - NIC distance
+    // and GDR mapping across all GPUs sharing the NIC.
     int proxyRank;
-    NCCLCHECK(ncclTopoGetIntermediateRank(system, gpu->gpu.rank, netId, &proxyRank));
+    NCCLCHECK(ncclTopoGetIntermediateRank(system, gpu->gpu.rank, /*destRank=*/-1, netId, &proxyRank));
     NCCLCHECK(ncclTopoRankToIndex(system, proxyRank, &g, /*showWarn=*/true));
     gpu = system->nodes[GPU].nodes + g;
     distance = gpu->paths[NET][n].type;
@@ -643,7 +652,36 @@ ncclResult_t ncclTopoCheckNet(struct ncclTopoSystem* system, int rank1, int rank
   return ncclSuccess;
 }
 
-ncclResult_t ncclTopoGetIntermediateRank(struct ncclTopoSystem* system, int rank, int64_t netId,
+ncclResult_t ncclTopoGetPxnGpu(struct ncclTopoSystem* system, int gpuIndex, int netIndex, int destRank, int* proxyGpu) {
+  struct ncclTopoNode* gpu = system->nodes[GPU].nodes + gpuIndex;
+  int localGpus[NCCL_TOPO_MAX_NODES];
+  int localGpuCount = 0;
+  NCCLCHECK(ncclTopoGetLocal(system, NET, netIndex, GPU, localGpus, &localGpuCount, NULL));
+  int count = 0;
+  for (int i = 0; i < localGpuCount; i++) {
+    struct ncclTopoNode* node = system->nodes[GPU].nodes + localGpus[i];
+    if (node->paths[GPU][gpuIndex].type > PATH_NVL ||
+        NCCL_TOPO_ID_SYSTEM_ID(node->id) != NCCL_TOPO_ID_SYSTEM_ID(gpu->id))
+      continue;
+    // Keep GPUs assigned to this NIC on any channel
+    for (int c = 0; c < MAXCHANNELS; c++) {
+      int64_t netId = -1;
+      NCCLCHECK(ncclTopoGetLocalNet(system, node->gpu.rank, c, &netId, NULL));
+      if (netId == system->nodes[NET].nodes[netIndex].id) {
+        localGpus[count++] = localGpus[i];
+        break;
+      }
+    }
+  }
+  if (count == 0) {
+    *proxyGpu = -1;
+    return ncclSuccess;
+  }
+  *proxyGpu = localGpus[(destRank == -1) ? 0 : (destRank % count)];
+  return ncclSuccess;
+}
+
+ncclResult_t ncclTopoGetIntermediateRank(struct ncclTopoSystem* system, int rank, int destRank, int64_t netId,
                                          int* intermediateRank) {
   // Get GPU and NET
   int n, g;
@@ -652,24 +690,13 @@ ncclResult_t ncclTopoGetIntermediateRank(struct ncclTopoSystem* system, int rank
   struct ncclTopoNode* gpu = system->nodes[GPU].nodes + g;
   struct ncclTopoLinkList* path = gpu->paths[NET] + n;
   if (path->type == PATH_PXN) {
-    // PXN path follows GPU-DEV-NVS-..., start from the first NVS node and find the first DEV in the path
-    int i = 1;
-    while (i < path->count && path->list[i]->remNode->type == NVS) i++;
-    struct ncclTopoNode* node = path->list[i]->remNode;
-
-    // Select the first GPU on the device found to be the PXN intermediate rank
-    if (node->type == DEV) {
-      for (int i = 0; i < node->nlinks; i++) {
-        if (node->links[i].remNode->type == GPU) {
-          node = node->links[i].remNode;
-          break;
-        }
-      }
-    }
-    if (node->type != GPU) {
+    int proxyGpu = -1;
+    NCCLCHECK(ncclTopoGetPxnGpu(system, g, n, destRank, &proxyGpu));
+    if (proxyGpu == -1) {
       WARN("Could not find intermediate GPU between GPU rank %d and NIC %lx", rank, netId);
       return ncclInternalError;
     }
+    struct ncclTopoNode* node = system->nodes[GPU].nodes + proxyGpu;
     NCCLCHECK(ncclTopoDevToRank(system, NCCL_TOPO_ID_SYSTEM_ID(node->id), node->gpu.dev, /*warn=*/true,
                                 intermediateRank));
   } else {
@@ -872,7 +899,7 @@ ncclResult_t ncclTopoComputePaths(struct ncclTopoSystem* system, struct ncclComm
   // Pre-compute NET local gpus to accelerate search
   for (int n = 0; n < system->nodes[NET].count; n++) {
     struct ncclTopoNode* net = system->nodes[NET].nodes + n;
-    NCCLCHECK(ncclTopoGetLocalGpu(system, net->id, &net->net.localGpu));
+    NCCLCHECK(ncclTopoGetLocalGpus(system, net->id, net->net.localGpus, &net->net.localGpuCount));
   }
   return ncclSuccess;
 }

@@ -13,11 +13,10 @@ the ability to simulate operations for performance analysis.
 See :ref:`group-calls` for more details.
 """
 
-from __future__ import annotations
-
 import contextlib
+from collections.abc import Iterator
 from dataclasses import dataclass
-from typing import Generator, Literal, overload
+from typing import Literal, overload
 
 from nccl.bindings import nccl as _nccl_bindings
 
@@ -77,7 +76,7 @@ def group_end(*, simulate: bool = False) -> GroupSimInfo | None:
 
 
 @contextlib.contextmanager
-def group() -> Generator[None, None, None]:
+def group() -> Iterator[None]:
     """Context manager for NCCL group operations.
 
     Automatically calls :py:func:`group_start` on entry and

@@ -6,6 +6,7 @@
  *************************************************************************/
 
 #include "cost_model.h"
+#include "bitops.h"
 #include "checks.h"
 #include "comm.h"
 #include "sym_kernels.h"
@@ -54,7 +55,7 @@ static ncclResult_t ncclTuningGenkGetChannels(struct ncclTuningInput_t* const in
   return ncclSuccess;
 }
 
-static ncclResult_t ncclGenkGetAlgorithmProtocol(enum ncclSymkKernelId kernelId, int* algorithm, int* protocol) {
+ncclResult_t ncclGenkGetAlgorithmProtocol(enum ncclSymkKernelId kernelId, int* algorithm, int* protocol) {
   if ((ncclGenkKernelMask() >> kernelId & 1) == 0) return ncclInternalError;
 
   bool const isTree = kernelId == ncclSymkKernelId_AllReduce_Tree_Simple ||
@@ -93,6 +94,40 @@ static ncclResult_t ncclGenkGetAlgorithmProtocol(enum ncclSymkKernelId kernelId,
   return ncclSuccess;
 }
 
+ncclSymkKernelMask ncclTuningGenkEnabledMask(struct ncclComm* comm, ncclFunc_t func) {
+  int const tuningFunc = ncclTuningFuncIndex(func);
+  if (tuningFunc < 0) return 0;
+  ncclSymkKernelMask enabledMask = 0;
+  ncclSymkKernelMask genkMask = ncclGenkKernelMask();
+  while (genkMask != 0) {
+    int const k = popFirstOneBit(&genkMask);
+    if (comm->tuningContext.enabled[NCCL_TUNING_SYM_KERNEL_ID_OFFSET + k][tuningFunc] != 0) enabledMask |= 1ull << k;
+  }
+  return enabledMask;
+}
+
+// TODO: Remove when GenK kernels are enabled by hardware support alone.
+void ncclTuningGenkDisableByDefault(struct ncclComm* comm) {
+  ncclSymkKernelMask disabledMask = ncclGenkKernelMask() & ~ncclGenkEnabledMask(comm);
+  while (disabledMask != 0) {
+    int const tuningId = NCCL_TUNING_SYM_KERNEL_ID_OFFSET + popFirstOneBit(&disabledMask);
+    for (int f = 0; f < NCCL_NUM_TUNING_FUNCTIONS; f++) comm->tuningContext.enabled[tuningId][f] = 0;
+  }
+}
+
+ncclTuningMask ncclTuningGenkSelection(struct ncclComm* comm, ncclFunc_t func, ncclTuningMask selection) {
+  ncclTuningMask genkSelection = 0;
+  ncclSymkKernelMask genkMask = ncclTuningGenkEnabledMask(comm, func);
+  while (genkMask != 0) {
+    int const k = popFirstOneBit(&genkMask);
+    int algorithm;
+    int protocol;
+    if (ncclGenkGetAlgorithmProtocol((enum ncclSymkKernelId)k, &algorithm, &protocol) != ncclSuccess) continue;
+    if ((selection >> (algorithm * NCCL_NUM_PROTOCOLS + protocol)) & 1) genkSelection |= NCCL_TUNING_SYM_KERNEL_BIT(k);
+  }
+  return genkSelection;
+}
+
 ncclResult_t ncclTuningGenkModelSim(struct ncclTuningInput_t* const inputs, struct ncclTuningResult_t* const tuning) {
   int algorithm;
   int protocol;
@@ -102,17 +137,16 @@ ncclResult_t ncclTuningGenkModelSim(struct ncclTuningInput_t* const inputs, stru
   generalTuning.algo = algorithm;
   generalTuning.proto = protocol;
   generalTuning.symKernelId = ncclSymkKernelId_Count;
-  if (algorithm == NCCL_ALGO_TREE) {
-    NCCLCHECK(ncclTuningTreeModelSim(inputs, &generalTuning, nullptr));
-  } else {
-    NCCLCHECK(ncclTuningRingModelSim(inputs, &generalTuning, nullptr));
-  }
+  NCCLCHECK(ncclTuningCostModelSimGeneral(inputs, &generalTuning));
   if (!generalTuning.valid) {
     tuning->valid = 0;
     tuning->timeUs = generalTuning.timeUs;
     return ncclSuccess;
   }
 
+  // The platform model may tune Legacy channels while estimating time. GenK owns
+  // its channel sizing and must start from the caller's original channel limit.
+  generalTuning.maxChannels = tuning->maxChannels;
   NCCLCHECK(ncclTuningGenkGetChannels(inputs, &generalTuning));
   tuning->timeUs = generalTuning.timeUs;
   tuning->nChannels = generalTuning.nChannels;

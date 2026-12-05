@@ -22,6 +22,7 @@ typedef enum {
   NCCL_NET_DEVICE_GIN_GDAKI = 3,
   NCCL_NET_DEVICE_GIN_GPI = 4,
   NCCL_NET_DEVICE_GIN_EFA_GDA = 5,
+  NCCL_NET_DEVICE_GIN_MRC_GDA = 6,
 } ncclNetDeviceType;
 
 // Barrier preference a GIN backend reports in ncclGinProperties_t::barrierOptions (plugin API v15+). NCCL
@@ -45,6 +46,7 @@ typedef ncclNetDeviceHandle_v8_t ncclNetDeviceHandle_v9_t;
 typedef ncclNetDeviceHandle_v9_t ncclNetDeviceHandle_v10_t;
 typedef ncclNetDeviceHandle_v10_t ncclNetDeviceHandle_v11_t;
 typedef ncclNetDeviceHandle_v11_t ncclNetDeviceHandle_v12_t;
-typedef ncclNetDeviceHandle_v12_t ncclNetDeviceHandle_t;
+typedef ncclNetDeviceHandle_v12_t ncclNetDeviceHandle_v13_t;
+typedef ncclNetDeviceHandle_v13_t ncclNetDeviceHandle_t;
 
 #endif

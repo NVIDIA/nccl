@@ -8,6 +8,7 @@
 #ifndef NCCL_DEVICE_SYMMETRIC_KERNEL_H_
 #define NCCL_DEVICE_SYMMETRIC_KERNEL_H_
 
+#include "sym_kernels.h"
 #include "../kernel_profiler.cuh"
 
 #if __CUDA_ARCH__ >= 700
@@ -45,6 +46,10 @@ template <bool EnableProfiler>
 __device__ __forceinline__ void ncclSymkRun_AllGather_TmaSTMC(struct ncclSymkDevWorkArgs const* args);
 template <bool EnableProfiler>
 __device__ __forceinline__ void ncclSymkRun_AlltoAll_LL(struct ncclSymkDevWorkArgs const* args);
+template <bool EnableProfiler>
+__device__ __forceinline__ void ncclSymkRun_AllGather_RailA2A_Cft(struct ncclSymkDevWorkArgs const* args);
+template <bool EnableProfiler, typename NvlTransport, bool Hierarchical>
+__device__ __forceinline__ void ncclSymkRun_AlltoAll_Generic(struct ncclSymkDevWorkArgs const* args);
 
 template <bool EnableProfiler, template <typename> typename Red, typename T>
 __device__ __forceinline__ void ncclSymkRun_ReduceScatter_LL(struct ncclSymkDevWorkArgs const* args);

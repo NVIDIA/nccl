@@ -74,6 +74,10 @@ struct ncclGdrOps {
 
 static ncclGdrOps gdrLibraryOps = {};
 static const ncclGdrOps* gdrOps = NULL;
+static size_t gdrPinnedBuffers;
+static gdr_t sharedGdrHandle;
+static bool sharedGdrInitialized;
+static std::mutex gdrHandleMutex;
 
 struct gdr {
   size_t pageSize;
@@ -649,7 +653,11 @@ ncclResult_t wrap_gdr_pin_buffer(gdr_t g, unsigned long addr, size_t size, uint6
                                  gdr_mh_t* handle) {
   if (gdrOps == NULL || gdrOps->pinBuffer == NULL) return ncclGdrUnavailable("pin_buffer");
   int ret;
-  GDRLOCKCALL(gdrOps->pinBuffer(g, addr, size, p2p_token, va_space, handle), ret);
+  {
+    std::lock_guard<std::mutex> lock(getGdrMutex());
+    ret = gdrOps->pinBuffer(g, addr, size, p2p_token, va_space, handle);
+    if (ret == 0) gdrPinnedBuffers++;
+  }
   if (ret != 0) {
     WARN("gdr_pin_buffer(addr %lx, size %zu) failed: %d", addr, size, ret);
     return ncclSystemError;
@@ -661,7 +669,7 @@ bool ncclGdrPinV2Available(void) {
   static std::once_flag onceFlag;
   static bool available = false;
   std::call_once(onceFlag, []() {
-    if (wrap_gdr_symbols() != ncclSuccess) return;
+    if (ncclGdrHandle() == nullptr) return;
     if (gdrOps == NULL || gdrOps->pinBufferV2 == NULL) return;
     if (ncclGdrIsInternalDmaBufBackend()) {
       available = true;
@@ -682,7 +690,11 @@ ncclResult_t wrap_gdr_pin_buffer_v2(gdr_t g, unsigned long addr, size_t size, ui
   }
   if (gdrOps == NULL || gdrOps->pinBufferV2 == NULL) return ncclGdrUnavailable("pin_buffer_v2");
   int ret;
-  GDRLOCKCALL(gdrOps->pinBufferV2(g, addr, size, flags, handle), ret);
+  {
+    std::lock_guard<std::mutex> lock(getGdrMutex());
+    ret = gdrOps->pinBufferV2(g, addr, size, flags, handle);
+    if (ret == 0) gdrPinnedBuffers++;
+  }
   if (ret != 0) {
     WARN("gdr_pin_buffer_v2(addr %lx, size %zu, flags %u) failed: %d", addr, size, flags, ret);
     return ncclSystemError;
@@ -693,7 +705,11 @@ ncclResult_t wrap_gdr_pin_buffer_v2(gdr_t g, unsigned long addr, size_t size, ui
 ncclResult_t wrap_gdr_unpin_buffer(gdr_t g, gdr_mh_t handle) {
   if (gdrOps == NULL || gdrOps->unpinBuffer == NULL) return ncclGdrUnavailable("unpin_buffer");
   int ret;
-  GDRLOCKCALL(gdrOps->unpinBuffer(g, handle), ret);
+  {
+    std::lock_guard<std::mutex> lock(getGdrMutex());
+    ret = gdrOps->unpinBuffer(g, handle);
+    if (ret == 0) gdrPinnedBuffers--;
+  }
   if (ret != 0) {
     WARN("gdr_unpin_buffer(handle %lx) failed: %d", handle.h, ret);
     return ncclSystemError;
@@ -806,4 +822,32 @@ ncclResult_t wrap_gdr_copy_from_mapping(gdr_mh_t handle, void* h_ptr, const void
     return ncclSystemError;
   }
   return ncclSuccess;
+}
+
+gdr_t ncclGdrHandle() {
+  gdr_t handle;
+  gdrHandleMutex.lock();
+  if (!sharedGdrInitialized) {
+    sharedGdrHandle = ncclGdrInit();
+    sharedGdrInitialized = true;
+  }
+  handle = sharedGdrHandle;
+  gdrHandleMutex.unlock();
+  return handle;
+}
+
+ncclResult_t ncclGdrCloseIdle() {
+  ncclResult_t ret = ncclSuccess;
+  // Call after quiescing the communicators covered by the CUDA checkpoint.
+  gdrHandleMutex.lock();
+  getGdrMutex().lock();
+  if (sharedGdrHandle != nullptr && gdrPinnedBuffers == 0) {
+    NCCLCHECKGOTO(wrap_gdr_close(sharedGdrHandle), ret, fail);
+    sharedGdrHandle = nullptr;
+    sharedGdrInitialized = false;
+  }
+fail:
+  getGdrMutex().unlock();
+  gdrHandleMutex.unlock();
+  return ret;
 }

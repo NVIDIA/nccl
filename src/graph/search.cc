@@ -14,6 +14,7 @@
 #include <math.h>
 
 NCCL_PARAM(CrossNic, "CROSS_NIC", 2);
+NCCL_PARAM(GraphAssumeRo, "GRAPH_ASSUME_RO", 0);
 
 // Initialize system->maxBw. This is the per-channel (i.e. per-SM)
 // max bw.
@@ -842,25 +843,24 @@ ncclResult_t ncclTopoSearchRecNet(struct ncclTopoSystem* system, struct ncclTopo
       }
     }
 
+    int round = graph->nChannels / netCount;
     if (graph->pattern == NCCL_TOPO_PATTERN_NVLS || graph->pattern == NCCL_TOPO_PATTERN_COLLNET_DIRECT) {
       // NVLS search only tries to find NIC:GPU combinations to compute the heads.
-      if (graph->nChannels < netCount) {
-        int gpu = net->net.localGpu;
-        if (gpu != -1) {
-          int duplicate = 0;
-          // check whether there is duplicate head when one GPU connects with multiple NICs
-          for (int gc = 0; gc < graph->nChannels; gc++) {
-            if (graph->intra[gc * system->nodes[GPU].count] == system->nodes[GPU].nodes[gpu].gpu.rank) {
-              duplicate = 1;
-              break;
-            }
+      int gpu = net->net.localGpus[round % net->net.localGpuCount];
+      if (gpu != -1) {
+        int duplicate = 0;
+        // check whether there is duplicate head when one GPU connects with multiple NICs
+        for (int gc = 0; gc < graph->nChannels; gc++) {
+          if (graph->intra[gc * system->nodes[GPU].count] == system->nodes[GPU].nodes[gpu].gpu.rank) {
+            duplicate = 1;
+            break;
           }
-          if (!duplicate) {
-            NCCLCHECKGOTO(ncclTopoSearchTryGpu(system, graph, saveGraph, 0, backToNet, backToFirstRank, 0, time, NET, n,
-                                               gpu),
-                          ret, exit);
-            graphFound = 1;
-          }
+        }
+        if (!duplicate) {
+          NCCLCHECKGOTO(ncclTopoSearchTryGpu(system, graph, saveGraph, 0, backToNet, backToFirstRank, 0, time, NET, n,
+                                             gpu),
+                        ret, exit);
+          graphFound = 1;
         }
       }
     } else {
@@ -882,7 +882,7 @@ ncclResult_t ncclTopoSearchRecNet(struct ncclTopoSystem* system, struct ncclTopo
         }
 
         // Then try the most local GPUs
-        int localGpu = net->net.localGpu;
+        int localGpu = net->net.localGpus[round % net->net.localGpuCount];
         if (localGpu != -1) {
           NCCLCHECKGOTO(ncclTopoSearchTryGpu(system, graph, saveGraph, 0, backToNet, backToFirstRank, 0, time, NET, n,
                                              localGpu),
@@ -1086,9 +1086,9 @@ ncclResult_t ncclTopoGetGraphFromXmlSub(struct ncclXmlNode* xmlGraph, struct ncc
   NCCLCHECK(xmlGetAttr(xmlGraph, "latencyinter", &str));
   if (!str) INFO(NCCL_GRAPH, "latencyinter not found in graph, using 0.0");
   graph->latencyInter = str ? strtof(str, NULL) : 0.0;
-  NCCLCHECK(xmlGetAttr(xmlGraph, "typeintra", &str));
+  NCCLCHECK(xmlGetAttrStr(xmlGraph, "typeintra", &str));
   NCCLCHECK(kvConvertToInt(str, &graph->typeIntra, kvDictLinkType));
-  NCCLCHECK(xmlGetAttr(xmlGraph, "typeinter", &str));
+  NCCLCHECK(xmlGetAttrStr(xmlGraph, "typeinter", &str));
   NCCLCHECK(kvConvertToInt(str, &graph->typeInter, kvDictLinkType));
   NCCLCHECK(xmlGetAttrInt(xmlGraph, "samechannels", &graph->sameChannels));
   for (int s = 0; s < xmlGraph->nSubs; s++) {
@@ -1209,8 +1209,9 @@ float sm100SpeedArrayInter[] = {96.0, 90.1, 86.0, 80.0, 48.0, 45.1, 42.0, 40.0, 
 #define NSPEEDSINTER_SM100 (sizeof(sm100SpeedArrayInter) / sizeof(float))
 
 // clang-format off
-float rubinSpeedArrayIntra[] = {/*4x*/280.8, /*6x*/187.2, /*8x*/140.4, /*12x*/93.6, /*16x*/70.2,
-                                /*24x*/46.8,  /*32x*/35.1, /*48x*/23.4,  /*64x=*/17.55};
+float rubinSpeedArrayIntra[] = {/*4x*/280.8, /*5x*/224.6, /*6x*/187.2, /*8x*/140.4, /*9x*/124.8, /*12x*/93.6,
+				/*13x*/86.4, /*16x*/70.2, /*16x*/66.0, /*24x*/46.8, /*25x*/44.9, /*32x*/35.1,
+				/*33x*/34.0, /*48x*/23.4, /*49x*/22.9, /*64x*/17.55, /*65x*/17.2};
 float rubinSpeedArrayInter[] = {
   /*4x*/ 280.8,    /*6x*/ 187.2,  /*8x*/ 140.4,  96.0,          /*12x*/ 93.6,
   /*15x*/ 74.6,    /*16x*/ 70.2,  48.0,         /*24x*/ 46.8,
@@ -1372,9 +1373,10 @@ search:
   if (pass == 1) {
     // First pass, we don't have a solution yet ; try other options
 
-    // Try having different channels (except when going through AMD CPUs)
-    if (tmpGraph->sameChannels == 1 && !(cpuArch == NCCL_TOPO_CPU_ARCH_X86 && cpuVendor == NCCL_TOPO_CPU_VENDOR_AMD &&
-                                         tmpGraph->typeIntra == PATH_SYS)) {
+    // Different channels can be slow through AMD CPUs without Relaxed Ordering. Allow an explicit override.
+    if (tmpGraph->sameChannels == 1 && (ncclParamGraphAssumeRo() == 1 ||
+                                        !(cpuArch == NCCL_TOPO_CPU_ARCH_X86 && cpuVendor == NCCL_TOPO_CPU_VENDOR_AMD &&
+                                          tmpGraph->typeIntra == PATH_SYS))) {
       tmpGraph->sameChannels = 0;
       goto search;
     }
@@ -1590,7 +1592,7 @@ ncclResult_t ncclTopoGetNetDev(struct ncclComm* comm, int rank, struct ncclTopoG
     NCCLCHECK(ncclTopoIdToNetDev(comm->topo, netId, &netDev));
     if (dev) *dev = netDev;
     if (id) *id = netId;
-    NCCLCHECK(ncclTopoGetIntermediateRank(comm->topo, rank, netId, proxyRank));
+    NCCLCHECK(ncclTopoGetIntermediateRank(comm->topo, rank, peerRank, netId, proxyRank));
   } else if (peerRank == -1) {
     return ncclInternalError;
   } else {
@@ -1601,9 +1603,8 @@ ncclResult_t ncclTopoGetNetDev(struct ncclComm* comm, int rank, struct ncclTopoG
     *proxyRank = rank;
 
     int pxnLevel = ncclPxnDisable(comm) == 1 ? 0 : ncclParamP2pPxnLevel();
-    // See whether we can use the remote rank preferred device.
+    // Try the local NIC matching the peer's GPU device number
     if (ncclParamCrossNic() == 0 || (pxnLevel != 0)) {
-      // Find local NIC number close to local nvmlDev
       int nvmlDev = comm->peerInfo[peerRank].nvmlDev;
       int localRank;
       if (ncclTopoDevToRank(comm->topo, comm->topo->systemId, nvmlDev, /*warn=*/false, &localRank) != ncclSuccess) {
@@ -1625,21 +1626,21 @@ ncclResult_t ncclTopoGetNetDev(struct ncclComm* comm, int rank, struct ncclTopoG
         if (gpu->paths[NET][n].type <= PATH_PXN) {
           if (dev) *dev = netDev;
           if (id) *id = netId;
-          NCCLCHECK(ncclTopoGetIntermediateRank(comm->topo, rank, netId, proxyRank));
+          NCCLCHECK(ncclTopoGetIntermediateRank(comm->topo, rank, peerRank, netId, proxyRank));
         }
       } else if (pxnLevel == 2) {
-        // Check which local GPU corresponds to that NIC and see if we can use PXN.
+        // Select a nearby GPU by destination rank and see if we can use PXN for aggregation.
         int n, g1, g2;
         NCCLCHECK(ncclTopoIdToIndex(comm->topo, NET, netId, &n));
         NCCLCHECK(ncclTopoRankToIndex(comm->topo, rank, &g1, /*showWarn=*/true));
-        NCCLCHECK(ncclTopoGetLocalGpu(comm->topo, netId, &g2));
+        NCCLCHECK(ncclTopoGetPxnGpu(comm->topo, g1, n, peerRank, &g2));
         if (g2 != -1) {
           struct ncclTopoNode* peerGpu = comm->topo->nodes[GPU].nodes + g2;
           int pxnType = ncclParamPxnC2c() ? PATH_P2C : PATH_PXB;
+          // Check GDR read eligibility before selecting a PXN send relay.
           enum ncclTopoGdrMode gdrMode;
-          NCCLCHECK(ncclTopoCheckGdr(comm->topo, peerGpu->gpu.rank, netId, 0, &gdrMode));
-          if (peerGpu->paths[GPU][g1].type <= PATH_NVL && peerGpu->paths[NET][n].type <= pxnType &&
-              (gdrMode != ncclTopoGdrModeDisable)) {
+          NCCLCHECK(ncclTopoCheckGdr(comm->topo, peerGpu->gpu.rank, netId, /*send/read=*/1, &gdrMode));
+          if (peerGpu->paths[NET][n].type <= pxnType && (gdrMode != ncclTopoGdrModeDisable)) {
             *proxyRank = peerGpu->gpu.rank;
             if (dev) *dev = netDev;
             if (id) *id = netId;

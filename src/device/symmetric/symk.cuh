@@ -104,13 +104,16 @@ struct ncclSymkArgsHandler : ncclSymkWorkArgsHandler {
   ncclGinSyncHandle const& ginSyncHandle;
   ncclDevResourceHandle rsGinAccumBuf;
   uint32_t rsGinAccumBytesPerBlock;
+  uint32_t a2aGinChunkBytes;
+  uint32_t a2aPeersPerIssue;
 
   __device__ ncclSymkArgsHandler(ncclSymkDevWorkArgs const* args)
     : ncclSymkWorkArgsHandler(args->kcomm.devComm, ncclSymkGetWorkRange(args),
                               ncclSymkGetWorks(args, args->nMaxChannels)),
       lsaLLA2A(args->kcomm.lsaLLA2A), ginOutbox(args->kcomm.ginOutbox), ginInboxRail(args->kcomm.ginInboxRail),
       alltoAllLLScratch(args->kcomm.alltoAllLLScratch), ginSyncHandle(args->kcomm.ginSyncHandle),
-      rsGinAccumBuf(args->kcomm.rsGinAccumBuf), rsGinAccumBytesPerBlock(args->kcomm.rsGinAccumBytesPerBlock) {}
+      rsGinAccumBuf(args->kcomm.rsGinAccumBuf), rsGinAccumBytesPerBlock(args->kcomm.rsGinAccumBytesPerBlock),
+      a2aGinChunkBytes(args->kcomm.a2aGinChunkBytes), a2aPeersPerIssue(args->kcomm.a2aPeersPerIssue) {}
 };
 } // namespace
 
@@ -263,8 +266,7 @@ static __device__ void bcastMultimem(ncclSymkArgsHandler& handler, int tn, int t
 
     // Ranks use offset multipliers 0 1 3 2 4 5 7 6 etc. This ensures proper address distribution even if
     // each rank has only 64MiB to process.
-    uint32_t startOffsetMultiplier = rank ^ ((rank >> 1) & 1);
-    size_t startBytes = nMainBytes > 0 ? (size_t)startOffsetMultiplier * ncclSymkMcPerRankOffsetBytes % nMainBytes : 0;
+    size_t startBytes = ncclSymkMcStartOffset(rank, nMainBytes);
     uintptr_t wrapAt = cursorAfter + (t % WARP_SIZE) * BytePerPack;
     uintptr_t cursor = nPreBytes + uintptr_t(startBytes / BytePerChunk) * BytePerChunk;
     cursor += (t / WARP_SIZE) * UnrollPacks * WARP_SIZE * BytePerPack;

@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 #
-# This code was automatically generated with version 2.32.7. Do not modify it directly.
+# This code was automatically generated with version 2.33.0. Do not modify it directly.
 
 
 ###############################################################################
@@ -107,6 +107,10 @@ ctypedef enum ncclGinConnectionType_t "ncclGinConnectionType_t":
     NCCL_GIN_CONNECTION_CUSTOM_STRIDE "NCCL_GIN_CONNECTION_CUSTOM_STRIDE"
     NCCL_GIN_CONNECTION_CUSTOM_ARRAY "NCCL_GIN_CONNECTION_CUSTOM_ARRAY"
 
+ctypedef enum ncclGinSpecialization_t "ncclGinSpecialization_t":
+    NCCL_GIN_SPECIALIZATION_NONE "NCCL_GIN_SPECIALIZATION_NONE" = 0
+    NCCL_GIN_SPECIALIZATION_FAST_SUBMISSION "NCCL_GIN_SPECIALIZATION_FAST_SUBMISSION" = 1
+
 ctypedef enum ncclGinType_t "ncclGinType_t":
     NCCL_GIN_TYPE_NONE "NCCL_GIN_TYPE_NONE" = 0
     NCCL_GIN_TYPE_PROXY "NCCL_GIN_TYPE_PROXY" = 2
@@ -160,6 +164,8 @@ ctypedef void* ncclWindow_t 'ncclWindow_t'
 ctypedef void* ncclParamHandle_t 'ncclParamHandle_t'
 
 ctypedef void* ncclDevCommWindowTable_t 'ncclDevCommWindowTable_t'
+
+ctypedef void* ncclRmaDevHandle_t 'ncclRmaDevHandle_t'
 
 ctypedef struct ncclUniqueId 'ncclUniqueId':
     char internal[128]
@@ -228,6 +234,13 @@ ctypedef struct ncclResourceWindow_vidmem_t 'ncclResourceWindow_vidmem_t':
 ctypedef struct ncclMultimemHandle_t 'ncclMultimemHandle_t':
     void* mcBasePtr
 
+ctypedef struct ncclDevErrorSlot 'ncclDevErrorSlot':
+    uint64_t seq
+    int32_t ret
+    uint32_t block
+    uint32_t thread
+    char text[(1024 - 20)]
+
 ctypedef struct ncclTeam_t 'ncclTeam_t':
     int nRanks
     int rank
@@ -265,6 +278,11 @@ cdef struct ncclConfigExt:
     nccl_bindings_nccl__anon_pod0 key
     nccl_bindings_nccl__anon_pod1 val
 ctypedef ncclConfigExt ncclConfigExt_t
+
+ctypedef struct ncclDevErrorQueue 'ncclDevErrorQueue':
+    ncclDevErrorSlot slots[64]
+    uint64_t consumed
+    uint64_t dropped
 
 cdef struct ncclTeamRequirements:
     ncclTeamRequirements* next
@@ -315,6 +333,44 @@ ctypedef struct ncclCollConfig_t 'ncclCollConfig_t':
     uint64_t userProfilerTag
     cudaEvent_t launchCompletionEvent
 
+ctypedef struct ncclDevAsyncError 'ncclDevAsyncError':
+    ncclDevErrorQueue* queue
+    uint64_t counter
+    uint32_t blockOnFull
+
+ctypedef struct ncclDevCommRequirements_t 'ncclDevCommRequirements_t':
+    size_t size
+    unsigned int magic
+    unsigned int version
+    ncclDevResourceRequirements_t* resourceRequirementsList
+    ncclTeamRequirements_t* teamRequirementsList
+    _cyb_bool lsaMultimem
+    int barrierCount
+    int lsaBarrierCount
+    int railGinBarrierCount
+    int lsaLLA2ABlockCount
+    int lsaLLA2ASlotCount
+    _cyb_bool ginForceEnable
+    int ginContextCount
+    int ginSignalCount
+    int ginCounterCount
+    ncclGinConnectionType_t ginConnectionType
+    _cyb_bool ginExclusiveContexts
+    int ginQueueDepth
+    int ginTrafficClass
+    int worldGinBarrierCount
+    _cyb_bool ginStrongSignalsRequired
+    _cyb_bool ginVaSignalsRequired
+    int ginCustomStride
+    ncclGinType_t ginType
+    _cyb_bool useRuntimeVersion
+    int cftCaps
+    int cftBarrierCount
+    int* ginCustomArray
+    int ginCustomArrayCount
+    ncclGinSpecialization_t ginSpecializations
+    _cyb_bool ginSmallSignalsRequired
+
 ctypedef struct ncclDevComm_t 'ncclDevComm_t':
     unsigned int magic
     unsigned int version
@@ -356,37 +412,7 @@ ctypedef struct ncclDevComm_t 'ncclDevComm_t':
     ncclCftLeId mcLeId
     ncclCftBarrierHandle_t cftBarrier
     ncclCftBarrierHandle_t cftMultimemBarrier
-
-ctypedef struct ncclDevCommRequirements_t 'ncclDevCommRequirements_t':
-    size_t size
-    unsigned int magic
-    unsigned int version
-    ncclDevResourceRequirements_t* resourceRequirementsList
-    ncclTeamRequirements_t* teamRequirementsList
-    _cyb_bool lsaMultimem
-    int barrierCount
-    int lsaBarrierCount
-    int railGinBarrierCount
-    int lsaLLA2ABlockCount
-    int lsaLLA2ASlotCount
-    _cyb_bool ginForceEnable
-    int ginContextCount
-    int ginSignalCount
-    int ginCounterCount
-    ncclGinConnectionType_t ginConnectionType
-    _cyb_bool ginExclusiveContexts
-    int ginQueueDepth
-    int ginTrafficClass
-    int worldGinBarrierCount
-    _cyb_bool ginStrongSignalsRequired
-    _cyb_bool ginVaSignalsRequired
-    int ginCustomStride
-    ncclGinType_t ginType
-    _cyb_bool useRuntimeVersion
-    int cftCaps
-    int cftBarrierCount
-    int* ginCustomArray
-    int ginCustomArrayCount
+    ncclDevAsyncError* asyncError
 
 
 ###############################################################################
@@ -468,6 +494,7 @@ cdef void ncclParamDumpAll() except* nogil
 cdef ncclResult_t ncclCommQueryProperties(ncclComm_t comm, ncclCommProperties_t* props) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil
 cdef ncclResult_t ncclDevCommCreate(ncclComm_t comm, const ncclDevCommRequirements_t* reqs, ncclDevComm_t* outDevComm) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil
 cdef ncclResult_t ncclDevCommDestroy(ncclComm_t comm, const ncclDevComm_t* devComm) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil
+cdef ncclResult_t ncclCommGetRmaDevHandle(ncclComm_t comm, ncclRmaDevHandle_t* outHandle) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil
 cdef ncclResult_t ncclGetLsaMultimemDevicePointer(ncclWindow_t window, size_t offset, void** outPtr) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil
 cdef ncclResult_t ncclGetMultimemDevicePointer(ncclWindow_t window, size_t offset, ncclMultimemHandle_t multimem, void** outPtr) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil
 cdef ncclResult_t ncclGetLsaDevicePointer(ncclWindow_t window, size_t offset, int lsaRank, void** outPtr) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil

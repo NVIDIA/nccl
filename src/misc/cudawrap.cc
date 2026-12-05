@@ -71,7 +71,9 @@ enum ncclCuMemHostState {
   ncclCuMemHostDisabled = 1,
   ncclCuMemHostEnabled = 2
 };
-static int ncclCuMemHostProbeCache[NCCL_MAX_LOCAL_RANKS] = {};
+// This cache is indexed by CUDA device ordinal, not by NCCL local rank.
+static constexpr int ncclCuMemHostProbeCacheSize = 144;
+static int ncclCuMemHostProbeCache[ncclCuMemHostProbeCacheSize] = {};
 #endif
 
 // Return whether the CUDA version and NCCL_CUMEM_HOST_ENABLE policy allow
@@ -99,7 +101,7 @@ bool ncclCuMemHostEnable() {
 #else
   int cudaDev;
   if (!CUDASUCCESS(cudaGetDevice(&cudaDev))) return false;
-  if (cudaDev < 0 || cudaDev >= NCCL_MAX_LOCAL_RANKS) return false;
+  if (cudaDev < 0 || cudaDev >= ncclCuMemHostProbeCacheSize) return false;
   int state = COMPILER_ATOMIC_LOAD(&ncclCuMemHostProbeCache[cudaDev], std::memory_order_relaxed);
   if (state != ncclCuMemHostUninitialized) return state == ncclCuMemHostEnabled;
   // ret is only used by CHECKGOTO and is not returned.
@@ -182,6 +184,7 @@ DECLARE_CUDA_PFN(cuMemImportFromShareableHandle, 10020);
 DECLARE_CUDA_PFN(cuMemMap, 10020);
 DECLARE_CUDA_PFN(cuMemRelease, 10020);
 DECLARE_CUDA_PFN(cuMemRetainAllocationHandle, 11000);
+DECLARE_CUDA_PFN(cuMemGetAccess, 10020);
 DECLARE_CUDA_PFN(cuMemSetAccess, 10020);
 DECLARE_CUDA_PFN(cuMemUnmap, 10020);
 DECLARE_CUDA_PFN(cuMemGetAllocationPropertiesFromHandle, 10020);
@@ -308,6 +311,7 @@ static ncclResult_t cudaPfnFuncLoader(void) {
   LOAD_SYM(cuMemMap, 10020, 1);
   LOAD_SYM(cuMemRelease, 10020, 1);
   LOAD_SYM(cuMemRetainAllocationHandle, 11000, 1);
+  LOAD_SYM(cuMemGetAccess, 10020, 1);
   LOAD_SYM(cuMemSetAccess, 10020, 1);
   LOAD_SYM(cuMemUnmap, 10020, 1);
   LOAD_SYM(cuMemGetAllocationPropertiesFromHandle, 10020, 1);

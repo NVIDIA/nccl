@@ -11,10 +11,10 @@
 // preference (two signals per barrier on signal-efficient backends such as EFA_GDA) instead of by the team size.
 struct ncclDevCommCompat ncclDevCommCompat_v23204 = {
   NCCL_VERSION(2, 32, 4), // minVersion
-  NCCL_VERSION_CODE,      // maxVersion
+  NCCL_VERSION(2, 32, 7), // maxVersion
   nullptr,           // commPropertiesFilter
   nullptr,           // devCommRequirementsFilter
-  nullptr,           // devCommCopyNewToOld
-  nullptr,           // devCommCopyOldToNew
+  ncclDevCommCopyNewToOld_v23100, // devCommCopyNewToOld
+  ncclDevCommCopyOldToNew_v23100, // devCommCopyOldToNew
   ncclDevCommGinSignalsPerBarrier_v23204, // ginSignalsPerBarrier
 };

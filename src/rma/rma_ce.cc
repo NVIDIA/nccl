@@ -41,11 +41,11 @@ ncclResult_t ncclRmaCeInit(struct ncclComm* comm) {
     ceCtx->comm = comm;
 
     // Allocate and register symmetric memory for signals
-    size_t signalsBufSize = 3 * signalSlots * sizeof(uint64_t);
+    size_t signalsBufSize = 6 * signalSlots * sizeof(uint64_t);
     ncclWindow_vidmem* signalsWinDev;
     ncclWindow_vidmem* signalsWinDevHost;
 
-    NCCLCHECKGOTO(ncclCudaCalloc(&signalsDevBase, 3 * signalSlots, comm->memManager), ret, fail);
+    NCCLCHECKGOTO(ncclCudaCalloc(&signalsDevBase, 6 * signalSlots, comm->memManager), ret, fail);
     NCCLCHECKGOTO(ncclDevrWindowRegisterInGroup(comm, signalsDevBase, signalsBufSize, NCCL_WIN_COLL_SYMMETRIC,
                                                 &signalsWinDev),
                   ret, fail);
@@ -56,14 +56,21 @@ ncclResult_t ncclRmaCeInit(struct ncclComm* comm) {
     ceCtx->signalsDev = signalsDevBase;
     ceCtx->graphSignalsDev = signalsDevBase + signalSlots;
     ceCtx->graphAckDev = signalsDevBase + 2 * signalSlots;
+    ceCtx->kernelSignalsDev = signalsDevBase + 3 * signalSlots;
+    ceCtx->kernelGraphSignalsDev = signalsDevBase + 4 * signalSlots;
+    ceCtx->kernelGraphAckDev = signalsDevBase + 5 * signalSlots;
     signalsDevBase = nullptr;
     ceCtx->signalOffset = 0;
     ceCtx->graphSignalOffset = signalSlots * sizeof(uint64_t);
     ceCtx->graphAckOffset = 2 * signalSlots * sizeof(uint64_t);
+    ceCtx->kernelSignalsOffset = 3 * signalSlots * sizeof(uint64_t);
+    ceCtx->kernelGraphSignalsOffset = 4 * signalSlots * sizeof(uint64_t);
+    ceCtx->kernelGraphAckOffset = 5 * signalSlots * sizeof(uint64_t);
 
     // Initialize ack flags to 1
     for (size_t r = 0; r < signalSlots; r++) ackInitHost[r] = 1;
     NCCLCHECKGOTO(ncclCudaMemcpy(ceCtx->graphAckDev, ackInitHost, signalSlots), ret, fail);
+    NCCLCHECKGOTO(ncclCudaMemcpy(ceCtx->kernelGraphAckDev, ackInitHost, signalSlots), ret, fail);
 
     // Allocate device-resident constants for graph-safe D2D signal/ack writes
     NCCLCHECKGOTO(ncclCudaCalloc(&ceCtx->signalConstDev, 2, comm->memManager), ret, fail);
@@ -74,13 +81,14 @@ ncclResult_t ncclRmaCeInit(struct ncclComm* comm) {
       NCCLCHECKGOTO(ncclCudaMemcpy(ceCtx->signalConstDev, zeroone, 2), ret, fail);
     }
 
-    // Allocate host buffer to track expected non-graph signal values
+    // Track incoming non-graph wait targets.
     NCCLCHECKGOTO(ncclCalloc(&ceCtx->signalsHost, signalSlots), ret, fail);
 
-    // Allocate host per-(sigIdx, rank) sequence counters.
-    NCCLCHECKGOTO(ncclCalloc(&ceCtx->signalOpSeqs, signalSlots), ret, fail);
+    // Track outgoing non-graph sequences independently for each consumer mode.
+    NCCLCHECKGOTO(ncclCalloc(&ceCtx->signalOpSeqsHost, signalSlots), ret, fail);
+    NCCLCHECKGOTO(ncclCalloc(&ceCtx->kernelSignalOpSeqsHost, signalSlots), ret, fail);
     // Allocate device staging slots for non-graph signal values, with capacity comm->nRanks.
-    NCCLCHECKGOTO(ncclCudaCalloc(&ceCtx->signalOpSeqsDev, comm->nRanks, comm->memManager), ret, fail);
+    NCCLCHECKGOTO(ncclCudaCalloc(&ceCtx->signalSeqStagingDev, comm->nRanks, comm->memManager), ret, fail);
   }
 
   INFO(NCCL_INIT, "Rank %d: finished init RMA CE contexts, numRmaCeCtxs %d", comm->rank, comm->config.numRmaCtx);
@@ -92,6 +100,8 @@ ncclResult_t ncclRmaCeInit(struct ncclComm* comm) {
   CUDACHECKGOTO(cudaEventCreateWithFlags(&comm->rmaState.rmaCeState.ceEvent, cudaEventDisableTiming), ret, fail);
 
   comm->rmaState.rmaCeState.initialized = true;
+
+  NCCLCHECKGOTO(ncclRmaDevStatePublish(comm), ret, fail);
 
 exit:
   free(ackInitHost);
@@ -124,11 +134,13 @@ ncclResult_t ncclRmaCeFinalize(struct ncclComm* comm) {
   for (int i = 0; i < comm->rmaState.rmaCeState.rmaCeCtxCount; i++) {
     struct ncclRmaCeCtx* ceCtx = (struct ncclRmaCeCtx*)comm->rmaState.rmaCeState.rmaCeCtxs[i];
 
-    // Free per-rank operation sequence counters
-    if (ceCtx->signalOpSeqs) free(ceCtx->signalOpSeqs);
-    if (ceCtx->signalOpSeqsDev) NCCLCHECKGOTO(ncclCudaFree(ceCtx->signalOpSeqsDev, comm->memManager), ret, fail);
+    // Free outgoing signal sequence counters and their device staging buffer.
+    if (ceCtx->signalOpSeqsHost) free(ceCtx->signalOpSeqsHost);
+    if (ceCtx->kernelSignalOpSeqsHost) free(ceCtx->kernelSignalOpSeqsHost);
+    if (ceCtx->signalSeqStagingDev)
+      NCCLCHECKGOTO(ncclCudaFree(ceCtx->signalSeqStagingDev, comm->memManager), ret, fail);
 
-    // Free host signals buffer
+    // Free incoming signal wait targets.
     if (ceCtx->signalsHost) free(ceCtx->signalsHost);
 
     // Free device-resident constants
@@ -161,6 +173,8 @@ fail:
 static ncclResult_t ncclRmaCePutLaunchPersist(struct ncclComm* comm, struct ncclKernelPlan* plan, cudaStream_t stream) {
   ncclResult_t ret = ncclSuccess;
   int nRmaTasksCe = plan->rmaArgs->nRmaTasksCe;
+  // Select the signal consumer; the put is still host-initiated.
+  bool kernelSignal = plan->rmaArgs->signalMode == NCCL_SIGNAL_DEVICE;
 
   int lsaSize = comm->devrState.lsaTeamSize;
   int lsaSelf = comm->devrState.lsaTeamSelf;
@@ -187,7 +201,8 @@ static ncclResult_t ncclRmaCePutLaunchPersist(struct ncclComm* comm, struct nccl
     // Ack handshake is only required for put with signals.
     if (task->signalMode != NCCL_SIGNAL_NONE) {
       size_t ackSlot = ncclRmaSignalSlot(lsaSize, task->signalIdx, peerLsaRank);
-      CUdeviceptr ackAddr = (CUdeviceptr)&ceCtx->graphAckDev[ackSlot];
+      uint64_t* graphAckDev = kernelSignal ? ceCtx->kernelGraphAckDev : ceCtx->graphAckDev;
+      CUdeviceptr ackAddr = (CUdeviceptr)&graphAckDev[ackSlot];
       CUstreamBatchMemOpParams ackOps[2] = {};
       ackOps[0].waitValue.operation = CU_STREAM_MEM_OP_WAIT_VALUE_64;
       ackOps[0].waitValue.address = ackAddr;
@@ -219,11 +234,12 @@ static ncclResult_t ncclRmaCePutLaunchPersist(struct ncclComm* comm, struct nccl
       dataParams.numOps++;
     }
 
-    // Graph: write signal=1 to peer's graphSignalsDev (separate from non-graph signals)
+    // Graph: raise the host- or kernel-consumed flag, separate from sequence signals.
     if (task->signalMode != NCCL_SIGNAL_NONE) {
       size_t signalOffset = ncclRmaSignalOffset(lsaSize, task->signalIdx, lsaSelf);
+      size_t graphSignalOffset = kernelSignal ? ceCtx->kernelGraphSignalsOffset : ceCtx->graphSignalOffset;
       void* peerGraphSignal;
-      NCCLCHECKGOTO(ncclDevrGetLsaRankPtr(comm, ceCtx->signalsWin, ceCtx->graphSignalOffset + signalOffset, peerLsaRank,
+      NCCLCHECKGOTO(ncclDevrGetLsaRankPtr(comm, ceCtx->signalsWin, graphSignalOffset + signalOffset, peerLsaRank,
                                           &peerGraphSignal),
                     ret, fail);
       signalParams.srcs[signalParams.numOps] = ceCtx->signalConstOneDev;
@@ -251,6 +267,8 @@ static ncclResult_t ncclRmaCePutLaunchNonPersist(struct ncclComm* comm, struct n
                                                  cudaStream_t stream) {
   ncclResult_t ret = ncclSuccess;
   int nRmaTasksCe = plan->rmaArgs->nRmaTasksCe;
+  // Select the signal consumer; the put is still host-initiated.
+  bool kernelSignal = plan->rmaArgs->signalMode == NCCL_SIGNAL_DEVICE;
 
   int lsaSize = comm->devrState.lsaTeamSize;
   int lsaSelf = comm->devrState.lsaTeamSelf;
@@ -350,7 +368,7 @@ static ncclResult_t ncclRmaCePutLaunchNonPersist(struct ncclComm* comm, struct n
         dataParams.numOps++;
       }
 
-      // Non-graph: write incrementing sequence to peer's signalsDev.
+      // Non-graph: write an incrementing sequence to the selected signal table.
       // Each batch has at most one task per peer, so each signal batch has at
       // most one write to a given peer signal slot.
       if (currentTask->signalMode != NCCL_SIGNAL_NONE) {
@@ -363,18 +381,20 @@ static ncclResult_t ncclRmaCePutLaunchNonPersist(struct ncclComm* comm, struct n
         }
         size_t signalOffset = ncclRmaSignalOffset(lsaSize, currentTask->signalIdx, lsaSelf);
         size_t signalSlot = ncclRmaSignalSlot(lsaSize, currentTask->signalIdx, peerLsaRank);
+        size_t signalBaseOffset = kernelSignal ? ceCtx->kernelSignalsOffset : ceCtx->signalOffset;
+        uint64_t* signalOpSeqsHost = kernelSignal ? ceCtx->kernelSignalOpSeqsHost : ceCtx->signalOpSeqsHost;
         void* peerSignal;
-        NCCLCHECKGOTO(ncclDevrGetLsaRankPtr(comm, ceCtx->signalsWin, ceCtx->signalOffset + signalOffset, peerLsaRank,
+        NCCLCHECKGOTO(ncclDevrGetLsaRankPtr(comm, ceCtx->signalsWin, signalBaseOffset + signalOffset, peerLsaRank,
                                             &peerSignal),
                       ret, fail);
-        ceCtx->signalOpSeqs[signalSlot]++;
+        signalOpSeqsHost[signalSlot]++;
 
         seqStageOps[nSeqStageOps].writeValue.operation = CU_STREAM_MEM_OP_WRITE_VALUE_64;
-        seqStageOps[nSeqStageOps].writeValue.address = (CUdeviceptr)&ceCtx->signalOpSeqsDev[nSeqStageOps];
-        seqStageOps[nSeqStageOps].writeValue.value64 = ceCtx->signalOpSeqs[signalSlot];
+        seqStageOps[nSeqStageOps].writeValue.address = (CUdeviceptr)&ceCtx->signalSeqStagingDev[nSeqStageOps];
+        seqStageOps[nSeqStageOps].writeValue.value64 = signalOpSeqsHost[signalSlot];
         seqStageOps[nSeqStageOps].writeValue.flags = CU_STREAM_WRITE_VALUE_DEFAULT;
 
-        signalParams.srcs[signalParams.numOps] = &ceCtx->signalOpSeqsDev[nSeqStageOps];
+        signalParams.srcs[signalParams.numOps] = &ceCtx->signalSeqStagingDev[nSeqStageOps];
         signalParams.dsts[signalParams.numOps] = peerSignal;
         signalParams.sizes[signalParams.numOps] = sizeof(uint64_t);
         signalParams.numOps++;
@@ -468,7 +488,7 @@ ncclResult_t ncclRmaCeWaitLaunch(struct ncclComm* comm, struct ncclKernelPlan* p
     goto invalid_task;
   }
 
-  if (task->signalMode == NCCL_SIGNAL) {
+  if (task->signalMode == NCCL_SIGNAL_HOST) {
     if (!persistent) {
       // Non-graph: batch one cuStreamWaitValue per peer with incrementing expected value
       NCCLCHECKGOTO(ncclCalloc(&batchParams, task->npeers), ret, fail);

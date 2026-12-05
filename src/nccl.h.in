@@ -216,8 +216,9 @@ typedef struct ncclCollConfig_v23200 {
   /* Caller-owned, rank-local CUDA event recorded at collective kernel launch completion.
    * Create it with cudaEventDisableTiming; interprocess and interop events are unsupported.
    * Every rank must provide a non-NULL event or every rank must provide NULL. Keep the event
-   * alive through all queued waits and captured-graph executions. At most one non-NULL event
-   * per communicator is supported in a group. CUDA < 12.3 records it before launch. */
+   * alive through all queued waits and captured-graph executions. Non-NULL events supplied for
+   * a communicator in a group must all use the same handle. Each kernel containing a collective
+   * with that handle records the event once. CUDA < 12.3 records it before launch. */
   cudaEvent_t launchCompletionEvent;
 } ncclCollConfig_t;
 
@@ -412,16 +413,19 @@ ncclResult_t pncclCommRegister(const ncclComm_t comm, void* buff, size_t size, v
 ncclResult_t  ncclCommDeregister(const ncclComm_t comm, void* handle);
 ncclResult_t pncclCommDeregister(const ncclComm_t comm, void* handle);
 
-/* Communicator suspend flags */
+/* Communicator suspension modes. Select one mode, not a bitwise combination. */
 #define NCCL_SUSPEND_MEM 0x01       // Suspend memory (release dynamic allocations)
+#define NCCL_SUSPEND_GPU 0x02       // Prepare for CUDA Checkpoint; retain host resources
 
 /*
  * ncclCommSuspend
  *
  * Suspend communicator operations to free resources.
- * The communicator cannot be used while suspended.
+ * The communicator cannot communicate while suspended.
  *
  * flags: NCCL_SUSPEND_MEM - Release dynamic GPU memory allocations
+ *        NCCL_SUSPEND_GPU - Prepare NCCL resources for CUDA Checkpoint while
+ *                           retaining host resources.
  */
 ncclResult_t  ncclCommSuspend(ncclComm_t comm, int flags);
 ncclResult_t pncclCommSuspend(ncclComm_t comm, int flags);
@@ -429,23 +433,32 @@ ncclResult_t pncclCommSuspend(ncclComm_t comm, int flags);
 /*
  * ncclCommResume
  *
- * Resume all previously suspended communicator resources.
+ * Resume all previously suspended communicator resources after CUDA restore,
+ * if checkpointed. GPU resume is collective over the existing communicator
+ * members and uses the retained rendezvous; no new unique ID is required.
+ * GPU resume recreates scratch and restores prior MEM offloads before
+ * requesting fresh owner exports and rebuilding released peer views.
+ * Resume restores the recorded suspension mode, with no partial resume.
+ * Wait for completion before submitting communication again.
  */
 ncclResult_t  ncclCommResume(ncclComm_t comm);
 ncclResult_t pncclCommResume(ncclComm_t comm);
 
 /* Communicator memory statistics */
 typedef enum {
-  ncclStatGpuMemSuspend      = 0,  // Allocated GPU memory that can be suspended (bytes)
+  ncclStatGpuMemSuspend      = 0,  // GPU memory eligible for MEM suspension (bytes)
   ncclStatGpuMemSuspended    = 1,   // GPU memory suspended? (0=active, 1=suspended)
-  ncclStatGpuMemPersist      = 2,  // Allocated GPU memory that cannot be suspended (bytes)
+  ncclStatGpuMemPersist      = 2,  // GPU memory retained by MEM suspension (bytes)
   ncclStatGpuMemTotal        = 3  // Total allocated GPU memory tracked by NCCL (bytes)
 } ncclCommMemStat_t;
 
 /*
  * ncclCommMemStats
  *
- * Query communicator memory statistics.
+ * Query communicator memory statistics for NCCL-owned backing. Persist reports
+ * bytes retained by the current MEM policy, including honored persistence hints
+ * and NIC registrations. GPU suspension discards scratch and leaves active owned
+ * offload backing to CUDA Checkpoint.
  *
  * stat: One of ncclCommMemStat_t values
  * value: Output pointer to receive the memory statistic value
@@ -759,6 +772,12 @@ ncclResult_t  ncclRecv(void* recvbuff, size_t count, ncclDataType_t datatype, in
     ncclComm_t comm, cudaStream_t stream);
 
 
+/* ncclPutSignal / ncclSignal flags */
+/* No flag set. */
+#define NCCL_SIGNAL_DEFAULT 0x00
+/* The matching wait is performed by the device API, not by ncclWaitSignal. */
+#define NCCL_SIGNAL_DEV_ACCESS 0x01
+
 /*
  * Put
  *
@@ -775,7 +794,7 @@ ncclResult_t  ncclRecv(void* recvbuff, size_t count, ncclDataType_t datatype, in
  *   peerWinOffset- Offset in bytes from the start of peer's registered window
  *   sigIdx       - Signal index identifier for the operation
  *   ctx          - Context identifier for the operation
- *   flags        - Reserved for future use
+ *   flags        - NCCL_SIGNAL_DEFAULT, or a bitwise OR of NCCL_SIGNAL_* flags
  *   comm         - NCCL communicator
  *   stream       - CUDA stream to enqueue the operation on
  *
@@ -799,7 +818,7 @@ ncclResult_t pncclPutSignal(const void* localbuff, size_t count, ncclDataType_t 
  *   peer         - Target rank to send signal to
  *   sigIdx       - Signal index identifier for the operation
  *   ctx          - Context identifier for the operation
- *   flags        - Reserved for future use
+ *   flags        - NCCL_SIGNAL_DEFAULT, or a bitwise OR of NCCL_SIGNAL_* flags
  *   comm         - NCCL communicator
  *   stream       - CUDA stream to enqueue the operation on
  *

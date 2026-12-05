@@ -29,6 +29,7 @@ extern getNcclNet_t getNcclNet_v9;
 extern getNcclNet_t getNcclNet_v10;
 extern getNcclNet_t getNcclNet_v11;
 extern getNcclNet_t getNcclNet_v12;
+extern getNcclNet_t getNcclNet_v13;
 extern getNcclCollNet_t getNcclCollNet_v6;
 extern getNcclCollNet_t getNcclCollNet_v7;
 extern getNcclCollNet_t getNcclCollNet_v8;
@@ -36,14 +37,15 @@ extern getNcclCollNet_t getNcclCollNet_v9;
 extern getNcclCollNet_t getNcclCollNet_v10;
 extern getNcclCollNet_t getNcclCollNet_v11;
 extern getNcclCollNet_t getNcclCollNet_v12;
+extern getNcclCollNet_t getNcclCollNet_v13;
 NCCL_PARAM(NetPluginRefCount, "NET_PLUGIN_REF_COUNT", 0);
-#define NCCL_NET_VERSION_COUNT 7
-int ncclNetVersion[NCCL_NET_VERSION_COUNT] = {12, 11, 10, 9, 8, 7, 6};
-getNcclNet_t* getNcclNet[NCCL_NET_VERSION_COUNT] = {getNcclNet_v12, getNcclNet_v11, getNcclNet_v10, getNcclNet_v9,
-                                                    getNcclNet_v8,  getNcclNet_v7,  getNcclNet_v6};
-getNcclCollNet_t* getNcclCollNet[NCCL_NET_VERSION_COUNT] = {getNcclCollNet_v12, getNcclCollNet_v11, getNcclCollNet_v10,
-                                                            getNcclCollNet_v9,  getNcclCollNet_v8,  getNcclCollNet_v7,
-                                                            getNcclCollNet_v6};
+#define NCCL_NET_VERSION_COUNT 8
+int ncclNetVersion[NCCL_NET_VERSION_COUNT] = {13, 12, 11, 10, 9, 8, 7, 6};
+getNcclNet_t* getNcclNet[NCCL_NET_VERSION_COUNT] = {getNcclNet_v13, getNcclNet_v12, getNcclNet_v11, getNcclNet_v10,
+                                                    getNcclNet_v9,  getNcclNet_v8,  getNcclNet_v7,  getNcclNet_v6};
+getNcclCollNet_t* getNcclCollNet[NCCL_NET_VERSION_COUNT] = {getNcclCollNet_v13, getNcclCollNet_v12, getNcclCollNet_v11,
+                                                            getNcclCollNet_v10, getNcclCollNet_v9,  getNcclCollNet_v8,
+                                                            getNcclCollNet_v7,  getNcclCollNet_v6};
 #endif
 
 // Count only built-in transports registered below. Windows does not build the
@@ -244,6 +246,9 @@ static ncclResult_t ncclNetPluginAssignToComm(struct ncclComm* comm, int pluginI
     comm->ncclNet = netPluginLibs[pluginIndex].ncclNet;
     comm->ncclNetVer = netPluginLibs[pluginIndex].ncclNetVer;
     comm->netPluginIndex = pluginIndex;
+    ncclNetProperties_t props;
+    NCCLCHECK(comm->ncclNet->getProperties(0, &props));
+    comm->netDeviceType = props.netDeviceType;
     netPluginLibs[pluginIndex].ncclNetPluginRefCount++;
     *isAssigned = true;
     INFO(NCCL_INIT | NCCL_NET, "Assigned NET plugin %s to comm", netPluginLibs[pluginIndex].ncclNet->name);
@@ -394,11 +399,15 @@ ncclResult_t ncclNetInitFromParent(struct ncclComm* comm, struct ncclComm* paren
   comm->netContext = parent->netContext;
   comm->collNetContext = parent->collNetContext;
   comm->ncclNet = parent->ncclNet;
+  comm->netDeviceType = parent->netDeviceType;
   comm->ncclCollNet = parent->ncclCollNet;
   comm->netPluginIndex = parent->netPluginIndex;
   comm->ncclNetVer = parent->ncclNetVer;
-  if (comm->config.netName != NCCL_CONFIG_UNDEF_PTR && strcasecmp(comm->config.netName, parent->config.netName)) {
-    WARN("Comm config netName (%s) does not match the parent (%s)", comm->config.netName, parent->config.netName);
+  // The parent's netName is NULL when it was left to NCCL's choice; compare against the network it actually uses.
+  const char* parentNetName =
+    parent->config.netName != NCCL_CONFIG_UNDEF_PTR ? parent->config.netName : parent->ncclNet->name;
+  if (comm->config.netName != NCCL_CONFIG_UNDEF_PTR && strcasecmp(comm->config.netName, parentNetName)) {
+    WARN("Comm config netName (%s) does not match the parent (%s)", comm->config.netName, parentNetName);
     ret = ncclInvalidUsage;
   }
   if (comm->config.trafficClass != NCCL_CONFIG_UNDEF_INT && comm->config.trafficClass != parent->config.trafficClass) {

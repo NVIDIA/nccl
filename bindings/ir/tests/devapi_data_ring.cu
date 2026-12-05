@@ -76,7 +76,7 @@ int main(int argc, char** argv) {
   initTestCaseKernel(mymodule, &kernel, "runDevice");
 
   void* args[] = {&dcomm, &hBuf};
-  CU_CHECK(cuLaunchKernel(kernel, BlockPerRank, 1, 1, 512, 1, 1, 0, stream, args, NULL));
+  CU_CHECK(cuLaunchKernel(kernel, BlockPerRank, 1, 1, 256, 1, 1, 0, stream, args, NULL));
   CU_CHECK(cuStreamSynchronize(stream));
 
   printf("[MPI Rank %d] Completed kernel\n", rank);

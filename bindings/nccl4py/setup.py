@@ -4,6 +4,7 @@
 # See LICENSE.txt for more license information
 
 import os
+import sys
 from pathlib import Path
 
 from setuptools import Extension, setup
@@ -16,9 +17,9 @@ LIBNAMES = ["nccl"]
 
 
 def _cuda_include_dir() -> str:
-    cuda_home = os.environ.get("CUDA_HOME")
+    cuda_home = os.environ.get("CUDA_HOME") or os.environ.get("CUDA_PATH")
     if not cuda_home:
-        raise PlatformError("CUDA_HOME is not set")
+        raise PlatformError("CUDA_HOME or CUDA_PATH is not set")
 
     cuda_include = Path(cuda_home) / "include"
     if not cuda_include.is_dir():
@@ -39,12 +40,18 @@ class BuildExt(build_ext):
 
 
 def _ext(module: str, source: str) -> Extension:
+    if sys.platform == "win32":
+        extra_compile_args = ["/std:c++14"]
+        libraries = []
+    else:
+        extra_compile_args = ["-std=c++14"]
+        libraries = ["dl"]
     return Extension(
         module,
         sources=[source],
         language="c++",
-        extra_compile_args=["-std=c++14"],
-        libraries=["dl"],
+        extra_compile_args=extra_compile_args,
+        libraries=libraries,
     )
 
 
@@ -54,14 +61,15 @@ def libname_extensions(libname: str) -> list[Extension]:
     For libname="nccl":
         nccl.bindings.nccl              <- nccl/bindings/nccl.pyx
         nccl.bindings.cynccl            <- nccl/bindings/cynccl.pyx
-        nccl.bindings._internal.nccl    <- nccl/bindings/_internal/nccl_linux.pyx
+        nccl.bindings._internal.nccl    <- nccl/bindings/_internal/nccl_{linux,windows}.pyx
     """
+    platform_suffix = "windows" if sys.platform == "win32" else "linux"
     return [
         _ext(f"{PACKAGE}.{libname}", os.path.join(*PACKAGE.split("."), f"{libname}.pyx")),
         _ext(f"{PACKAGE}.cy{libname}", os.path.join(*PACKAGE.split("."), f"cy{libname}.pyx")),
         _ext(
             f"{PACKAGE}._internal.{libname}",
-            os.path.join(*PACKAGE.split("."), "_internal", f"{libname}_linux.pyx"),
+            os.path.join(*PACKAGE.split("."), "_internal", f"{libname}_{platform_suffix}.pyx"),
         ),
     ]
 

@@ -19,6 +19,10 @@ static_assert(sizeof(ncclIrBarrierSession) == sizeof(ncclBarrierSession<ncclCoop
               "ncclIrBarrierSession size must match ncclBarrierSession<ncclCoopAny>");
 static_assert(alignof(ncclIrBarrierSession) == alignof(ncclBarrierSession<ncclCoopAny>),
               "ncclIrBarrierSession alignment must match ncclBarrierSession<ncclCoopAny>");
+static_assert(sizeof(ncclIrCftBarrierSession) == sizeof(ncclCftBarrierSession<ncclCoopAny>),
+              "ncclIrCftBarrierSession size must match ncclCftBarrierSession<ncclCoopAny>");
+static_assert(alignof(ncclIrCftBarrierSession) == alignof(ncclCftBarrierSession<ncclCoopAny>),
+              "ncclIrCftBarrierSession alignment must match ncclCftBarrierSession<ncclCoopAny>");
 
 NCCL_IR_DEVICE_INLINE void ncclIrLsaBarrierSessionInit(ncclIrLsaBarrierSession* session, ncclIrCoop const* coop,
                                                        ncclIrDevComm const* comm, ncclTeam const* team,
@@ -165,5 +169,57 @@ NCCL_IR_DEVICE_INLINE void ncclIrBarrierSessionSync(ncclIrBarrierSession* sessio
 }
 NCCL_IR_DEVICE_INLINE void ncclIrBarrierSessionDestroy(ncclIrBarrierSession* session) {
   using Session = ncclBarrierSession<ncclCoopAny>;
+  reinterpret_cast<Session*>(session)->~Session();
+}
+
+NCCL_IR_DEVICE_INLINE void ncclIrCftBarrierSessionInit(ncclIrCftBarrierSession* session, ncclIrCoop const* coop,
+                                                       ncclIrDevComm const* comm, uint32_t index, bool multimem) {
+  using Session = ncclCftBarrierSession<ncclCoopAny>;
+  auto const& coopImpl = *reinterpret_cast<ncclCoopAny const*>(coop);
+  auto const& commImpl = *reinterpret_cast<ncclDevComm const*>(comm);
+  ::new (session) Session(coopImpl, commImpl, index, multimem);
+}
+NCCL_IR_DEVICE_INLINE void ncclIrCftBarrierSessionArrive(ncclIrCftBarrierSession* session, ncclIrCoop const* coop,
+                                                         cuda::memory_order order, ncclMemProxyType producer,
+                                                         ncclMemProxyType consumer) {
+  using Session = ncclCftBarrierSession<ncclCoopAny>;
+  auto& sessionImpl = *reinterpret_cast<Session*>(session);
+  auto const& coopImpl = *reinterpret_cast<ncclCoopAny const*>(coop);
+  sessionImpl.arrive(coopImpl, order, producer, consumer);
+}
+NCCL_IR_DEVICE_INLINE void ncclIrCftBarrierSessionWait(ncclIrCftBarrierSession* session, ncclIrCoop const* coop,
+                                                       cuda::memory_order order, ncclMemProxyType producer,
+                                                       ncclMemProxyType consumer) {
+  using Session = ncclCftBarrierSession<ncclCoopAny>;
+  auto& sessionImpl = *reinterpret_cast<Session*>(session);
+  auto const& coopImpl = *reinterpret_cast<ncclCoopAny const*>(coop);
+  sessionImpl.wait(coopImpl, order, producer, consumer);
+}
+NCCL_IR_DEVICE_INLINE void ncclIrCftBarrierSessionSync(ncclIrCftBarrierSession* session, ncclIrCoop const* coop,
+                                                       cuda::memory_order order, ncclMemProxyType producer,
+                                                       ncclMemProxyType consumer) {
+  using Session = ncclCftBarrierSession<ncclCoopAny>;
+  auto& sessionImpl = *reinterpret_cast<Session*>(session);
+  auto const& coopImpl = *reinterpret_cast<ncclCoopAny const*>(coop);
+  sessionImpl.sync(coopImpl, order, producer, consumer);
+}
+NCCL_IR_DEVICE_INLINE ncclResult_t ncclIrCftBarrierSessionWaitTimeout(
+  ncclIrCftBarrierSession* session, ncclIrCoop const* coop, cuda::memory_order order, ncclMemProxyType producer,
+  ncclMemProxyType consumer, uint64_t timeoutCycles) {
+  using Session = ncclCftBarrierSession<ncclCoopAny>;
+  auto& sessionImpl = *reinterpret_cast<Session*>(session);
+  auto const& coopImpl = *reinterpret_cast<ncclCoopAny const*>(coop);
+  return sessionImpl.wait(coopImpl, order, producer, consumer, timeoutCycles);
+}
+NCCL_IR_DEVICE_INLINE ncclResult_t ncclIrCftBarrierSessionSyncTimeout(
+  ncclIrCftBarrierSession* session, ncclIrCoop const* coop, cuda::memory_order order, ncclMemProxyType producer,
+  ncclMemProxyType consumer, uint64_t timeoutCycles) {
+  using Session = ncclCftBarrierSession<ncclCoopAny>;
+  auto& sessionImpl = *reinterpret_cast<Session*>(session);
+  auto const& coopImpl = *reinterpret_cast<ncclCoopAny const*>(coop);
+  return sessionImpl.sync(coopImpl, order, producer, consumer, timeoutCycles);
+}
+NCCL_IR_DEVICE_INLINE void ncclIrCftBarrierSessionDestroy(ncclIrCftBarrierSession* session) {
+  using Session = ncclCftBarrierSession<ncclCoopAny>;
   reinterpret_cast<Session*>(session)->~Session();
 }

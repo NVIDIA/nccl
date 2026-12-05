@@ -10,6 +10,7 @@
 
 #include "nccl.h"
 #include "nccl_common.h"
+#include "nccl_device/impl/rma__types.h"
 #include "rma/rma_ce.h"
 #include "rma/rma_proxy.h"
 
@@ -20,24 +21,33 @@ struct ncclRmaArgs {
   int nRmaTasks;
   int nRmaTasksProxy;
   int nRmaTasksCe;
+  ncclSignalMode_t signalMode;
 };
+
+// Host-side bookkeeping for the device-visible RMA state. Defined in rma_dev.cc.
+struct ncclRmaDevStateHost;
 
 struct ncclRmaState {
   struct ncclRmaProxyState rmaProxyState;
   struct ncclRmaCeState rmaCeState;
+  struct ncclRmaDevStateHost* rmaDevState;
 };
 
-// Helper functions for signal slot and offset calculations
-static inline size_t ncclRmaSignalSlot(int nRanks, int sigIdx, int rank) {
-  return (size_t)sigIdx * nRanks + rank;
-}
-
-static inline size_t ncclRmaSignalOffset(int nRanks, int sigIdx, int rank) {
-  return ncclRmaSignalSlot(nRanks, sigIdx, rank) * sizeof(uint64_t);
+// Translates the public ncclPutSignal / ncclSignal flags into the signal mode
+// the task carries. Returns false on unknown bits; the caller reports them.
+static inline bool ncclRmaSignalModeFromFlags(unsigned int flags, ncclSignalMode_t* mode) {
+  if (flags & ~(unsigned int)NCCL_SIGNAL_DEV_ACCESS) return false;
+  *mode = (flags & NCCL_SIGNAL_DEV_ACCESS) ? NCCL_SIGNAL_DEVICE : NCCL_SIGNAL_HOST;
+  return true;
 }
 
 bool ncclRmaProxyEnabled(struct ncclComm* comm);
 bool ncclRmaInitialized(struct ncclComm* comm);
+
+// RMA dev handle state functions
+ncclResult_t ncclRmaDevStateCreate(struct ncclComm* comm);
+ncclResult_t ncclRmaDevStatePublish(struct ncclComm* comm);
+ncclResult_t ncclRmaDevStateDestroy(struct ncclComm* comm);
 
 // Main RMA function declarations
 ncclResult_t scheduleRmaTasksToPlan(struct ncclComm* comm, struct ncclKernelPlan* plan);

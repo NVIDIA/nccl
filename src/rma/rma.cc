@@ -13,6 +13,7 @@
 #include "param.h"
 #include "dev_runtime.h"
 #include "rma/rma.h"
+#include "progress_monitor.h"
 
 NCCL_PARAM(RMADisable, "RMA_DISABLE", 0);
 
@@ -134,6 +135,14 @@ static inline bool isRmaPutOrSignal(ncclFunc_t func) {
   return (func == ncclFuncPutSignal || func == ncclFuncSignal);
 }
 
+// Get the signal mode of the plan
+static ncclSignalMode_t rmaTaskToPlanSignalMode(const struct ncclTaskRma* task) {
+  for (const struct ncclTaskRma* t = task; t != nullptr && isRmaPutOrSignal(t->func); t = t->next) {
+    if (t->signalMode != NCCL_SIGNAL_NONE) return t->signalMode;
+  }
+  return NCCL_SIGNAL_NONE;
+}
+
 // Schedule comm->planner RMA tasks to the plan and split the RMA tasks into CE and Proxy tasks
 // Then seek opportunities to batch tasks, batching checked for consecutive operations targeting the same context
 // - ncclFuncWaitSignal does not perform further batching as the API can already batch waitSignal from multiple peers
@@ -159,8 +168,12 @@ ncclResult_t scheduleRmaTasksToPlan(struct ncclComm* comm, struct ncclKernelPlan
 
   struct ncclIntruQueue<struct ncclTaskRma, &ncclTaskRma::next>* ctxQueue = &planner->rmaTaskQueues[ctx];
 
-  // Get the first task to determine the operation category
-  struct ncclTaskRma* firstTask = ncclIntruQueueDequeue(ctxQueue);
+  // Get the first task to determine the operation category.
+  struct ncclTaskRma* firstTask = ncclIntruQueueHead(ctxQueue);
+  ncclSignalMode_t planSignalMode =
+    isRmaPutOrSignal(firstTask->func) ? rmaTaskToPlanSignalMode(firstTask) : NCCL_SIGNAL_NONE;
+  ncclIntruQueueDequeue(ctxQueue);
+  ncclProgressCounterMarkUninstrumented(comm, firstTask->func);
 
   // Initialize plan
   plan->isRma = true;
@@ -169,6 +182,7 @@ ncclResult_t scheduleRmaTasksToPlan(struct ncclComm* comm, struct ncclKernelPlan
   plan->rmaArgs->nRmaTasks = 0;
   plan->rmaArgs->nRmaTasksProxy = 0;
   plan->rmaArgs->nRmaTasksCe = 0;
+  plan->rmaArgs->signalMode = planSignalMode;
 
   // WaitSignal tasks
   if (firstTask->func == ncclFuncWaitSignal) {
@@ -281,6 +295,10 @@ ncclResult_t scheduleRmaTasksToPlan(struct ncclComm* comm, struct ncclKernelPlan
       while (!ncclIntruQueueEmpty(q)) {
         struct ncclTaskRma* task = ncclIntruQueueHead(q);
         if (!isRmaPutOrSignal(task->func)) break;        // stop at WaitSignal
+        // A plan carries one signal mode, so its launcher needs no per-task
+        // branch; a run of chunks stays with the signal it belongs to.
+        if (rmaTaskToPlanSignalMode(task) != planSignalMode) break;
+        ncclProgressCounterMarkUninstrumented(comm, task->func);
         ncclIntruQueueDequeue(q);
         if (isLsaAccessible(comm, task->peer)) {
           ncclIntruQueueEnqueue(&plan->rmaTaskQueueCe, task);

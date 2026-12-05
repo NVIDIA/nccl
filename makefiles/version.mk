@@ -7,7 +7,7 @@
 
 ##### version
 NCCL_MAJOR   := 2
-NCCL_MINOR   := 32
-NCCL_PATCH   := 7
-NCCL_SUFFIX  :=
+NCCL_MINOR   := 33
+NCCL_PATCH   := 0
+NCCL_SUFFIX  := a13
 PKG_REVISION := 1

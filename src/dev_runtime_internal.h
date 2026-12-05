@@ -40,7 +40,6 @@ ncclResult_t findCommAndHostWindowFromDeviceWindow(ncclWindow_t devWindow, ncclC
                                                    struct ncclDevrWindow** hostWindow);
 
 // Functions in cft_dev_runtime.cc called from dev_runtime.cc:
-ncclResult_t computeCftSizes(struct ncclComm* comm, int* cftSize, int* cftMcSize);
 ncclResult_t symBindTeamLe(struct ncclComm* comm, struct ncclDevrMemory* mem, ncclCftLeId le);
 ncclResult_t symUnbindTeamLe(struct ncclComm* comm, struct ncclDevrMemory* mem, ncclCftLeId le);
 ncclResult_t symTeamObtainUcLe(struct ncclComm* comm, struct ncclDevrTeam* t, struct ncclDevrState* devr,
@@ -55,6 +54,12 @@ struct ncclDevrGinSegmentInfo {
   size_t segmentSize;
 };
 
+struct ncclDevrLsaMapping {
+  CUdeviceptr addr;
+  size_t size;
+  bool mapped;
+};
+
 // Complete type for src/include/dev_runtime.h's forward declaration.
 struct ncclDevrMemory {
   int refCount;
@@ -63,6 +68,9 @@ struct ncclDevrMemory {
   uint64_t registryId;
   struct ncclDevrMemory* next;
   CUmemGenericAllocationHandle* memHandles;
+  bool ownsBacking; // Device communicator resource storage, rather than an application allocation.
+  struct ncclDevrLsaMapping* lsaMappings;
+  int nLsaMappings;
   void* primaryAddr; // What we hope is the VA of this memory's first mapping.
   size_t size;
   size_t bigOffset; // offset in big VA space

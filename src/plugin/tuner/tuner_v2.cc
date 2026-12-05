@@ -39,7 +39,7 @@ static int hasCollNetSupport(float** collCostTable) {
 static ncclResult_t ncclTuner_getCollInfo(void* context, ncclFunc_t collType, size_t nBytes, int numPipeOps,
                                           float** collCostTable, int numAlgo __attribute__((unused)),
                                           int numProto __attribute__((unused)), int regBuff __attribute__((unused)),
-                                          int* nChannels) {
+                                          int oobAllowed __attribute__((unused)), int* nChannels) {
   int algorithm = NCCL_ALGO_UNDEF;
   int protocol = NCCL_PROTO_UNDEF;
   int nvlsSupport = hasNvlsSupport(collCostTable);
@@ -58,8 +58,9 @@ static ncclResult_t ncclTuner_finalize(void* ctx) {
   return ncclTuner_v2->destroy(ctx);
 }
 
-static ncclResult_t ncclTuner_init(void** ctx, uint64_t commId, size_t nRanks, size_t nNodes, ncclDebugLogger_t logfn,
-                                   ncclNvlDomainInfo_v5_t* nvlDomainInfo, ncclTunerConstants_t* /*constants*/) {
+static ncclResult_t ncclTuner_init(void** ctx, uint64_t commId, size_t /*rank*/, size_t nRanks, size_t nNodes,
+                                   ncclDebugLogger_t logfn, const ncclOob_t* /*oob*/,
+                                   ncclNvlDomainInfo_t* nvlDomainInfo, ncclTunerConstants_t* /*constants*/) {
   NCCLCHECK(ncclTuner_v2->init(nRanks, nNodes, logfn, ctx));
   ncclTuner.getCollInfo = ncclTuner_getCollInfo;
   ncclTuner.getChunkSize = NULL;

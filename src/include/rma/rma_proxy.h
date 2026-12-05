@@ -25,7 +25,8 @@ struct ncclDevrWindow;
 // Signal mode for put-signal operations.
 typedef enum {
   NCCL_SIGNAL_NONE = 0,        // No signaling
-  NCCL_SIGNAL = 1              // Default signal operation
+  NCCL_SIGNAL_HOST = 1,        // Consumed by the host ncclWaitSignal
+  NCCL_SIGNAL_DEVICE = 2       // Consumed by the device wait API
 } ncclSignalMode_t;
 
 struct ncclRmaSignal_t {
@@ -100,9 +101,18 @@ struct ncclRmaProxyDesc {
 
   // Graph capture fields
   struct ncclKernelPlan* persistPlan; // Back reference to persistent plan during clean up
+  // Identity for captured descriptors that have no kernel plan. Graph teardown
+  // matches this pointer and frees the descriptor.
+  struct ncclRmaProxyReclaimToken* reclaimToken;
   bool captured;
   struct ncclCudaGraph graph;
   bool persistDescValid; // Persistent descriptor is valid
+};
+
+// Pointer identity groups the descriptors created by one captured launch.
+// The CUDA graph destructor enqueues a callback with this token as its argument.
+struct ncclRmaProxyReclaimToken {
+  struct ncclComm* comm;
 };
 
 struct ncclRmaProxyCtx {
@@ -150,14 +160,22 @@ struct ncclRmaProxyCtx {
   void* doneSeqsGdrHandle;
 
   // Signal memory layout and management
-  // Each RMA context allocates a signal buffer with the following layout:
+  // Each RMA context allocates a signal buffer holding two tables of the same
+  // shape, the first consumed by ncclWaitSignal on the host and the second by a
+  // kernel waiting through the device API:
   // - One set of nRanks per-rank signal counters per signal index
-  // - Slot within this context is signalIdx * nRanks + rank
-  // Total signal buffer size: (numRmaSig * nRanks) * 8 bytes
+  // - Slot within a table is signalIdx * nRanks + rank
+  // - The kernel-consumed table starts kernelSignalsOffset bytes into the buffer
+  // Total signal buffer size: 2 * (numRmaSig * nRanks) * 8 bytes
   CUmemGenericAllocationHandle signalsCumemhandle;
   void* signalsMhandle;
   uint64_t* signalsDev;
   uint64_t* signalsHost; // Host buffer to track the expected values of the signals
+  // Kernel-consumed table, published through ncclRmaDevCtxState::netSignals.
+  // Producers reach a peer's copy through signalsMhandle at kernelSignalsOffset,
+  // so it needs no registration of its own.
+  uint64_t* kernelSignalsDev;
+  size_t kernelSignalsOffset;
 
   //---------Graph descriptor queues and synchronization---------
 
@@ -209,6 +227,11 @@ struct ncclRmaProxyState {
 ncclResult_t ncclRmaProxyPutLaunch(struct ncclComm* comm, struct ncclKernelPlan* plan, cudaStream_t stream);
 ncclResult_t ncclRmaProxyWaitLaunch(struct ncclComm* comm, struct ncclKernelPlan* plan, cudaStream_t stream);
 ncclResult_t ncclRmaProxyReclaimPlan(struct ncclComm* comm, struct ncclKernelPlan* plan);
+// Same cleanup as ncclRmaProxyReclaimPlan for descriptors tagged with token
+// instead of an ncclKernelPlan.
+ncclResult_t ncclRmaProxyReclaimDesc(struct ncclComm* comm, struct ncclRmaProxyReclaimToken* token);
+// Scheduler callback. args is the reclaim token, which this frees.
+ncclResult_t ncclRmaProxyReclaimDescCallback(struct ncclComm* comm, void* args);
 
 // RMA Proxy lifecycle functions
 ncclResult_t ncclRmaProxyConnectOnce(struct ncclComm* comm);

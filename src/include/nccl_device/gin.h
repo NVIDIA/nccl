@@ -65,6 +65,15 @@ struct ncclGin_WeakSignalAdd {
   ncclGinSignal_t signal;
   uint64_t value;
 };
+// Add signals whose value fits in 16 bits. Otherwise identical to the corresponding SignalAdd.
+struct ncclGin_StrongSignalAddSmall {
+  ncclGinSignal_t signal;
+  uint16_t value;
+};
+struct ncclGin_WeakSignalAddSmall {
+  ncclGinSignal_t signal;
+  uint16_t value;
+};
 // Deprecated: use ncclGin_StrongSignalAdd or ncclGin_WeakSignalAdd.
 struct ncclGin_SignalAdd {
   ncclGinSignal_t signal;
@@ -202,8 +211,35 @@ struct ncclGin_BackendMask {
                               uint32_t optFlags = ncclGinOptFlagsDefault,
                               SegmentType bufType = ncclGin_SegmentDevice{}) const;
 
+  // Collective over the coop, on one GIN context: each thread contributes at most one destination (valid, peer,
+  // dstOffset, and the signal in remoteAction). Returns once every thread has issued its transfer. A coop of more than
+  // one thread requires the CTA or GPU resource sharing mode.
+  template <
+    // Threads issuing the multicast together, as for put().
+    typename Coop,
+    // As for put(), applied at this thread's destination. The type is the same on every thread; the signal and value
+    // may differ.
+    typename RemoteAction = ncclGin_None,
+    // One of ncclGin_{None|WeakCounterInc}. The counter is incremented once per destination.
+    typename LocalAction = ncclGin_None>
+  NCCL_DEVICE_INLINE void multicast(
+    Coop coop, bool valid, ncclTeam team, int peer, ncclWindow_t dstWnd, size_t dstOffset, ncclWindow_t srcWnd,
+    size_t srcOffset, size_t bytes, RemoteAction remoteAction = ncclGin_None{},
+    LocalAction localAction = ncclGin_None{}, cuda::thread_scope givenRelease = cuda::thread_scope_thread,
+    cuda::thread_scope requiredRelease = cuda::thread_scope_device, uint32_t optFlags = ncclGinOptFlagsDefault) const;
+
+  template <typename T,
+            // See multicast() above for all template arguments.
+            typename Coop, typename RemoteAction = ncclGin_None, typename LocalAction = ncclGin_None>
+  NCCL_DEVICE_INLINE void multicast(Coop coop, bool valid, ncclTeam team, int peer, ncclSymPtr<T> dstElts,
+                                    ncclSymPtr<T> srcElts, size_t nElts, RemoteAction remoteAction = ncclGin_None{},
+                                    LocalAction localAction = ncclGin_None{},
+                                    cuda::thread_scope givenRelease = cuda::thread_scope_thread,
+                                    cuda::thread_scope requiredRelease = cuda::thread_scope_device,
+                                    uint32_t optFlags = ncclGinOptFlagsDefault) const;
+
   template <typename T, // requires sizeof(T) <= 8
-    // See put() for all template arguments.
+            // See put() for all template arguments.
             typename RemoteAction = ncclGin_None, typename Coop = ncclCoopThread,
             typename DescriptorSmem = ncclGin_None>
   NCCL_DEVICE_INLINE void putValue(ncclTeam, int peer, ncclWindow_t dstWnd, size_t dstOffset, T value,
@@ -214,7 +250,7 @@ struct ncclGin_BackendMask {
                                    uint32_t optFlags = ncclGinOptFlagsDefault) const;
 
   template <typename T, // requires sizeof(T) <= 8
-    // See put() for all template arguments.
+            // See put() for all template arguments.
             typename RemoteAction = ncclGin_None, typename Coop = ncclCoopThread,
             typename DescriptorSmem = ncclGin_None>
   NCCL_DEVICE_INLINE void putValue(ncclTeam, int peer, ncclSymPtr<T> dst, T value,

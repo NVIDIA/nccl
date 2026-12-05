@@ -19,6 +19,7 @@ OBJDIR := $(BUILDDIR)/obj/device
 
 MANIFEST := $(OBJDIR)/manifest
 DEVGLUE_OBJ  := $(OBJDIR)/device_glue.o
+SYMK_GEN_CONFIG := $(OBJDIR)/symmetric.config
 
 INCFLAGS  = -I. -I.. -I$(BUILDDIR)/include -I../include -I../include/plugin
 NVCUFLAGS += $(INCFLAGS) --compiler-options "-fPIC -fvisibility=hidden"
@@ -42,7 +43,7 @@ endif
 SAY = @bash -c 'path="$$2"; [[ "$$(realpath "$$2")" =~ ^$(subst .,\.,$(abspath $(NCCLDIR)))/(.*)$$ ]] && path="$${BASH_REMATCH[1]}"; printf "%-15s %s\n" "$$1" "$$path"' SAY
 
 COMPILE.cu = $(NVCC) $(NVCUFLAGS) -dc $2 -o $1
-COMPILE.kernel = $(NVCC) $(NVCUFLAGS) -dw $2 -o $1
+COMPILE.kernel = $(NVCC) $(NVCUFLAGS) -c --relocatable-device-code=false $2 -o $1
 COMPILE.cc = $(CXX) $(CXXFLAGS) -c $2 -o $1
 define COMPILE
 @$(SAY) "Compiling" $2;\
@@ -50,21 +51,13 @@ define COMPILE
  $(call COMPILE$(or $3,$(suffix $2)),$1,$2)
 endef
 
-ifeq ($(shell echo "$$((1000*$(CUDA_MAJOR) + 10*$(CUDA_MINOR) >= 12090))"),1)
-	NVCC_GENCODE_LDMC_FP8 = -gencode=arch=compute_100f,code=sm_100f
-else ifeq ($(shell echo "$$((1000*$(CUDA_MAJOR) + 10*$(CUDA_MINOR) >= 12070))"),1)
-  NVCC_GENCODE_LDMC_FP8 = -gencode=arch=compute_100a,code=sm_100a
-else
-	NVCC_GENCODE_LDMC_FP8 =
-endif
-
 define COMPILE_SYM
 @$(SAY) "Compiling" $2;\
  mkdir -p $(dir $1);\
  if [[ -n "$3" ]]; then\
- $(NVCC) $(NVCUFLAGS_SYM) $3 -dw $2 -o $1;\
+ $(NVCC) $(NVCUFLAGS_SYM) $3 -c --relocatable-device-code=false $2 -o $1;\
  else\
- touch $2.empty.cu; $(NVCC) $(NVCUFLAGS_SYM) -dw $2.empty.cu -o $1; rm $2.empty.cu;\
+ touch $2.empty.cu; $(NVCC) $(NVCUFLAGS_SYM) -c --relocatable-device-code=false $2.empty.cu -o $1; rm $2.empty.cu;\
  fi
 endef
 
@@ -72,9 +65,9 @@ define COMPILE_GENK
 @$(SAY) "Compiling" $2;\
  mkdir -p $(dir $1);\
  if [[ -n "$3" ]]; then\
- $(NVCC) $(NVCUFLAGS_GENK) $3 -dw $2 -o $1;\
+ $(NVCC) $(NVCUFLAGS_GENK) $3 -c --relocatable-device-code=false $2 -o $1;\
  else\
- touch $2.empty.cu; $(NVCC) $(NVCUFLAGS_GENK) -dw $2.empty.cu -o $1; rm $2.empty.cu;\
+ touch $2.empty.cu; $(NVCC) $(NVCUFLAGS_GENK) -c --relocatable-device-code=false $2.empty.cu -o $1; rm $2.empty.cu;\
  fi
 endef
 
@@ -101,9 +94,19 @@ $(OBJDIR)/gensrc: generate.py
 	   exit 1)) \
 	&& NCCL_EXACT_KERNEL_NAMES="$(NCCL_EXACT_KERNEL_NAMES)" python3 ./generate.py $@ "$(ONLY_FUNCS)"
 
-$(OBJDIR)/gensrc/symmetric: $(OBJDIR)/gensrc symmetric/generate.py
+.PHONY: FORCE_SYMK_GEN_CONFIG
+FORCE_SYMK_GEN_CONFIG:
+
+# Regenerate symmetric sources when CUDA targets change. Preserve this file's
+# timestamp when its contents match to avoid unnecessary rebuilds.
+$(SYMK_GEN_CONFIG): FORCE_SYMK_GEN_CONFIG
+	@mkdir -p "$(dir $@)"
+	@printf '%s\n' "$(NVCC_GENCODE)" > "$@.tmp"
+	@if ! cmp -s "$@.tmp" "$@"; then mv "$@.tmp" "$@"; else rm "$@.tmp"; fi
+
+$(OBJDIR)/gensrc/symmetric: $(OBJDIR)/gensrc symmetric/generate.py $(SYMK_GEN_CONFIG)
 	@mkdir -p $@
-	python3 ./symmetric/generate.py $@
+	python3 ./symmetric/generate.py $@ --nvcc-gencode="$(NVCC_GENCODE)"
 
 $(OBJDIR)/gensrc/general: $(OBJDIR)/gensrc general/generate.py
 	@mkdir -p $@

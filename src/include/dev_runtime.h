@@ -109,6 +109,9 @@ struct ncclDevrState {
 
   struct ncclIntruQueue<struct ncclDevrRegTask, &ncclDevrRegTask::next> regTaskQueue;
   struct ncclIntruQueue<struct ncclDevrCommCreateTask, &ncclDevrCommCreateTask::next> commCreateTaskQueue;
+
+  struct ncclDevErrorQueue* errorQueue; // mapped host memory
+  struct ncclDevAsyncError* asyncError; // device memory
 };
 
 struct ncclGinBackendState;
@@ -130,6 +133,19 @@ ncclResult_t ncclDevCommGinSignalsPerBarrier_v22902(ncclComm_t comm, struct nccl
 ncclResult_t ncclDevCommGinSignalsPerBarrier_v23204(ncclComm_t comm, struct ncclGinBackendState const* backend,
                                                     int nRanks, int* outSlots);
 
+// Consumes and prints the next error reported by device code through ncclDeviceAsyncError into `deviceError`, and sets
+// `fromQueue`. When the queue is empty, `deviceError` is ncclInvalidUsage if an entry was consumed before, otherwise
+// ncclSuccess.
+ncclResult_t ncclDevrPollDeviceError(struct ncclComm* comm, ncclResult_t* deviceError, bool* fromQueue);
+// ncclInvalidUsage once a device error has been consumed by ncclDevrPollDeviceError.
+ncclResult_t ncclDevrReportedDeviceError(struct ncclComm* comm);
+// Frees the device error queue. Called after ncclRasCommFini, since RAS reads the queue.
+ncclResult_t ncclDevrErrorQueueFree(struct ncclComm* comm);
+
+// Copy hooks for device code built against 2.31.0 through 2.32.7, whose devComm ends before asyncError.
+ncclResult_t ncclDevCommCopyNewToOld_v23100(ncclComm_t comm, void* oldDevComm, struct ncclDevComm const* newDevComm);
+ncclResult_t ncclDevCommCopyOldToNew_v23100(ncclComm_t comm, struct ncclDevComm* newDevComm, void const* oldDevComm);
+
 // One of NCCL's own GIN barrier requirements; ncclGinDevCommSetup re-sizes it for each backend it tries.
 struct ncclGinBarrierReq {
   struct ncclDevResourceRequirements* req;
@@ -144,6 +160,7 @@ ncclResult_t ncclGinBarrierSizeRequirement(struct ncclComm* comm, struct ncclGin
 bool ncclGinResourcesRequested(struct ncclDevCommRequirements const* reqs);
 
 int computeLsaTeamSize(struct ncclComm* comm);
+ncclResult_t computeCftSizes(struct ncclComm* comm, int* cftSize, int* cftMcSize);
 // Compute the symmetric VA size (bigSize) from the comm's peer info without any side effects.
 size_t computeBigSize(struct ncclComm* comm);
 
@@ -159,6 +176,11 @@ ncclResult_t ncclGpuGetCliqueIds(CUdevice dev, uint32_t* unicastId, uint32_t* mu
 // We assume ncclComm has a `ncclDevrState symState` member.
 ncclResult_t ncclDevrInitOnce(struct ncclComm* comm);
 ncclResult_t ncclDevrFinalize(struct ncclComm* comm);
+
+// suspend/resume
+ncclResult_t ncclDevrSuspendCheck(struct ncclComm* comm);
+ncclResult_t ncclDevrSuspend(struct ncclComm* comm);
+ncclResult_t ncclDevrResume(struct ncclComm* comm);
 
 // If found *outWinHost will be populated and *outWinId >= 0, otherwise *outWinId == -1
 ncclResult_t ncclDevrFindWindow(struct ncclComm* comm, void const* userPtr, struct ncclDevrWindow** outWin);

@@ -43,5 +43,6 @@ ncclResult_t wrap_mlx5dv_devx_obj_create(struct mlx5dv_devx_obj** ret, struct ib
 ncclResult_t wrap_mlx5dv_devx_obj_query(struct mlx5dv_devx_obj* obj, const void* in, size_t inlen, void* out,
                                         size_t outlen);
 ncclResult_t wrap_mlx5dv_devx_obj_destroy(struct mlx5dv_devx_obj* obj);
+ncclResult_t wrap_mlx5dv_devx_qp_query(struct ibv_qp* qp, const void* in, size_t inlen, void* out, size_t outlen);
 
 #endif // NCCL_MLX5DVWRAP_H_

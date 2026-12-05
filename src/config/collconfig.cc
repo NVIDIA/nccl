@@ -34,7 +34,6 @@ bool ncclCollConfigNeedAggIsolate(const ncclCollConfig_t* config) {
   // cap, so it does not force aggregation isolation; it is applied to the group as-is.
   // algorithm selection need aggregation isolation so that selection does not spill to other collectives in the group.
   if (ncclCollConfigHasAlgSelection(config)) return true;
-  if (ncclCollConfigGetLaunchCompletionEvent(config) != nullptr) return true;
   // CTAPolicy is resolved in place (env > per-call > comm) before this runs, so its isolation is
   // decided by the caller comparing the resolved value against the comm default.
   return false;
@@ -80,7 +79,7 @@ ncclResult_t ncclParseCollConfig(const ncclCollConfig_t* config, ncclCollConfig_
   return ncclSuccess;
 }
 
-ncclResult_t ncclCollConfigGetAlgMask(const ncclCollConfig_t* config, ncclFunc_t func, uint64_t* outMask) {
+ncclResult_t ncclCollConfigGetAlgMask(const ncclCollConfig_t* config, ncclFunc_t func, ncclTuningMask* outMask) {
   // Each set bit keeps that algorithm in the filter; 0 == no selection == automatic (the
   // consumers skip narrowing when the mask is 0).
   *outMask = 0;
@@ -88,7 +87,7 @@ ncclResult_t ncclCollConfigGetAlgMask(const ncclCollConfig_t* config, ncclFunc_t
   const char* sel = config->algSelection;
   // A non-empty selection that cannot be honored -- bad syntax, or nothing valid/matching for this
   // collective -- is governed by forceAlgSelection: true -> hard error; false -> fall back to automatic.
-  uint64_t mask = 0;
+  ncclTuningMask mask = 0;
   ncclResult_t r = ncclAlgParse(sel, &mask);
   if (r == ncclSuccess) mask &= ncclAlgValidForFuncMask(func);
   if (r != ncclSuccess || mask == 0) {

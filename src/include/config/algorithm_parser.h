@@ -8,7 +8,7 @@
 #define NCCL_CONFIG_ALGORITHM_PARSER_H_
 
 #include "nccl.h"
-#include <stdint.h>
+#include "tuning.h"
 
 // Parse an algSelection string into an algorithmMask.
 // Grammar: selection := term (',' term)* ; term := factor ('+' factor)* ;
@@ -20,6 +20,6 @@
 // No logging here: the caller (ncclCollConfigGetAlgMask) decides WARN vs
 // INFO based on forceAlgSelection.
 // All the valid strings can be found in src/config/algorithm_registry.cc
-ncclResult_t ncclAlgParse(const char* sel, uint64_t* outMask);
+ncclResult_t ncclAlgParse(const char* sel, ncclTuningMask* outMask);
 
 #endif

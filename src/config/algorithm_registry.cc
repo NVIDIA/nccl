@@ -11,12 +11,13 @@
 #include "os.h"          // strncasecmp (portable across Linux/Windows)
 #include <cstring>       // strlen
 
-#define ALGBIT(p) (1ull << (p))
+#define ALGBIT(p) ncclTuningMask::bit(p)
 #define F_AR (1u << ncclFuncAllReduce)
 #define F_AG (1u << ncclFuncAllGather)
 #define F_RS (1u << ncclFuncReduceScatter)
 #define F_BC (1u << ncclFuncBroadcast)
 #define F_RD (1u << ncclFuncReduce)
+#define F_A2A (1u << ncclFuncAlltoAll)
 #define F_ALL (F_AR | F_AG | F_RS | F_BC | F_RD) // RING: all general collectives
 
 // Each row's mask bit IS its cost-model tuning id, so the mask lines up 1:1 with
@@ -24,6 +25,8 @@
 //   general    -> bit (algo*NCCL_NUM_PROTOCOLS + proto), the [0,21) space
 //   Symk       -> bit (NCCL_TUNING_SYM_KERNEL_ID_OFFSET + symKernelId), [21,39)
 //   Genk       -> bit (NCCL_TUNING_SYM_KERNEL_ID_OFFSET + symKernelId), [39,57)
+//   CE         -> bit (NCCL_TUNING_CE_METHOD_ID_OFFSET + ceMethodId)
+//   Additional Symk kernels use bits 57 to 60 (AlltoAll_LL, AllGather_RailA2A_Cft, AlltoAll_RailDirect_Cft_Simple, AlltoAll_Flat_Cft_Simple).
 // Commented rows are algo/proto combinations that do not exist today; they mark where a
 // future kernel would slot into the tuning-id space.
 // IMPORTANT: this table must be consistent with the modelMap in src/tuning/cost_model.cc
@@ -91,39 +94,54 @@ static constexpr struct ncclAlgRegEntry algRegistry[] = {
   {"GENK_RING_LL128",        ALGBIT(54), F_RS, -1, -1, ncclSymkKernelId_ReduceScatter_Ring_LL128},
   {"GENK_RING_LL128",        ALGBIT(55), F_BC, -1, -1, ncclSymkKernelId_Broadcast_Ring_LL128},
   {"GENK_RING_LL128",        ALGBIT(56), F_RD, -1, -1, ncclSymkKernelId_Reduce_Ring_LL128},
+  {"SYMK_RailA2A_Cft",        ALGBIT(58), F_AG, -1, -1, ncclSymkKernelId_AllGather_RailA2A_Cft},
+  // Copy-engine AllGather methods; eligibility is still checked before tuning.
+  {"CE_UC", ALGBIT(NCCL_TUNING_CE_METHOD_ID_OFFSET + ncclCeMethodId_AllGather_UC), F_AG, -1, -1, -1},
+  {"CE_MC", ALGBIT(NCCL_TUNING_CE_METHOD_ID_OFFSET + ncclCeMethodId_AllGather_MC), F_AG, -1, -1, -1},
+  {"CE_HIER_DIRECT", ALGBIT(NCCL_TUNING_CE_METHOD_ID_OFFSET + ncclCeMethodId_AllGather_HierDirect), F_AG, -1, -1, -1},
+  {"CE_HIER_PIPE", ALGBIT(NCCL_TUNING_CE_METHOD_ID_OFFSET + ncclCeMethodId_AllGather_HierPipe), F_AG, -1, -1, -1},
+  {"CE_HIER_RING", ALGBIT(NCCL_TUNING_CE_METHOD_ID_OFFSET + ncclCeMethodId_AllGather_HierRing), F_AG, -1, -1, -1},
+  // CFT AlltoAll kernels, opt-in only: the cost model never ranks them first. RailDirect: CFT inside each NVLink domain,
+  // GIN across domains. Flat: CFT only, the CFT team is the whole communicator.
+  {"SYMK_RailDirect_Cft_Simple",
+   ALGBIT(NCCL_TUNING_SYM_KERNEL_ID_OFFSET + ncclSymkKernelId_AlltoAll_RailDirect_Cft_Simple), F_A2A, -1, -1,
+   ncclSymkKernelId_AlltoAll_RailDirect_Cft_Simple},
+  {"SYMK_Flat_Cft_Simple",
+   ALGBIT(NCCL_TUNING_SYM_KERNEL_ID_OFFSET + ncclSymkKernelId_AlltoAll_Flat_Cft_Simple), F_A2A, -1, -1,
+   ncclSymkKernelId_AlltoAll_Flat_Cft_Simple},
 };
 // clang-format on
 static constexpr int algRegistryCount = (int)(sizeof(algRegistry) / sizeof(algRegistry[0]));
 
 // OR of every selectable algorithm (the real rows) -- the base the parser negates ('^') against.
 // The registry is compile-time constant, so this reduces to a single constant (no runtime loop).
-static constexpr uint64_t computeAllAlgBits() {
-  uint64_t m = 0;
+static constexpr ncclTuningMask computeAllAlgBits() {
+  ncclTuningMask m = 0;
   for (int i = 0; i < algRegistryCount; i++) m |= algRegistry[i].mask;
   return m;
 }
-static constexpr uint64_t kAllAlgBits = computeAllAlgBits();
+static constexpr ncclTuningMask kAllAlgBits = computeAllAlgBits();
 
-uint64_t ncclAlgAllBits() {
+ncclTuningMask ncclAlgAllBits() {
   return kAllAlgBits;
 }
 
-uint64_t ncclAlgTagMask(const char* tag) {
+ncclTuningMask ncclAlgTagMask(const char* tag) {
   if (tag == NULL || tag[0] == '\0') return 0;
   // A tag matches a registry name only from its start (case-insensitive), so "RING" selects
   // RING_LL/LL128/SIMPLE but not SYMK_RailRing_LsaSTMC, while "NVLS" still spans NVLS_SIMPLE and
   // NVLSTREE_SIMPLE. strncasecmp over the tag length is that prefix test: a shorter name hits its
   // '\0' before the tag ends and compares unequal.
   size_t tagLen = strlen(tag);
-  uint64_t m = 0;
+  ncclTuningMask m = 0;
   for (int i = 0; i < algRegistryCount; i++) {
     if (strncasecmp(algRegistry[i].name, tag, tagLen) == 0) m |= algRegistry[i].mask;
   }
   return m;
 }
 
-uint64_t ncclAlgValidForFuncMask(ncclFunc_t func) {
-  uint64_t m = 0;
+ncclTuningMask ncclAlgValidForFuncMask(ncclFunc_t func) {
+  ncclTuningMask m = 0;
   for (int i = 0; i < algRegistryCount; i++) {
     if (algRegistry[i].collMask & (1u << func)) m |= algRegistry[i].mask;
   }

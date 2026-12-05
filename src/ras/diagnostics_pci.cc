@@ -525,7 +525,7 @@ static void rasDiagnosticsPciSnapshotNet(struct ncclComm* comm, bool requireComm
   bool selectedNetDevice = false;
 
   snapshot->netState = RAS_DIAG_PCI_NET_UNAVAILABLE;
-  ret = ncclTopoGetNetPropertiesSnapshot(comm, requireCommInitialized, &rawProperties, &nProperties);
+  ret = rasDiagnosticsGetNetPropertiesSnapshot(comm, requireCommInitialized, &rawProperties, &nProperties);
   if (ret == ncclInProgress) {
     snapshot->netState = RAS_DIAG_PCI_NET_TOPOLOGY_NOT_READY;
     return;
@@ -536,6 +536,11 @@ static void rasDiagnosticsPciSnapshotNet(struct ncclComm* comm, bool requireComm
   }
   ncclUniquePtr<struct ncclTopoNetPropertiesSnapshot> properties(rawProperties);
   if (nProperties == 0) {
+    snapshot->netState = RAS_DIAG_PCI_NET_NO_NICS;
+    return;
+  }
+  // A single-node communicator has no NET routes; its graphs carry no inter-node NIC ids to look up.
+  if (comm->nNodes <= 1) {
     snapshot->netState = RAS_DIAG_PCI_NET_NO_NICS;
     return;
   }
@@ -608,7 +613,6 @@ static ncclResult_t rasDiagnosticsPciCollectSnapshots(const struct rasDiagnostic
     struct ncclComm* comm = ncclComms[i];
 
     if (comm == nullptr) continue;
-    if (!COMPILER_ATOMIC_LOAD(&comm->peerInfoValid, std::memory_order_acquire)) continue;
     if (rasDiagnosticsCommMatchesContext(ctx, comm)) count++;
   }
   if (count == 0) return ncclSuccess;
@@ -619,7 +623,6 @@ static ncclResult_t rasDiagnosticsPciCollectSnapshots(const struct rasDiagnostic
     struct rasDiagnosticsCommSnapshot base;
 
     if (comm == nullptr) continue;
-    if (!COMPILER_ATOMIC_LOAD(&comm->peerInfoValid, std::memory_order_acquire)) continue;
     if (!rasDiagnosticsCommMatchesContext(ctx, comm)) continue;
 
     rasDiagnosticsCommSnapshotInit(&base, comm);

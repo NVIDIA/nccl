@@ -499,9 +499,116 @@ __hidden ncclResult_t pluginFinalize(void* context) {
 }
 
 
+// Hash of the loaded configurations, field by field to skip struct padding.
+static uint64_t configHash(const TunerContext* ctx) {
+  uint64_t hash = 0xcbf29ce484222325ULL; // FNV-1a
+#define HASH_FIELD(v) \
+  do { \
+    uint64_t x = (uint64_t)(v); \
+    for (int b = 0; b < 8; b++) { \
+      hash ^= (x >> (8 * b)) & 0xff; \
+      hash *= 0x100000001b3ULL; \
+    } \
+  } while (0)
+  HASH_FIELD(ctx->numConfigs);
+  for (int i = 0; i < ctx->numConfigs; i++) {
+    const TuningConfig* c = &ctx->configs[i];
+    HASH_FIELD(c->collType);
+    HASH_FIELD(c->minBytes);
+    HASH_FIELD(c->maxBytes);
+    HASH_FIELD(c->algorithm);
+    HASH_FIELD(c->protocol);
+    HASH_FIELD(c->nChannels);
+    HASH_FIELD(c->nNodes);
+    HASH_FIELD(c->nRanks);
+    HASH_FIELD(c->numPipeOps);
+    HASH_FIELD(c->regBuff);
+  }
+#undef HASH_FIELD
+  return hash;
+}
+
+// All ranks must make the same tuning decisions. The configuration file is read independently by each rank, so use
+// the OOB collectives to check that every rank loaded the same configurations. If not, all ranks drop them and use
+// NCCL's defaults, which stay consistent.
+static ncclResult_t checkConfigConsistency(TunerContext* ctx, size_t rank, size_t nRanks, const ncclOob_v8_t* oob) {
+  if (oob == NULL || oob->ops == NULL || oob->ops->allgather == NULL || nRanks <= 1) return ncclSuccess;
+  uint64_t* hashes = (uint64_t*)calloc(nRanks, sizeof(uint64_t));
+  if (hashes == NULL) return ncclSystemError;
+  hashes[rank] = configHash(ctx);
+  ncclResult_t result = oob->ops->allgather(oob->context, NULL, (int)rank, (int)nRanks, hashes, sizeof(uint64_t));
+  if (result == ncclSuccess) {
+    for (size_t r = 0; r < nRanks; r++) {
+      if (hashes[r] == hashes[rank]) continue;
+      if (ctx->logFunction) {
+        ctx->logFunction(NCCL_LOG_WARN, NCCL_TUNING, __FILE__, __LINE__,
+                         "TUNER/ExamplePlugin: rank %zu loaded different tuning configurations than rank %zu, "
+                         "ignoring the configurations on all ranks", r, rank);
+      }
+      ctx->numConfigs = 0;
+      break;
+    }
+  }
+  free(hashes);
+  return result;
+}
+
+__hidden ncclResult_t pluginInit_v8(void** context, uint64_t commId, size_t rank, size_t nRanks, size_t nNodes,
+                                    ncclDebugLogger_t logFunction, const ncclOob_v8_t* oob,
+                                    ncclNvlDomainInfo_v8_t* nvlDomainInfo, ncclTunerConstants_v8_t* constants) {
+  // The constants modified by this example are the same in v5 and v8.
+  ncclTunerConstants_v5_t constants_v5;
+  if (constants) {
+    memcpy(constants_v5.baseLatencies, constants->baseLatencies, sizeof(constants_v5.baseLatencies));
+    memcpy(constants_v5.hwLatencies, constants->hwLatencies, sizeof(constants_v5.hwLatencies));
+    memcpy(constants_v5.llMaxBws, constants->llMaxBws, sizeof(constants_v5.llMaxBws));
+    memcpy(constants_v5.perChMaxRingLL128Bws, constants->perChMaxRingLL128Bws, sizeof(constants_v5.perChMaxRingLL128Bws));
+    memcpy(constants_v5.perChMaxTreeLL128Bws, constants->perChMaxTreeLL128Bws, sizeof(constants_v5.perChMaxTreeLL128Bws));
+    memcpy(constants_v5.perChMaxTreeBws, constants->perChMaxTreeBws, sizeof(constants_v5.perChMaxTreeBws));
+    memcpy(constants_v5.perChMaxNVLSTreeBws, constants->perChMaxNVLSTreeBws, sizeof(constants_v5.perChMaxNVLSTreeBws));
+  }
+  ncclResult_t result =
+    pluginInit(context, commId, nRanks, nNodes, logFunction, nvlDomainInfo, constants ? &constants_v5 : NULL);
+  if (result != ncclSuccess) return result;
+  if (constants) {
+    memcpy(constants->baseLatencies, constants_v5.baseLatencies, sizeof(constants_v5.baseLatencies));
+    memcpy(constants->hwLatencies, constants_v5.hwLatencies, sizeof(constants_v5.hwLatencies));
+    memcpy(constants->llMaxBws, constants_v5.llMaxBws, sizeof(constants_v5.llMaxBws));
+    memcpy(constants->perChMaxRingLL128Bws, constants_v5.perChMaxRingLL128Bws, sizeof(constants_v5.perChMaxRingLL128Bws));
+    memcpy(constants->perChMaxTreeLL128Bws, constants_v5.perChMaxTreeLL128Bws, sizeof(constants_v5.perChMaxTreeLL128Bws));
+    memcpy(constants->perChMaxTreeBws, constants_v5.perChMaxTreeBws, sizeof(constants_v5.perChMaxTreeBws));
+    memcpy(constants->perChMaxNVLSTreeBws, constants_v5.perChMaxNVLSTreeBws, sizeof(constants_v5.perChMaxNVLSTreeBws));
+  }
+  result = checkConfigConsistency((TunerContext*)*context, rank, nRanks, oob);
+  if (result != ncclSuccess) {
+    pluginFinalize(*context);
+    *context = NULL;
+  }
+  return result;
+}
+
+// Decisions only depend on the configurations, already checked to be the same on all ranks, so getCollInfo doesn't
+// need OOB collectives.
+__hidden ncclResult_t pluginGetCollInfo_v8(void* context, ncclFunc_t collType, size_t nBytes, int numPipeOps,
+                                           float** collCostTable, int numAlgo, int numProto, int regBuff,
+                                           int oobAllowed, int* nChannels) {
+  (void)oobAllowed;
+  return pluginGetCollInfo(context, collType, nBytes, numPipeOps, collCostTable, numAlgo, numProto, regBuff,
+                           nChannels);
+}
+
 #define PLUGIN_NAME "Example"
 
-// Export V6 plugin with getChunkSize support
+// Export V8 plugin, checking that all ranks use the same configurations
+const ncclTuner_v8_t ncclTunerPlugin_v8 = {
+  .name = PLUGIN_NAME,
+  .init = pluginInit_v8,
+  .getCollInfo = pluginGetCollInfo_v8,
+  .finalize = pluginFinalize,
+  .getChunkSize = pluginGetChunkSize,
+};
+
+// Also export V6 plugin with getChunkSize support, for NCCL versions without V8
 const ncclTuner_v6_t ncclTunerPlugin_v6 = {
   .name = PLUGIN_NAME,
   .init = pluginInit,

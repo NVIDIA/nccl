@@ -13,6 +13,7 @@
 #include "lsa_barrier__types.h"
 #include "gin_barrier__types.h"
 #include "cft_barrier__types.h"
+#include "error__types.h"
 
 #if __cplusplus
 struct ncclDevCommWindowTable {
@@ -75,6 +76,8 @@ struct ncclDevComm {
   ncclCftLeId mcLeId; // MC LE ID, +1 for counted MC LE ID
   ncclCftBarrierHandle_t cftBarrier;
   ncclCftBarrierHandle_t cftMultimemBarrier;
+
+  struct ncclDevAsyncError* asyncError; // Shared by all devComms of the communicator
 };
 
 #endif // _NCCL_DEVICE_COMM__TYPES_H_

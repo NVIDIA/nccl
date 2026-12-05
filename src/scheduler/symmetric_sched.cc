@@ -12,9 +12,11 @@
 #include "nccl.h"
 #include "scheduler.h"
 #include "tuning.h"
+#include "tuning/cost_model.h"
 #include "enqueue.h"
 #include "config/algorithm_registry.h"
 #include "profiler.h"
+#include "progress_monitor.h"
 #include <cuda_fp16.h>
 #if defined(__CUDA_FP8_TYPES_EXIST__)
 #include <cuda_fp8.h>
@@ -69,12 +71,14 @@ static bool symTaskHasForcedTuning(struct ncclComm* comm, ncclFunc_t func) {
 }
 
 // Match device deep-tier gate: uint32_t(input.offset - output.offset) % 16 == 0.
-static ncclResult_t symBatchAlignment(struct ncclTaskColl* headTask, bool* relativeAligned16B) {
+static ncclResult_t symBatchAlignment(struct ncclTaskColl* headTask, bool* relativeAligned16B, bool* inputAligned16B) {
   *relativeAligned16B = true;
+  *inputAligned16B = true;
   for (struct ncclTaskColl* t = headTask; t != nullptr; t = t->isSymLast ? nullptr : t->next) {
     size_t inputOff = t->sendWin ? (uintptr_t)t->sendbuff - (uintptr_t)t->sendWin->userPtr : (uintptr_t)t->sendbuff;
     size_t outputOff = t->recvWin ? (uintptr_t)t->recvbuff - (uintptr_t)t->recvWin->userPtr : (uintptr_t)t->recvbuff;
     *relativeAligned16B &= uint32_t(inputOff - outputOff) % 16 == 0;
+    *inputAligned16B &= inputOff % 16 == 0;
     if (t->isSymLast) break;
   }
   return ncclSuccess;
@@ -99,7 +103,6 @@ ncclResult_t ncclMakeSymmetricTaskList(struct ncclComm* comm, struct ncclTaskCol
   struct ncclTaskColl* tasksSymByFnOpTy[ncclNumFuncs * ncclNumDevRedOps * ncclNumTypes * ncclNumSymRegTypes];
   int fnOpTySymIndices[ncclNumFuncs * ncclNumDevRedOps * ncclNumTypes * ncclNumSymRegTypes];
   struct ncclKernelPlanner* planner = &comm->planner;
-  struct ncclTaskColl* remainTasksTail = nullptr;
   bool foundSymm = false;
 
   memset(tasksSymByFnOpTy, 0, sizeof(tasksSymByFnOpTy));
@@ -112,10 +115,11 @@ ncclResult_t ncclMakeSymmetricTaskList(struct ncclComm* comm, struct ncclTaskCol
     struct ncclTaskColl* next = task->next;
     ncclDevRedOp_t symkOp = symkRedOp(task->opHost, task->opDev.op);
     bool symAvailable = ncclSymkAvailable(comm, task->func, symkOp, task->datatype, task->count);
-    if (task->func == ncclFuncAlltoAll && !ncclSymkAlltoAllLLForced(comm)) symAvailable = false;
     // Env (NCCL_ALGO/PROTO/SYM_KERNEL) is a global override that wins over per-call
     // algSelection for any function it forced.
-    uint64_t effAlgMask = symTaskHasForcedTuning(comm, task->func) ? 0 : task->algMask;
+    ncclTuningMask effAlgMask = symTaskHasForcedTuning(comm, task->func) ? 0 : task->algMask;
+    // Selecting a legacy Ring or Tree kernel also selects the GenK kernel that takes its place.
+    effAlgMask |= ncclTuningGenkSelection(comm, task->func, effAlgMask);
     bool cfgAllowsSymk = (effAlgMask == 0) || ((effAlgMask & NCCL_TUNING_MASK_SYM_KERNELS) != 0);
 
     if (symAvailable && cfgAllowsSymk) {
@@ -132,17 +136,14 @@ ncclResult_t ncclMakeSymmetricTaskList(struct ncclComm* comm, struct ncclTaskCol
       planner->nTasksColl--;
       foundSymm = true;
     } else {
-      if (*remainTasksHead) {
-        remainTasksTail->next = task;
-        remainTasksTail = task;
-      } else {
-        *remainTasksHead = remainTasksTail = task;
-      }
+      ncclTaskCollSorterInsert(&planner->collSorter, task, task->trafficBytes);
     }
     task = next;
   }
-  if (remainTasksTail) remainTasksTail->next = nullptr;
-  if (!foundSymm) return ret;
+  if (!foundSymm) {
+    *remainTasksHead = ncclTaskCollSorterDequeueAll(&planner->collSorter);
+    return ret;
+  }
 
   // make sure kernel args space can hold at least a single work
   size_t const minArgsSize = symkMaxDevWorkArgsSize(MAXCHANNELS, 1, ncclProfilerPluginLoaded());
@@ -184,23 +185,32 @@ ncclResult_t ncclMakeSymmetricTaskList(struct ncclComm* comm, struct ncclTaskCol
         }
         task = task->next;
       }
-      struct ncclTuningInput_t input;
+      struct ncclTuningInput_t input = {};
       input.comm = comm;
-      input.tuningMask = NCCL_TUNING_MASK_SYM_KERNELS;
+      // CFT uses its own teams; retain the legacy cross-clique restriction for other kernels.
+      input.tuningMask = comm->p2pCrossClique ?
+                           ncclTuningMask(ncclSymkCftKernelMask() | (1ull << ncclSymkKernelId_AlltoAll_Flat_Cft_Simple))
+                             << NCCL_TUNING_SYM_KERNEL_ID_OFFSET :
+                           NCCL_TUNING_MASK_SYM_KERNELS;
       // Env (NCCL_ALGO/PROTO/SYM_KERNEL) is a global override that wins over per-call
       // algSelection for any function it forced.
-      uint64_t effAlgMask = symTaskHasForcedTuning(comm, headTask->func) ? 0 : headTask->algMask;
+      ncclTuningMask effAlgMask = symTaskHasForcedTuning(comm, headTask->func) ? 0 : headTask->algMask;
+      // Selecting a legacy Ring or Tree kernel also selects the GenK kernel that takes its place.
+      effAlgMask |= ncclTuningGenkSelection(comm, headTask->func, effAlgMask);
       if (effAlgMask != 0) {
-        uint64_t symkMask = effAlgMask & NCCL_TUNING_MASK_SYM_KERNELS;
-        if (symkMask != 0) input.tuningMask = symkMask;
+        ncclTuningMask symkMask = effAlgMask & NCCL_TUNING_MASK_SYM_KERNELS;
+        if (symkMask != 0) input.tuningMask &= symkMask;
       }
+      // A selection naming general kernels too must still reach the legacy fallback below,
+      // so the symmetric-only hard error stays here rather than inside the tuner.
+      input.forceAlgSelection = 0;
+      // The tuner reads this to see that AlltoAll symmetric kernels were requested.
+      input.algSelection = effAlgMask;
       input.func = headTask->func;
       input.redOp = headTask->opHost;
       input.devRedOp = symkOp;
       input.datatype = headTask->datatype;
-      // AlltoAll count is per peer; tuning nBytes is the total send/receive span.
-      input.nBytes =
-        (headTask->func == ncclFuncAlltoAll ? comm->nRanks : 1) * countTotal * ncclTypeSize(headTask->datatype);
+      input.nBytes = countTotal * ncclTypeSize(headTask->datatype);
       input.numPipeOps = divUp(nWorks, comm->nChannels);
       input.count = headTask->count;
       input.countMax = countMax;
@@ -209,7 +219,12 @@ ncclResult_t ncclMakeSymmetricTaskList(struct ncclComm* comm, struct ncclTaskCol
       input.inPlace = nWorks == 1 && headTask->func == ncclFuncAllGather &&
                       ncclAllGatherIsInPlace(headTask->sendbuff, headTask->recvbuff, comm->rank,
                                              headTask->count * ncclTypeSize(headTask->datatype));
-      NCCLCHECK(symBatchAlignment(headTask, &input.symAligned16B));
+      NCCLCHECK(symBatchAlignment(headTask, &input.symAligned16B, &input.symInputAligned16B));
+      input.symHasSysmemSegment =
+        ncclDevrWindowHasSysmemSegment(headTask->sendWin) || ncclDevrWindowHasSysmemSegment(headTask->recvWin);
+      input.symRecvWin = headTask->recvWin;
+      input.symRecvOffset =
+        headTask->recvWin ? (uintptr_t)headTask->recvbuff - (uintptr_t)headTask->recvWin->userPtr : 0;
       input.chunkSteps = headTask->chunkSteps;
       input.sliceSteps = headTask->sliceSteps;
       input.minCTAs = headTask->minCTAs;
@@ -224,6 +239,13 @@ ncclResult_t ncclMakeSymmetricTaskList(struct ncclComm* comm, struct ncclTaskCol
       NCCLCHECK(ncclGetRegBuff(comm, headTask, &input.regBuff));
       struct ncclTuningResult_t bestTuning = NCCL_TUNING_RESULT_INIT;
       NOWARN(ncclTuningCompute(&input, &bestTuning), NCCL_TUNING);
+      // A GenK kernel takes the place of a legacy Ring or Tree kernel, so it runs only where no general algorithm is
+      // cheaper, as on the new enqueue path: tune again with them.
+      if (bestTuning.symKernelId != ncclSymkKernelId_Count &&
+          ((1ull << bestTuning.symKernelId) & ncclGenkKernelMask())) {
+        input.tuningMask |= (effAlgMask != 0 ? effAlgMask : NCCL_TUNING_MASK_ALL) & NCCL_TUNING_MASK_GENERAL_KERNELS;
+        NCCLCHECK(ncclTuningCompute(&input, &bestTuning));
+      }
       kernelId = (ncclSymkKernelId)bestTuning.symKernelId;
       nChannels = bestTuning.nChannels;
       nWarps = bestTuning.nWarps;
@@ -248,12 +270,7 @@ ncclResult_t ncclMakeSymmetricTaskList(struct ncclComm* comm, struct ncclTaskCol
         while (task != nullptr) {
           struct ncclTaskColl* next = task->next;
           int isSymLast = task->isSymLast;
-          if (*remainTasksHead) {
-            remainTasksTail->next = task;
-            remainTasksTail = task;
-          } else {
-            *remainTasksHead = remainTasksTail = task;
-          }
+          ncclTaskCollSorterInsert(&planner->collSorter, task, task->trafficBytes);
           planner->nTasksColl++;
           task = next;
           if (isSymLast) break;
@@ -278,6 +295,7 @@ ncclResult_t ncclMakeSymmetricTaskList(struct ncclComm* comm, struct ncclTaskCol
         task->nMaxChannels = nChannels;
         task->nWarps = nWarps;
         task->minChunkPayloadBytes = bestTuning.minChunkPayloadBytes;
+        task->chunkSizeBytes = bestTuning.chunkSizeBytes;
         convertSymTaskDevOp(comm, task);
         ncclIntruQueueEnqueue(&planner->collSymTaskQueue, task);
         task = next;
@@ -286,6 +304,7 @@ ncclResult_t ncclMakeSymmetricTaskList(struct ncclComm* comm, struct ncclTaskCol
     }
   }
 
+  *remainTasksHead = ncclTaskCollSorterDequeueAll(&planner->collSorter);
   return ret;
 }
 
@@ -294,6 +313,7 @@ static ncclResult_t ncclSymmetricTaskSchedulerImpl(
   struct ncclComm* comm, struct ncclIntruQueue<struct ncclTaskColl, &ncclTaskColl::next>* symTaskQueue,
   struct ncclKernelPlan* plan, KernelComm const& kcomm) {
   struct ncclTaskColl* headTask = ncclIntruQueueHead(symTaskQueue);
+  ncclProgressCounterMarkUninstrumented(comm, headTask->func);
   int devFuncId = headTask->devFuncId;
   struct ncclTaskColl* task = NULL;
   ssize_t totalCount = 0;
@@ -314,7 +334,6 @@ static ncclResult_t ncclSymmetricTaskSchedulerImpl(
 
   plan->isSymColl = true;
   plan->threadPerBlock = headTask->nWarps * WARP_SIZE;
-  plan->launchCompletionEvent = headTask->launchCompletionEvent;
   plan->hasProxyOps = false;
   ncclSymkKernelId kernelId = (ncclSymkKernelId)headTask->devFuncId;
   bool isAlltoAllLLKernel = kernelId == ncclSymkKernelId_AlltoAll_LL;
@@ -339,9 +358,14 @@ static ncclResult_t ncclSymmetricTaskSchedulerImpl(
   plan->kernelFn = (profilerEnabled && kernelListProfile[kernelIndex] != nullptr) ? kernelListProfile[kernelIndex] :
                                                                                     kernelList[kernelIndex];
   int maxDynamicSmem = kernelMaxDynamicSmem[kernelIndex];
-  plan->kernelDynSmem = (1 & ncclSymkDynamicSmemKernelMask() >> (int)kernelId) ? maxDynamicSmem : 0;
+  if (kernelId == ncclSymkKernelId_AllGather_RailA2A_Cft) {
+    plan->kernelDynSmem = ncclSymkAllGatherCftHierSmemBytes;
+  } else {
+    plan->kernelDynSmem = (1 & ncclSymkDynamicSmemKernelMask() >> (int)kernelId) ? maxDynamicSmem : 0;
+  }
   task = headTask;
   while (task != nullptr && task->devFuncId == devFuncId) {
+    if (task->launchCompletionEvent != nullptr) plan->launchCompletionEvent = task->launchCompletionEvent;
     workCount++;
     totalCount += isAlltoAllLLKernel ? task->count : alignUp(task->count, cellCount);
     logCount += task->count;
@@ -367,7 +391,7 @@ static ncclResult_t ncclSymmetricTaskSchedulerImpl(
   setMinChunkPayloadBytes(argsBuf, headTask->minChunkPayloadBytes);
 
   if (!isAlltoAllLLKernel) {
-    remainCell = cellPerChannel = DIVUP(DIVUP(totalCount, nMaxChannels), cellCount);
+    remainCell = cellPerChannel = ncclSymkCellsPerChannel(totalCount, nMaxChannels, cellCount);
   }
   workRangePtr = ncclSymkGetWorkRange(argsBuf);
   workBufPtr = ncclSymkGetWorks(argsBuf, nMaxChannels);
@@ -448,7 +472,7 @@ static ncclResult_t ncclSymmetricTaskSchedulerImpl(
         } else {
           // cellLeft > remainCell; the task is partially scheduled onto the channel
           cellLeft -= remainCell;
-          workRangePtr[curChannel].fracHi = uint16_t(DIVUP(0x10000L * (taskCell - cellLeft), taskCell) - 1);
+          workRangePtr[curChannel].fracHi = uint16_t(ncclSymkCellFraction(taskCell - cellLeft, taskCell) - 1);
           remainCell = cellPerChannel;
           curChannel++;
           curChannelWork = 0;

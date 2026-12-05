@@ -10,6 +10,7 @@
 #include "nvmlwrap.h"
 #include "gdrwrap.h"
 #include "bootstrap.h"
+#include "tuner.h"
 #include "transport.h"
 #include "group.h"
 #include "net.h"
@@ -22,6 +23,7 @@
 #include "rma.h"
 #include "diagnostics.h"
 #include "enqueue.h"
+#include "enqueue/task_sched.h"
 #include "graph.h"
 #include "graph/topo.h"
 #include "argcheck.h"
@@ -34,7 +36,6 @@
 #include "param.h"
 #include "nvtx_payload_schemas.h"
 #include "utils.h"
-#include <mutex>
 #include "ce_coll.h"
 #include "nvtx.h"
 #include "os.h"
@@ -71,12 +72,11 @@ NCCL_PARAM(RmaEagerInit, "RMA_EAGER_INIT", NCCL_CONFIG_UNDEF_INT);
 // temporary override for the RMA-context stride
 NCCL_PARAM(RmaRankStride, "RMA_RANK_STRIDE", NCCL_CONFIG_UNDEF_INT);
 NCCL_PARAM(MaxP2pPeers, "P2P_MAX_PEERS", NCCL_CONFIG_UNDEF_INT);
-NCCL_PARAM(SetCpuStackSize, "SET_CPU_STACK_SIZE", 1);
 NCCL_PARAM(MultiRankGpuEnable, "MULTI_RANK_GPU_ENABLE", 0);
 NCCL_PARAM(LaunchOrderImplicit, "LAUNCH_ORDER_IMPLICIT", NCCL_CONFIG_UNDEF_INT);
 // Opt-in: enables GPU-resident NCCL progress counters when RAS is enabled. When disabled,
 // counter buffers remain null and profiler() skips progress-counter updates.
-NCCL_PARAM(ProgressCountersEnable, "PROGRESS_COUNTERS", 0);
+NCCL_PARAM(RasDeviceEnable, "RAS_DEVICE_ENABLE", 0);
 
 extern int64_t ncclParamRasDiagnostics();
 extern int64_t ncclParamDiagnostics();
@@ -149,8 +149,8 @@ int ncclGetEnvCtaPolicy() {
 
 static ncclResult_t commReclaim(struct ncclAsyncJob* job_);
 
-// GDRCOPY support: Off by default
-NCCL_PARAM(GdrCopyEnable, "GDRCOPY_ENABLE", 0);
+// GDRCOPY support: automatic for socket RMA, opt-in for control mappings.
+NCCL_PARAM(GdrCopyEnable, "GDRCOPY_ENABLE", 2);
 NCCL_PARAM(IgnoreNetMismatch, "IGNORE_NET_MISMATCH", 1);
 NCCL_PARAM(IgnoreCollNetMismatch, "IGNORE_COLLNET_MISMATCH", 0);
 
@@ -158,9 +158,12 @@ NCCL_PARAM(IgnoreCollNetMismatch, "IGNORE_COLLNET_MISMATCH", 0);
 gdr_t ncclGdrCopy = NULL;
 
 ncclResult_t initGdrCopy() {
-  if (ncclParamGdrCopyEnable() == 1) {
-    ncclGdrCopy = ncclGdrInit();
-    if (ncclGdrCopy == NULL && ncclGdrInternalDmaBufRequired()) {
+  int64_t enable = ncclParamGdrCopyEnable();
+  // AUTO normally probes in Socket RMA. A required DMA-BUF backend is checked at init.
+  if (enable == 1 || (enable == 2 && ncclGdrInternalDmaBufRequired())) {
+    gdr_t handle = ncclGdrHandle();
+    if (enable == 1) ncclGdrCopy = handle;
+    if (handle == NULL && ncclGdrInternalDmaBufRequired()) {
       WARN("NCCL_GDRCOPY_USE_INTERNAL_DMABUF=1 but NCCL internal DMA-BUF mmap backend could not initialize");
       return ncclSystemError;
     }
@@ -184,19 +187,6 @@ exit:;
 static ncclResult_t ncclInit() {
   std::call_once(initOnceFlag, initOnceFunc);
   return initResult;
-}
-
-static ncclResult_t envInitResult = ncclSuccess;
-static std::once_flag envInitOnceFlag;
-
-static void envInitOnceFunc() {
-  NCCLCHECKGOTO(ncclEnvPluginInit(), envInitResult, exit);
-exit:;
-}
-
-ncclResult_t ncclInitEnv() {
-  std::call_once(envInitOnceFlag, envInitOnceFunc);
-  return envInitResult;
 }
 
 NCCL_API(ncclResult_t, ncclGetVersion, int* version);
@@ -291,19 +281,47 @@ void ncclCommPushCudaGdrFree(struct ncclComm* comm, void* handle) {
   comm->destructorHead = dtor;
 }
 
+static ncclResult_t ncclDestructorFnRasCounterFree(struct ncclDestructor* dtor) {
+  ncclResult_t ret = ncclGdrCudaFree(dtor->obj, dtor->comm->memManager);
+  // Diagnostic cleanup must not stop unrelated destructors. Do not retry a failed unpin.
+  dtor->comm->mappedCountersBlock = nullptr;
+  dtor->obj = nullptr;
+  if (ret != ncclSuccess)
+    ATTN("RAS progress counter cleanup failed on cudaDev %d; retaining allocation and mapping resources",
+         dtor->comm->cudaDev);
+  return ncclSuccess;
+}
+
+static void ncclCommPushRasCounterFree(struct ncclComm* comm, void* handle) {
+  struct ncclDestructor* dtor = ncclMemoryStackAlloc<struct ncclDestructor>(&comm->memPermanent);
+  dtor->fn = ncclDestructorFnRasCounterFree;
+  dtor->obj = handle;
+  dtor->comm = comm;
+  dtor->next = comm->destructorHead;
+  comm->destructorHead = dtor;
+}
+
 static ncclResult_t commFree(ncclComm_t comm) {
   int abort = 0;
   /* commFree() should not involve any sync among ranks. */
   if (comm == NULL) return ncclSuccess;
+  NCCLCHECK(ncclProgressCounterMonitorDestroy(comm));
+
+  delete comm->rawTaskQueue.bcastQueue;
+  comm->rawTaskQueue.bcastQueue = nullptr;
 
   NCCLCHECK(ncclCeFinalize(comm));
   NCCLCHECK(ncclRmaCeFinalize(comm));
+
+  NCCLCHECK(ncclRmaDevStateDestroy(comm));
 
   if (comm->symmetricSupport) {
     NCCLCHECK(ncclSymkFinalize(comm));
     NCCLCHECK(ncclDevrFinalize(comm));
   }
+  NCCLCHECK(ncclRegCleanup(comm));
   NCCLCHECK(ncclRasCommFini(comm));
+  NCCLCHECK(ncclDevrErrorQueueFree(comm));
 
   /* in commReclaim, we have guaranteed only last rank which calls ncclCommDestroy() will
    * free all intra-process communicators; therefore, we only need to focus on local
@@ -361,8 +379,10 @@ static ncclResult_t commFree(ncclComm_t comm) {
       NCCLCHECK(ncclGinFinalize(comm));
       for (int c = 0; c < MAXCHANNELS; c++) {
         if (comm->sharedRes->peers[c]) free(comm->sharedRes->peers[c]);
-        if (comm->sharedRes->devPeers[c]) ncclCudaFree(comm->sharedRes->devPeers[c], comm->memManager);
+        if (comm->sharedRes->devPeers[c] && c >= comm->sharedRes->devPeersSlabChannels)
+          ncclCudaFree(comm->sharedRes->devPeers[c], comm->memManager);
       }
+      if (comm->sharedRes->devPeersSlab) ncclCudaFree(comm->sharedRes->devPeersSlab, comm->memManager);
       free(comm->sharedRes->tpRankToLocalRank);
       NCCLCHECK(ncclStrongStreamDestruct(&comm->sharedRes->hostStream));
       NCCLCHECK(ncclStrongStreamDestruct(&comm->sharedRes->deviceStream));
@@ -396,8 +416,6 @@ static ncclResult_t commFree(ncclComm_t comm) {
   free(comm->topParentRanks);
   free(comm->topParentLocalRanks);
   free(comm->gproxyConn);
-
-  NCCLCHECK(ncclRegCleanup(comm));
 
   // Release the shared NVLS MC group only after the registration cache is cleaned.
   NCCLCHECK(ncclNvlsFree(comm));
@@ -619,18 +637,14 @@ static ncclResult_t commAlloc(struct ncclComm* comm, struct ncclComm* parent, in
   }
 
   ncclIntruQueueMpscConstruct(&comm->callbackQueue);
+  ncclIntruQueueMpscConstruct(&comm->schedCallbackQueue);
   ncclIntruQueueConstruct(&comm->legacyRegCleanupQueue);
   ncclIntruQueueConstruct(&comm->ceInitTaskQueue);
   ncclIntruQueueConstruct(&comm->suspendTaskQueue);
   ncclIntruQueueConstruct(&comm->resumeTaskQueue);
   ncclIntruQueueConstruct(&comm->rawTaskQueue.genericQueue);
-  ncclIntruQueueConstruct(&comm->rawTaskQueue.bcastQueue);
-  ncclIntruQueueConstruct(&comm->classifiedTaskQueues.symTaskQueue);
-  ncclIntruQueueConstruct(&comm->classifiedTaskQueues.legacyTaskQueue);
-  ncclIntruQueueConstruct(&comm->classifiedTaskQueues.allgathervTaskQueue);
-  ncclIntruQueueConstruct(&comm->classifiedTaskQueues.p2pTaskQueue);
-  ncclIntruQueueConstruct(&comm->classifiedTaskQueues.rmaTaskQueue);
-  ncclIntruQueueConstruct(&comm->classifiedTaskQueues.ceTaskQueue);
+  NEW_NOTHROW(comm->rawTaskQueue.bcastQueue, ncclRawTaskBcastQueueMap);
+  ncclClassifiedTaskQueuesConstruct(&comm->classifiedTaskQueues);
   ncclIntruQueueConstruct(&comm->mgmtTaskQueue);
 
   comm->regCache.pageSize = ncclOsGetPageSize();
@@ -656,59 +670,6 @@ static ncclResult_t commAlloc(struct ncclComm* comm, struct ncclComm* parent, in
   ncclIntruQueueConstruct(&comm->eventCallbackQueue);
 
   return ncclSuccess;
-}
-
-static int64_t progressCounterCalibrateGpuTimer(struct ncclComm* comm, cudaStream_t deviceStream) {
-  if (comm->cudaDev < 0 || comm->cudaDev >= kRasMaxCudaDevices) return 0;
-
-  // Cache the CPU/GPU timer offset per device. Failed calibrations are retried.
-  static std::mutex mutex;
-  static int64_t offsets[kRasMaxCudaDevices] = {};
-  int64_t offsetNs;
-  {
-    std::lock_guard<std::mutex> lock(mutex);
-    offsetNs = offsets[comm->cudaDev];
-  }
-  if (offsetNs != 0) return offsetNs;
-
-  // The kernel records %globaltimer between two clockNano() reads.
-  extern __global__ void ncclProgressCounterCaptureGpuTime(uint64_t* out);
-  bool measured = false;
-  uint64_t* dGpuNs = nullptr;
-  uint64_t hGpuNs = 0;
-  if (ncclCudaCalloc(&dGpuNs, 1, comm->memManager) == ncclSuccess) {
-    // Drain earlier initialization work before starting the CPU/GPU clock
-    // bracket. Otherwise its queueing delay would bias the midpoint estimate.
-    if (cudaStreamSynchronize(deviceStream) == cudaSuccess) {
-      int64_t cpu0 = (int64_t)clockNano();
-      void* kArgs[] = {&dGpuNs};
-      cudaError_t kerr =
-        cudaLaunchKernel((void*)ncclProgressCounterCaptureGpuTime, dim3(1), dim3(1), kArgs, 0, deviceStream);
-      if (kerr == cudaSuccess &&
-          cudaMemcpyAsync(&hGpuNs, dGpuNs, sizeof(uint64_t), cudaMemcpyDeviceToHost, deviceStream) == cudaSuccess &&
-          cudaStreamSynchronize(deviceStream) == cudaSuccess) {
-        int64_t cpu1 = (int64_t)clockNano();
-        offsetNs = ((cpu0 + cpu1) / 2) - (int64_t)hGpuNs;
-        measured = true;
-      }
-    }
-    ncclCudaFree(dGpuNs, comm->memManager);
-  }
-  if (measured) {
-    {
-      std::lock_guard<std::mutex> lock(mutex);
-      if (offsets[comm->cudaDev] == 0) offsets[comm->cudaDev] = offsetNs;
-      offsetNs = offsets[comm->cudaDev];
-    }
-    TRACE(NCCL_RAS, "NCCL progress-counter clock calibration: cudaDev %d gpuTimerOffsetNs=%ld", comm->cudaDev,
-          (long)offsetNs);
-  } else {
-    INFO(NCCL_RAS,
-         "NCCL progress-counter clock calibration failed on cudaDev %d; progress-counter age tracking disabled for "
-         "this communicator",
-         comm->cudaDev);
-  }
-  return offsetNs;
 }
 
 static ncclResult_t devCommSetup(ncclComm_t comm) {
@@ -802,21 +763,27 @@ static ncclResult_t devCommSetup(ncclComm_t comm) {
   ncclCommPushCudaHostFree(comm, comm->profiler.symWorkCompleted);
   ncclCommPushCudaHostFree(comm, comm->profiler.symWorkPhases);
 
-  // Allocate device counters and their pinned host mirror when enabled.
-  comm->gpuTimerOffsetNs = 0;
-  if (ncclParamRasEnable() == 1 && ncclParamProgressCountersEnable() != 0) {
-    // Allocate this communicator's pinned host counter mirror.
-    NCCLCHECKGOTO(ncclCudaHostCalloc(&comm->hostCountersBlock, 1), ret, fail);
-    ncclCommPushCudaHostFree(comm, comm->hostCountersBlock);
-    // Allocate this communicator's device counter block.
-    NCCLCHECKGOTO(ncclCudaCallocAsync(&comm->deviceCountersBlock, 1, deviceStream, comm->memManager), ret, fail);
-    ncclCommPushCudaFree(comm, comm->deviceCountersBlock);
-    tmpCommAndChans.comm.progressCounters = comm->deviceCountersBlock;
-    // Capture a CPU/GPU clock offset for optional timestamp consumers,
-    // calibrated once per device per process.
-    comm->gpuTimerOffsetNs = progressCounterCalibrateGpuTimer(comm, deviceStream);
+  // Allocate device counters and their CPU mirror when enabled.
+  if (ncclParamRasEnable() == 1 && ncclParamRasDeviceEnable() == 1) {
+    NCCLCHECKGOTO(ncclCalloc(&comm->hostCountersBlock, 1), ret, fail);
+    ncclCommPushFree(comm, comm->hostCountersBlock);
+    // Use the shared handle without enabling GDRCopy for FIFO/RMA paths.
+    struct ncclProgressCountersBlock* deviceCountersBlock = nullptr;
+    void* countersGdrHandle = nullptr;
+    ncclResult_t counterResult;
+    NOWARN(counterResult = ncclGdrCudaCalloc(&comm->mappedCountersBlock, &deviceCountersBlock, 1, &countersGdrHandle,
+                                             comm->memManager),
+           NCCL_RAS);
+    if (counterResult == ncclSuccess) {
+      ncclCommPushRasCounterFree(comm, countersGdrHandle);
+      tmpCommAndChans.comm.progressCounters = deviceCountersBlock;
+    } else {
+      INFO(NCCL_RAS,
+           "RAS progress counter mapping unavailable on cudaDev %d; continuing without GPU progress snapshots",
+           comm->cudaDev);
+    }
   } else {
-    TRACE(NCCL_RAS, "NCCL progress counters disabled (NCCL_RAS_ENABLE != 1 or NCCL_PROGRESS_COUNTERS != 1)");
+    TRACE(NCCL_RAS, "NCCL progress counters disabled (NCCL_RAS_ENABLE != 1 or NCCL_RAS_DEVICE_ENABLE != 1)");
   }
 
   if (comm->denseToUserRank != nullptr) {
@@ -1216,6 +1183,16 @@ cleanup:
   return ret;
 }
 
+static void ncclCommSetDefaultAlgoMask(ncclComm_t comm) {
+  comm->defaultAlgoMask = NCCL_TUNING_MASK_ALL;
+  if (!comm->nvlsSupport || (comm->config.nvlsHostMode & ncclNvlsHostModeDisableTransport)) {
+    comm->defaultAlgoMask &= ~NCCL_TUNING_MASK_NVLS_GENERAL;
+  }
+  if (!comm->nvlsSupport || (comm->config.nvlsHostMode & ncclNvlsHostModeDisableSymmetricMultimem)) {
+    comm->defaultAlgoMask &= ~NCCL_TUNING_MASK_NVLS_SYM_KERNELS;
+  }
+}
+
 static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* parent,
                                        uint64_t timers[TIMERS_INIT_COUNT]) {
   // We use 2 AllGathers
@@ -1259,6 +1236,7 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
     int localNetCountByBw;
     float localNetBw;
     int localCollNetCount;
+    int collNetUBDirect;
     int isAllNvlink;
   };
 
@@ -1295,6 +1273,13 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
   NCCLCHECKGOTO(fillInfo(comm, comm->peerInfo + rank, comm->commHash), ret, fail);
   NCCLCHECKGOTO(bootstrapAllGather(comm->bootstrap, comm->peerInfo, sizeof(struct ncclPeerInfo)), ret, fail);
   COMPILER_ATOMIC_STORE(&comm->peerInfoValid, true, std::memory_order_release);
+
+  // The RAS thread reads the comm's peerInfo, so this must follow the allgather.
+  NOWARN(ret = ncclRasCommInit(comm), NCCL_RAS);
+  if (ret != ncclSuccess) {
+    INFO(NCCL_INIT | NCCL_RAS, "Continuing in spite of a RAS initialization error");
+    ret = ncclSuccess;
+  }
 
   comm->cuMemSupport = 1;
   comm->cuMemGdrSupport = 1;
@@ -1346,6 +1331,11 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
       // NVML device is agnostic to MloPart being used. With MloPart, each partition has a different GPU UUID.
       comm->hasMultiRankNvml |= (comm->peerInfo[i].hostHash == comm->peerInfo[j].hostHash) &&
                                 (comm->peerInfo[i].nvmlDev == comm->peerInfo[j].nvmlDev);
+      // A process holding several ranks may drive them from one thread; see ncclTaskPrepare.
+      if (comm->peerInfo[i].hostHash == comm->peerInfo[j].hostHash &&
+          comm->peerInfo[i].pidHash == comm->peerInfo[j].pidHash) {
+        comm->enqueuePath = ncclEnqueuePathPending;
+      }
       if (!ncclParamMultiRankGpuEnable() && (comm->peerInfo[i].hostHash == comm->peerInfo[j].hostHash) &&
           memcmp(&comm->peerInfo[i].gpuUuid, &comm->peerInfo[j].gpuUuid, sizeof(cudaUUID_t)) == 0) {
         WARN("Multiple Ranks are using the same GPU/Partition. Set NCCL_MULTI_RANK_GPU_ENABLE=1 to enable this "
@@ -1556,6 +1546,7 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
     NCCLCHECKGOTO(ncclTopoRankToIndex(comm->topo, comm->rank, &gpu, false), ret, fail);
     NCCLCHECKGOTO(ncclTopoGetLocalNetCountByBw(comm->topo, gpu, &localNetCountByBw, &localNetBw), ret, fail);
     for (int n = 0; n < comm->topo->nodes[NET].count; n++) {
+      if (NCCL_TOPO_ID_SYSTEM_ID(comm->topo->nodes[NET].nodes[n].id) != comm->topo->systemId) continue;
       ncclNetProperties_t props;
       NCCLCHECKGOTO(comm->ncclNet->getProperties(comm->topo->nodes[NET].nodes[n].net.dev, &props), ret, fail);
       allGather3Data[rank].maxDevsPerNic = std::max(allGather3Data[rank].maxDevsPerNic, props.vProps.ndevs);
@@ -1563,6 +1554,12 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
   }
   if (collNetSupport(comm)) {
     NCCLCHECKGOTO(collNetDevices(comm, &localCollNetCount), ret, fail);
+    if (comm->config.collnetEnable) {
+      ncclNetProperties_t props = {};
+      if (comm->ncclCollNet->getProperties(0, &props) == ncclSuccess)
+        allGather3Data[rank].collNetUBDirect =
+          (props.ptrSupport & NCCL_PTR_CUDA) && (props.ptrSupport & NCCL_PTR_NO_MHANDLE);
+    }
   }
   INFO(NCCL_INIT, "Rank %d: %d Net devices", rank, localNetDeviceCount);
   INFO(NCCL_INIT, "Rank %d: %d CollNet devices", rank, localCollNetCount);
@@ -1603,6 +1600,7 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
   NCCLCHECKGOTO(ncclCalloc(&comm->rankToNode, comm->nRanks), ret, fail);
   comm->minNetCount = INT_MAX;
   comm->minLocalNetBw = allGather3Data[rank].localNetBw;
+  comm->collNetUBDirect = allGather3Data[rank].collNetUBDirect;
 
   for (int r = 0; r < nranks; r++) {
     int node;
@@ -1624,6 +1622,7 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
     }
     minLocalNetCount = std::min(minLocalNetCount, allGather3Data[r].localNetDeviceCount);
     maxLocalNetCount = std::max(maxLocalNetCount, allGather3Data[r].localNetDeviceCount);
+    comm->collNetUBDirect &= allGather3Data[r].collNetUBDirect;
     minLocalCollNetCount = std::min(minLocalCollNetCount, allGather3Data[r].localCollNetCount);
     maxLocalCollNetCount = std::max(maxLocalCollNetCount, allGather3Data[r].localCollNetCount);
     if (!allGather3Data[r].isAllNvlink) {
@@ -1770,6 +1769,7 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
   }
   if (graphs[NCCL_ALGO_COLLNET_CHAIN]->nChannels == 0) comm->config.collnetEnable = 0;
   if (graphs[NCCL_ALGO_NVLS]->nChannels == 0) comm->nvlsSupport = comm->nvlsChannels = 0;
+  ncclCommSetDefaultAlgoMask(comm);
 
   if (ncclNvlsTransportEnabled(comm)) {
     NCCLCHECKGOTO(ncclNvlsTuning(comm), ret, fail);
@@ -1793,6 +1793,7 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
       comm->config.collnetEnable = 0;
     }
   }
+  if (!comm->config.collnetEnable) comm->collNetUBDirect = 0;
   comm->isOneRPN = (comm->maxLocalRanks == 1);
 
   NCCLCHECKGOTO(ncclCalloc(&rings, nranks * MAXCHANNELS), ret, fail);
@@ -1912,21 +1913,23 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
       }
     }
 
-    // Connect to local net proxy
-    NCCLCHECKGOTO(ncclProxyConnect(comm, TRANSPORT_NET, 1, comm->rank, &proxyConn), ret, fail);
-    NCCLCHECKGOTO(ncclProxyCallBlocking(comm, &proxyConn, ncclProxyMsgSharedInit, &comm->p2pnChannels, sizeof(int),
-                                        NULL, 0),
-                  ret, fail);
+    if (nranks > 1) {
+      // Connect to local net proxy
+      NCCLCHECKGOTO(ncclProxyConnect(comm, TRANSPORT_NET, 1, comm->rank, &proxyConn), ret, fail);
+      NCCLCHECKGOTO(ncclProxyCallBlocking(comm, &proxyConn, ncclProxyMsgSharedInit, &comm->p2pnChannels, sizeof(int),
+                                          NULL, 0),
+                    ret, fail);
 
-    // Then to remote ones when using PXN
-    if (ncclPxnDisable(comm) == 0) {
-      int nranks;
-      NCCLCHECKGOTO(ncclTopoGetPxnRanks(comm, &pxnPeers, &nranks), ret, fail);
-      for (int r = 0; r < nranks; r++) {
-        NCCLCHECKGOTO(ncclProxyConnect(comm, TRANSPORT_NET, 1, pxnPeers[r], &proxyConn), ret, fail);
-        NCCLCHECKGOTO(ncclProxyCallBlocking(comm, &proxyConn, ncclProxyMsgSharedInit, &comm->p2pnChannels, sizeof(int),
-                                            NULL, 0),
-                      ret, fail);
+      // Then to remote ones when using PXN
+      if (ncclPxnDisable(comm) == 0) {
+        int nranks;
+        NCCLCHECKGOTO(ncclTopoGetPxnRanks(comm, &pxnPeers, &nranks), ret, fail);
+        for (int r = 0; r < nranks; r++) {
+          NCCLCHECKGOTO(ncclProxyConnect(comm, TRANSPORT_NET, 1, pxnPeers[r], &proxyConn), ret, fail);
+          NCCLCHECKGOTO(ncclProxyCallBlocking(comm, &proxyConn, ncclProxyMsgSharedInit, &comm->p2pnChannels,
+                                              sizeof(int), NULL, 0),
+                        ret, fail);
+        }
       }
     }
 
@@ -1987,12 +1990,15 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
   }
 
   NCCLCHECKGOTO(ncclTopoPathAllDirectNVLink(comm->topo, &comm->isAllDirectNvlink), ret, fail);
+  // Tuning needs the LSA team size before the device runtime is initialized.
+  comm->devrState.lsaTeamSize = computeLsaTeamSize(comm);
   comm->globalGinSupport = NCCL_GIN_CONNECTION_NONE;
   if (globalGinTypeBitMask && comm->cuMemGdrSupport && !comm->hasMloPart) {
     NCCLCHECKGOTO(ncclGinSetDefaultBackend(comm, globalGinTypeBitMask), ret, fail);
     if (globalCrossNicSupport) {
       comm->globalGinSupport = NCCL_GIN_CONNECTION_FULL;
-    } else if (comm->contiguousRanksPerHost != INT_MAX) {
+    } else if (comm->contiguousRanksPerHost != INT_MAX &&
+               computeLsaTeamSize(comm) % comm->contiguousRanksPerHost == 0) {
       comm->globalGinSupport = NCCL_GIN_CONNECTION_RAIL;
     }
   }
@@ -2026,7 +2032,7 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
 
     if (comm->globalRmaProxySupport && comm->config.numRmaCtx > 0) {
       if (comm->rmaUserCtxStride <= 0 || comm->nRanks % comm->rmaUserCtxStride != 0 ||
-          comm->rmaUserCtxStride % comm->rmaBaseStride != 0) {
+          (envUserStride != NCCL_CONFIG_UNDEF_INT && comm->rmaUserCtxStride % comm->rmaBaseStride != 0)) {
         WARN("Invalid RMA user context stride %d (nRanks=%d, baseStride=%d)", comm->rmaUserCtxStride, comm->nRanks,
              comm->rmaBaseStride);
         ret = ncclInvalidArgument;
@@ -2043,9 +2049,15 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
           goto fail;
         }
       }
+
+      if (comm->rmaUserCtxStride % comm->rmaBaseStride != 0) {
+        INFO(NCCL_INIT, "Disabling network RMA: default user context stride %d is incompatible with base stride %d",
+             comm->rmaUserCtxStride, comm->rmaBaseStride);
+        comm->globalRmaProxySupport = false;
+      }
     }
 
-    // at this point in the code, we now have a validated Base Stride (comm->rmaBaseStride) and User/Context Stride (comm->rmaUserCtxStride)!
+    // Report the resolved strides and whether network RMA is supported.
     INFO(NCCL_INIT,
          "Rank %d RMA strides: baseStride %d userCtxStride %d defaultUserStride %d networkRmaSupport %d "
          "(crossNic %d contiguousRanksPerHost %d numRmaCtx %d)",
@@ -2054,8 +2066,15 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
   }
 
   isOneLsaTeams = ncclDevrIsOneLsaTeam(comm);
-  comm->symmetricSupport = comm->isAllCudaP2p && ncclParamWinEnable() && ncclCuMemEnable() &&
-                           (comm->globalGinSupport != NCCL_GIN_CONNECTION_NONE || isOneLsaTeams);
+  comm->symmetricSupport = comm->isAllCudaP2p && ncclParamWinEnable() && ncclCuMemEnable();
+  // Without GIN, a single LSA or CFT team must span the communicator.
+  if (comm->symmetricSupport && !isOneLsaTeams && comm->globalGinSupport == NCCL_GIN_CONNECTION_NONE) {
+    int cftSize = 0, cftMcSize = 0;
+    if (comm->gpuCftSupport != 0) {
+      NCCLCHECKGOTO(computeCftSizes(comm, &cftSize, &cftMcSize), ret, fail);
+    }
+    comm->symmetricSupport = cftSize == comm->nRanks;
+  }
 
   comm->hostRmaSupport =
     comm->config.numRmaCtx > 0 && comm->symmetricSupport && (isOneLsaTeams || comm->globalRmaProxySupport);
@@ -2070,6 +2089,10 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
   comm->ceColl.baseUCSymReadyPtr = NULL;
   comm->ceColl.baseUCSymComplPtr = NULL;
   comm->ceColl.initialized = false;
+
+  // The RMA handle must be retrievable before RMA is initialized,
+  // so its target is allocated here and populated later by ncclRmaDevStatePublish.
+  NCCLCHECKGOTO(ncclRmaDevStateCreate(comm), ret, fail);
 
   // Call devCommSetup before the last barrier, making sure we don't have a thread running in front and starting to
   // launch NCCL kernels before all cuda mem allocation is complete. That could cause a deadlock.
@@ -2321,6 +2344,7 @@ static ncclResult_t ncclCommInitRankFunc(struct ncclAsyncJob* job_) {
 
   // Start the NCCL progress counter monitor that refreshes host counter mirrors.
   if (ncclProgressCounterMonitorInit(comm) != ncclSuccess) {
+    COMPILER_ATOMIC_STORE(&comm->rasCounterMonitorState, ncclCounterInitFailed, std::memory_order_release);
     INFO(NCCL_RAS,
          "NCCL progress counter monitor initialization failed on cudaDev %d; "
          "continuing without progress-counter mirroring",
@@ -2371,6 +2395,10 @@ exit:
   return res;
 fail:
   COMPILER_ATOMIC_STORE(&comm->initState, res, std::memory_order_release);
+  // A failed split/shrink child can be freed before its parent: unlink its abort flag from the parent.
+  if (job->parent && !job->isGrow && job->parent->childAbortFlag == comm->abortFlag) {
+    COMPILER_ATOMIC_STORE(&job->parent->childAbortFlag, static_cast<uint32_t*>(nullptr), std::memory_order_release);
+  }
   goto exit;
 }
 
@@ -2974,10 +3002,6 @@ static void ncclCommInitJobFree(void* _job) {
 
 static ncclResult_t ncclCommInitRankDev(ncclComm_t* newcomm, int nranks, int nId, ncclUniqueId* commId, int myrank,
                                         int cudaDev, ncclConfig_t* config, const char funcName[]) {
-  if (nId <= 0 || nId > nranks) {
-    WARN("improper usage of ncclCommInitRank: nId = %d, nranks=%d", nId, nranks);
-    return ncclInvalidArgument;
-  }
   ncclResult_t res = ncclSuccess;
   const char* commIdEnv = NULL;
   ncclComm_t comm = NULL;
@@ -2997,8 +3021,15 @@ static ncclResult_t ncclCommInitRankDev(ncclComm_t* newcomm, int nranks, int nId
 
   NCCLCHECKGOTO(PtrCheck(newcomm, "CommInitRank", "newcomm"), res, fail);
   NCCLCHECKGOTO(PtrCheck(config, "CommInitRank", "config"), res, fail);
+  NCCLCHECKGOTO(PtrCheck(commId, "CommInitRank", "commId"), res, fail);
   if (nranks < 1 || myrank < 0 || myrank >= nranks) {
     WARN("Invalid rank requested : %d/%d", myrank, nranks);
+    res = ncclInvalidArgument;
+    goto fail;
+  }
+  // Checked here rather than on entry so that the fail path sets *newcomm to NULL for the callers.
+  if (nId <= 0 || nId > nranks) {
+    WARN("improper usage of ncclCommInitRank: nId = %d, nranks=%d", nId, nranks);
     res = ncclInvalidArgument;
     goto fail;
   }
@@ -3088,7 +3119,7 @@ ncclResult_t ncclCommInitRank(ncclComm_t* newcomm, int nranks, ncclUniqueId comm
 
 exit:
   ncclGroupErrCheck(ret);
-  NCCLCHECK(ncclGroupEndInternal());
+  NCCLCHECKUPDATE(ncclGroupEndInternal(), ret);
   return ret;
 fail:
   goto exit;
@@ -3109,7 +3140,7 @@ ncclResult_t ncclCommInitAll(ncclComm_t* comms, int ndev, const int* devlist) {
 
   CUDACHECK(cudaGetDevice(&oldDev));
   NCCLCHECKGOTO(PtrCheck(comms, "CommInitAll", "comms"), ret, fail);
-  if (ndev < 0) {
+  if (ndev <= 0) {
     WARN("Invalid device count requested : %d", ndev);
     ret = ncclInvalidArgument;
     goto fail;
@@ -3193,11 +3224,8 @@ ncclResult_t ncclCommInitRankConfig(ncclComm_t* newcomm, int nranks, ncclUniqueI
 
 exit:
   ncclGroupErrCheck(ret);
-  NCCLCHECK(ncclGroupEndInternal());
+  NCCLCHECKUPDATE(ncclGroupEndInternal(), ret);
   if (newcomm && *newcomm) {
-    if (!(*newcomm)->config.blocking) {
-      (void)ncclCommGetAsyncError(*newcomm, &ret);
-    }
     NVTX3_RANGE_ADD_PAYLOAD(CommInitRankConfig, NcclNvtxParamsCommInitRankSchema,
                             NVTX3_PAYLOAD((*newcomm)->commHash, nranks, myrank, cudaDev));
   }
@@ -3230,11 +3258,8 @@ ncclResult_t ncclCommInitRankScalable(ncclComm_t* newcomm, int nranks, int myran
 
 exit:
   ncclGroupErrCheck(ret);
-  NCCLCHECK(ncclGroupEndInternal());
+  NCCLCHECKUPDATE(ncclGroupEndInternal(), ret);
   if (newcomm && *newcomm) {
-    if (!(*newcomm)->config.blocking) {
-      (void)ncclCommGetAsyncError(*newcomm, &ret);
-    }
     NVTX3_RANGE_ADD_PAYLOAD(CommInitRankScalable, NcclNvtxParamsCommInitRankSchema,
                             NVTX3_PAYLOAD((*newcomm)->commHash, nranks, myrank, cudaDev));
   }
@@ -3248,6 +3273,7 @@ static ncclResult_t commDestroySync(struct ncclAsyncJob* job_) {
   struct ncclCommFinalizeAsyncJob* job = (struct ncclCommFinalizeAsyncJob*)job_;
   ncclComm_t comm = job->comm;
   ncclResult_t ret = ncclSuccess;
+  ncclResult_t regResult = ncclSuccess;
 
   CUDACHECKGOTO(cudaSetDevice(comm->cudaDev), ret, fail);
 
@@ -3266,9 +3292,13 @@ static ncclResult_t commDestroySync(struct ncclAsyncJob* job_) {
 
     NCCLCHECKGOTO(ncclCommPollEventCallbacks(comm, true), ret, fail);
     NCCLCHECKGOTO(ncclCommPollCallbacks(comm, false), ret, fail);
+    NCCLCHECKGOTO(ncclSchedPollCallbacks(comm), ret, fail);
     // And keep polling until all graphs referencing us die.
     while (comm->localPersistentRefs != 0) {
       NCCLCHECKGOTO(ncclCommPollCallbacks(comm, /*waitSome=*/true), ret, fail);
+    }
+    while (comm->captureRef != 0) {
+      NCCLCHECKGOTO(ncclSchedPollCallbacks(comm), ret, fail);
     }
     while (!ncclIntruQueueEmpty(&comm->legacyRegCleanupQueue)) {
       struct ncclCommCallback* cb = ncclIntruQueueDequeue(&comm->legacyRegCleanupQueue);
@@ -3277,6 +3307,9 @@ static ncclResult_t commDestroySync(struct ncclAsyncJob* job_) {
              comm->commHash, comm->rank);
       }
     }
+    // Release proxy-backed resources before shutdown, but keep records until
+    // CE/RMA and other window owners drop their registration handles in commFree.
+    NCCLCHECKIGNORE(ncclRegFinalize(comm), regResult);
     if (COMPILER_ATOMIC_LOAD(comm->abortFlag, std::memory_order_acquire) == 0) {
       int* hostRanks;
       int hostRank = 0;
@@ -3313,6 +3346,7 @@ static ncclResult_t commDestroySync(struct ncclAsyncJob* job_) {
   }
 
 exit:
+  if (regResult != ncclSuccess && ret == ncclSuccess) ret = regResult;
   return ret;
 fail:
   goto exit;
@@ -3320,11 +3354,13 @@ fail:
 
 static ncclResult_t commCleanup(ncclComm_t comm) {
   CUDACHECK(cudaSetDevice(comm->cudaDev));
-  // Stop the counter monitor before freeing counter buffers.
-  NCCLCHECK(ncclProgressCounterMonitorDestroy(comm));
   NCCLCHECK(ncclTuningFinalize(comm));
-  NCCLCHECK(commFree(comm));
-  return ncclSuccess;
+  // Revoke and incomplete initialization can bypass normal finalization.
+  // Retain records for window teardown, even if backend deregistration fails.
+  ncclResult_t ret = ncclSuccess;
+  NCCLCHECKIGNORE(ncclRegFinalize(comm), ret);
+  NCCLCHECKIGNORE(commFree(comm), ret);
+  return ret;
 }
 
 NCCL_API(ncclResult_t, ncclCommFinalize, ncclComm_t comm);
@@ -3365,11 +3401,8 @@ ncclResult_t ncclCommFinalize(ncclComm_t comm) {
 
 exit:
   ncclGroupErrCheck(ret);
-  NCCLCHECK(ncclGroupEndInternal());
+  NCCLCHECKUPDATE(ncclGroupEndInternal(), ret);
   if (comm) {
-    if (!comm->config.blocking && ret == ncclSuccess) {
-      NCCLCHECK(ncclCommGetAsyncError(comm, &ret));
-    }
     NVTX3_RANGE_ADD_PAYLOAD(CommFinalize, NcclNvtxParamsCommFinalizeSchema, NVTX3_PAYLOAD(comm->commHash));
   }
   return ret;
@@ -3506,6 +3539,8 @@ static ncclResult_t setCommAbortFlags(ncclComm_t comm, int value) {
   }
   COMPILER_ATOMIC_STORE(comm->abortFlag, uval, std::memory_order_release);
   COMPILER_ATOMIC_STORE(comm->abortFlagDev, uval, std::memory_order_release);
+  // The tuner OOB state is not reused after an abort, so its flag is only ever set.
+  if (value) ncclTunerOobAbort(comm);
   return ncclSuccess;
 }
 
@@ -3527,6 +3562,7 @@ static ncclResult_t commRevokeAsync(struct ncclAsyncJob* job_) {
   NCCLCHECKGOTO(ncclStrongStreamSynchronize(&comm->sharedRes->deviceStream), res, exit);
   NCCLCHECKGOTO(ncclCommPollEventCallbacks(comm, /*waitSome=*/true), res, exit);
   NCCLCHECKGOTO(ncclCommPollCallbacks(comm, /*waitSome=*/false), res, exit);
+  NCCLCHECKGOTO(ncclSchedPollCallbacks(comm), res, exit);
   {
     ncclResult_t _tmpret = ncclSuccess;
     if ((_tmpret = ncclProxyStop(comm)) != ncclSuccess) {
@@ -3541,7 +3577,6 @@ static ncclResult_t commRevokeAsync(struct ncclAsyncJob* job_) {
       }
     }
   }
-  NCCLCHECKGOTO(setCommAbortFlags(comm, 0), res, exit);
 exit:
   (void)ncclCommSetAsyncError(comm, res);
   INFO(NCCL_DESTROY, "CommRevokeAsync END comm %p result %d", comm, res);
@@ -3596,11 +3631,8 @@ ncclResult_t ncclCommRevoke(ncclComm_t comm, int revokeFlags) {
 
 exit:
   ncclGroupErrCheck(res);
-  NCCLCHECK(ncclGroupEndInternal());
+  NCCLCHECKUPDATE(ncclGroupEndInternal(), res);
   if (comm) {
-    if (!comm->config.blocking) {
-      NCCLCHECK(ncclCommGetAsyncError(comm, &res));
-    }
     NVTX3_RANGE_ADD_PAYLOAD(CommRevoke, NcclNvtxParamsCommInitRankSchema,
                             NVTX3_PAYLOAD(comm->commHash, nranks, rank, cudaDev));
   }
@@ -3675,11 +3707,11 @@ static ncclResult_t ncclCommInitChildComm(ncclComm_t comm, ncclComm_t* newcomm, 
 
   int oldDev;
   CUDACHECK(cudaGetDevice(&oldDev));
-  NCCLCHECKGOTO(CommCheck(comm, caller, "comm"), res, exit);
   NCCLCHECKGOTO(PtrCheck(newcomm, caller, "newcomm"), res, exit);
-  NCCLCHECKGOTO(ncclCommEnsureReady(comm), res, exit);
-  /* *newcomm should be NCCL_COMM_NULL until comm split fully completes. */
+  /* *newcomm should be NCCL_COMM_NULL until comm split fully completes; the callers read it on every exit. */
   *newcomm = NCCL_COMM_NULL;
+  NCCLCHECKGOTO(CommCheck(comm, caller, "comm"), res, exit);
+  NCCLCHECKGOTO(ncclCommEnsureReady(comm), res, exit);
   if (isShrink) {
     NCCLCHECKGOTO(PtrCheck(excludeRanksList, caller, "excludeRanksList"), res, exit);
     NCCLCHECKGOTO(excludeRanksCount > 0 ? ncclSuccess : ncclInvalidArgument, res, exit);
@@ -3811,15 +3843,15 @@ ncclResult_t ncclCommShrink(ncclComm_t comm, int* excludeRanksList, int excludeR
   if (shrinkFlags & NCCL_SHRINK_ABORT) {
     NCCLCHECKGOTO(setCommAbortFlags(comm, 1), res, exit);
     NCCLCHECKGOTO(ncclStrongStreamSynchronize(&comm->sharedRes->deviceStream), res, exit);
-    NCCLCHECKGOTO(setCommAbortFlags(comm, 0), res, exit);
   }
+  NCCLCHECKGOTO(setCommAbortFlags(comm, 0), res, exit);
   NCCLCHECKGOTO(ncclCommInitChildComm(comm, newcomm, /*isShrink=*/true, shrinkFlags, /*color=*/0, /*key=*/comm->rank,
                                       excludeRanksList, excludeRanksCount, config, __func__),
                 res, exit);
 
 exit:
   (void)ncclGroupErrCheck(res);
-  NCCLCHECK(ncclGroupEndInternal());
+  NCCLCHECKUPDATE(ncclGroupEndInternal(), res);
 
   if (newcomm && *newcomm) {
     NVTX3_RANGE_ADD_PAYLOAD(CommShrink, NcclNvtxParamsCommShrinkSchema,
@@ -4000,7 +4032,7 @@ exit:
                                           (*newcomm)->cudaDev));
   }
   (void)ncclGroupErrCheck(res);
-  NCCLCHECK(ncclGroupEndInternal());
+  NCCLCHECKUPDATE(ncclGroupEndInternal(), res);
   return res;
 
 fail:
@@ -4030,13 +4062,15 @@ ncclResult_t ncclCommSplit(ncclComm_t comm, int color, int key, ncclComm_t* newc
 
   ncclResult_t res = ncclSuccess;
   NCCLCHECK(ncclGroupStartInternal());
+  NCCLCHECKGOTO(PtrCheck(comm, "ncclCommSplit", "comm"), res, exit);
+  NCCLCHECKGOTO(setCommAbortFlags(comm, 0), res, exit); /* allow split after revoke */
   NCCLCHECKGOTO(ncclCommInitChildComm(comm, newcomm, /*isShrink=*/false, /*shrink mode=*/NCCL_SHRINK_DEFAULT, color,
                                       key, NULL, 0, config, __func__),
                 res, exit);
 
 exit:
   (void)ncclGroupErrCheck(res);
-  NCCLCHECK(ncclGroupEndInternal());
+  NCCLCHECKUPDATE(ncclGroupEndInternal(), res);
 
   if (newcomm && *newcomm) {
     NVTX3_RANGE_ADD_PAYLOAD(CommSplit, NcclNvtxParamsCommSplitSchema,
@@ -4086,7 +4120,12 @@ ncclResult_t ncclCommGetAsyncError(ncclComm_t comm, ncclResult_t* asyncError) {
   NCCLCHECK(CommCheck(comm, "ncclGetAsyncError", "comm"));
   NCCLCHECK(PtrCheck(asyncError, "ncclGetAsyncError", "asyncError"));
 
-  *asyncError = COMPILER_ATOMIC_LOAD(&comm->asyncResult, std::memory_order_acquire);
+  ncclResult_t deviceError;
+  bool deviceErrorFromQueue;
+  NCCLCHECK(ncclDevrPollDeviceError(comm, &deviceError, &deviceErrorFromQueue));
+  *asyncError = deviceErrorFromQueue ? deviceError : ncclSuccess;
+
+  if (*asyncError == ncclSuccess) *asyncError = COMPILER_ATOMIC_LOAD(&comm->asyncResult, std::memory_order_acquire);
   if (*asyncError == ncclSuccess && comm->proxyState) {
     *asyncError = COMPILER_ATOMIC_LOAD(&comm->proxyState->asyncResult, std::memory_order_acquire);
   }
@@ -4108,6 +4147,8 @@ ncclResult_t ncclCommGetAsyncError(ncclComm_t comm, ncclResult_t* asyncError) {
       }
     }
   }
+
+  if (*asyncError == ncclSuccess) *asyncError = deviceError;
 
   /* if there is linked group job, we should complete it. */
   if (*asyncError == ncclSuccess && comm->groupJob) {

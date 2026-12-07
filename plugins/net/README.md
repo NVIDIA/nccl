@@ -53,12 +53,12 @@ ease the implementation.
 ## Application buffers without registration handles
 
 A CollNet plugin can set `NCCL_PTR_NO_MHANDLE` in its v13
-`getProperties().ptrSupport` flags alongside `NCCL_PTR_HOST` or `NCCL_PTR_CUDA`.
-The flag covers the host/CUDA memory types advertised by the plugin. It is a
-plugin-wide promise: the initialized backend must support the following contract
-on every exposed device and report the same flag value from every valid
-`getProperties(dev)` call. Other properties remain device-specific. If only a
-subset of devices supports the contract, clear the flag for all devices.
+`getProperties().ptrSupport` flags alongside `NCCL_PTR_HOST`, `NCCL_PTR_CUDA` or
+`NCCL_PTR_DMABUF`. The flag covers the host/GPU memory types advertised by the
+plugin. It is a plugin-wide promise: the initialized backend must support the
+following contract on every exposed device and report the same flag value from
+every valid `getProperties(dev)` call. Other properties remain device-specific.
+If only a subset of devices supports the contract, clear the flag for all devices.
 
 - Implemented collective callbacks accept application buffers with null NCCL
   registration handles: `iallreduce` (`sendMhandle`, `recvMhandle`), `iallgather`
@@ -73,8 +73,8 @@ subset of devices supports the contract, clear the flag for all devices.
   through the normal completion lifecycle.
 
 NCCL currently supports CUDA application buffers with CollNetDirect and
-CollNetChain for one rank per NCCL topology node. It requires both
-`NCCL_PTR_CUDA` and `NCCL_PTR_NO_MHANDLE`.
+CollNetChain for one rank per NCCL topology node. It requires
+`NCCL_PTR_NO_MHANDLE` together with either `NCCL_PTR_CUDA` or `NCCL_PTR_DMABUF`.
 
 This capability requires NCCL with Net/CollNet plugin API v13 support and a
 plugin exporting `ncclCollNetPlugin_v13`. API v12 and earlier do not enable it;

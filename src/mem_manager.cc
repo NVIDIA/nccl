@@ -24,9 +24,318 @@
 #include <string.h>
 #include <stdlib.h>
 #include <mutex>
+#include <condition_variable>
+#include <deque>
+#include <thread>
+#include <vector>
+#include <errno.h>
+
+#define NCCL_MEM_MANAGER_RESUME_MAX_PRODUCERS 8
 
 // Internal parameter to disable memory manager for testing
 NCCL_PARAM(MemManagerDisable, "DISABLE_MEM_MANAGER", 0);
+NCCL_PARAM(MemManagerResumePipeline, "MEM_MANAGER_RESUME_PIPELINE", 1);
+NCCL_PARAM(MemManagerResumeProducers, "MEM_MANAGER_RESUME_PRODUCERS", 4);
+
+namespace {
+
+struct ImportStats {
+  int expected = 0, restored = 0, failed = 0;
+  size_t expectedBytes = 0, restoredBytes = 0, failedBytes = 0;
+};
+
+struct ImportTask {
+  ncclDynMemEntry* entry;
+  ncclIpcFd fd;
+};
+
+struct ImportQueue {
+  std::mutex mutex;
+  std::condition_variable cond;
+  std::deque<ImportTask> tasks;
+  int remainingProducers = 0;
+  bool done = false;
+
+  void init(int producers) {
+    std::lock_guard<std::mutex> lock(mutex);
+    remainingProducers = producers;
+    done = producers == 0;
+  }
+
+  void push(ImportTask task) {
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      tasks.push_back(task);
+    }
+    cond.notify_one();
+  }
+
+  bool pop(ImportTask* task) {
+    std::unique_lock<std::mutex> lock(mutex);
+    cond.wait(lock, [&] { return done || !tasks.empty(); });
+    if (tasks.empty()) return false;
+    *task = tasks.front();
+    tasks.pop_front();
+    return true;
+  }
+
+  void producerDone(int count) {
+    bool finished = false;
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      remainingProducers -= count;
+      if (remainingProducers == 0) {
+        done = true;
+        finished = true;
+      }
+    }
+    if (finished) cond.notify_all();
+  }
+};
+
+struct GetFdTask {
+  ncclDynMemEntry* entry;
+  CUmemGenericAllocationHandle handle;
+};
+
+struct GetFdWorker {
+  ImportQueue* queue;
+  ncclComm* comm;
+  std::vector<GetFdTask> tasks;
+  int noWarn;  // Inherit the caller's thread-local warning suppression setting.
+  int failed = 0;
+  size_t failedBytes = 0;
+  ncclResult_t result = ncclSuccess;
+};
+
+static ncclDynMemP2pHandleInfo* findPeerInfo(ncclDynMemEntry* entry, ncclDynMemP2pHandleInfo* infos, int count) {
+  for (int i = 0; i < count; ++i) {
+    if (infos[i].ownerRank == entry->desc.imported.ownerRank &&
+        infos[i].ptr == entry->desc.imported.ownerPtr && infos[i].size == entry->size) return infos + i;
+  }
+  return nullptr;
+}
+
+static ncclResult_t importBuffer(const ImportTask& task, int cudaDev, ImportStats* stats) {
+  CUmemGenericAllocationHandle handle = 0;
+  ncclResult_t result = ncclSuccess, mapResult = ncclSuccess;
+  CUresult imported = CUPFN(cuMemImportFromShareableHandle(&handle, (void*)(uintptr_t)task.fd,
+                                                           CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR));
+  int closed = ncclIpcFdClose(task.fd);
+  if (closed != 0) WARN("MemManager: Pipeline FD close failed: %s", strerror(errno));
+  if (imported != CUDA_SUCCESS) {
+    ++stats->failed;
+    stats->failedBytes += task.entry->size;
+    WARN("MemManager: cuMemImportFromShareableHandle failed for ptr=%p (curet=%d)", task.entry->ptr, imported);
+    return ncclUnhandledCudaError;
+  }
+  if (closed != 0) {
+    result = ncclSystemError;
+    goto cleanup;
+  }
+  mapResult = ncclCuMemMapAndSetAccess(task.entry->ptr, task.entry->size, handle, cudaDev);
+  if (mapResult != ncclSuccess) {
+    result = mapResult;
+    goto cleanup;
+  }
+  task.entry->handle = handle;
+  task.entry->state = ncclDynMemStateActive;
+  ++stats->restored;
+  stats->restoredBytes += task.entry->size;
+  TRACE(NCCL_ALLOC, "MemManager: Successfully re-imported peer buffer ptr=%p from rank %d", task.entry->ptr,
+        task.entry->desc.imported.ownerRank);
+  return ncclSuccess;
+
+cleanup:
+  ++stats->failed;
+  stats->failedBytes += task.entry->size;
+  if (CUPFN(cuMemRelease(handle)) != CUDA_SUCCESS) {
+    WARN("MemManager: Pipeline rollback failed ptr=%p handle=%llx", task.entry->ptr, (unsigned long long)handle);
+    return result;
+  }
+  if (mapResult != ncclSuccess) {
+    WARN("MemManager: ncclCuMemMapAndSetAccess failed for re-imported ptr=%p", task.entry->ptr);
+  }
+  return result;
+}
+
+static void getFdWorker(GetFdWorker* worker) {
+  ncclDebugNoWarn = worker->noWarn;
+  for (auto& task : worker->tasks) {
+    if (COMPILER_ATOMIC_LOAD(worker->comm->abortFlag, std::memory_order_acquire)) break;
+    const int owner = task.entry->desc.imported.ownerRank;
+    ncclIpcFd fd = NCCL_INVALID_IPC_FD;
+    ncclResult_t got = ncclProxyClientGetFdBlocking(worker->comm, owner, &task.handle, &fd);
+    const bool failed = got != ncclSuccess || fd == NCCL_INVALID_IPC_FD;
+    const bool aborted = COMPILER_ATOMIC_LOAD(worker->comm->abortFlag, std::memory_order_acquire);
+    if (failed || aborted) {
+      if (fd != NCCL_INVALID_IPC_FD && ncclIpcFdClose(fd) != 0) {
+        WARN("MemManager: Pipeline FD close failed: %s", strerror(errno));
+        worker->result = ncclSystemError;
+      }
+      if (failed) {
+        ++worker->failed;
+        worker->failedBytes += task.entry->size;
+        worker->result = got != ncclSuccess ? got : ncclSystemError;
+        WARN("MemManager: Failed to get FD from rank %d for ptr=%p", owner, task.entry->ptr);
+      }
+      if (aborted || worker->result != ncclSuccess) break;
+      continue;
+    }
+    worker->queue->push({task.entry, fd});
+  }
+  worker->queue->producerDone(1);
+}
+
+static ncclResult_t reimportPeers(ncclComm* comm, ncclDynMemP2pHandleInfo* infos, int count,
+                                  bool* pipelineUsed, ImportStats* stats) {
+  const int64_t enabled = ncclParamMemManagerResumePipeline();
+  const int64_t requestedProducers = ncclParamMemManagerResumeProducers();
+  if ((enabled != 0 && enabled != 1) ||
+      requestedProducers < 1 || requestedProducers > NCCL_MEM_MANAGER_RESUME_MAX_PRODUCERS) {
+    WARN("MemManager: Invalid resume parameters (NCCL_MEM_MANAGER_RESUME_PIPELINE=%lld, "
+         "NCCL_MEM_MANAGER_RESUME_PRODUCERS=%lld)",
+         (long long)enabled, (long long)requestedProducers);
+    return ncclInvalidArgument;
+  }
+  if (enabled == 0) return ncclSuccess;
+
+  int matchedTasks = 0;
+  for (auto* entry = comm->memManager->entries; entry; entry = entry->next) {
+    if (!entry->isImportedFromPeer || entry->state != ncclDynMemStateReleased) continue;
+    auto* info = findPeerInfo(entry, infos, count);
+    // Leave the entire batch to the serial path if any peer handle is not POSIX FD.
+    if (entry->handleType != CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR ||
+        (info && info->handleType != CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR)) return ncclSuccess;
+    if (info) ++matchedTasks;
+  }
+  if (matchedTasks == 0) return ncclSuccess;
+  CUcontext current = nullptr;
+  if (CUPFN(cuCtxGetCurrent(&current)) != CUDA_SUCCESS || !current) return ncclUnhandledCudaError;
+
+  ncclResult_t result = ncclSuccess;
+  std::vector<GetFdTask> pendingTasks;
+  std::vector<int> ownerIdx(comm->nRanks, -1), owners;
+  for (auto* entry = comm->memManager->entries; entry; entry = entry->next) {
+    if (COMPILER_ATOMIC_LOAD(comm->abortFlag, std::memory_order_acquire)) return ncclInternalError;
+    if (!entry->isImportedFromPeer || entry->state != ncclDynMemStateReleased) continue;
+    auto* info = findPeerInfo(entry, infos, count);
+    const int owner = entry->desc.imported.ownerRank;
+    if (!info) {
+      ++stats->failed;
+      stats->failedBytes += entry->size;
+      result = ncclInternalError;
+      WARN("MemManager: Could not find matching handle info for ptr=%p from rank %d", entry->ptr, owner);
+      continue;
+    }
+    if (comm->peerInfo && comm->peerInfoValid && comm->peerInfo[owner].hostHash != comm->peerInfo[comm->rank].hostHash) {
+      ++stats->failed;
+      stats->failedBytes += entry->size;
+      result = ncclInvalidUsage;
+      WARN("MemManager: Cannot re-import peer buffer from rank %d (different node) using POSIX FD - skipping", owner);
+      continue;
+    }
+    pendingTasks.push_back({entry, info->handleData});
+    if (ownerIdx[owner] < 0) {
+      ownerIdx[owner] = static_cast<int>(owners.size());
+      owners.push_back(owner);
+    }
+  }
+  int readyOwners = 0;
+  for (int owner : owners) {
+    if (COMPILER_ATOMIC_LOAD(comm->abortFlag, std::memory_order_acquire)) return ncclInternalError;
+    auto* conn = &comm->gproxyConn[owner];
+    const ncclResult_t connected = conn->initialized ? ncclSuccess :
+      ncclProxyConnect(comm, TRANSPORT_P2P, 1, owner, conn);
+    if (connected != ncclSuccess) {
+      for (const auto& task : pendingTasks) {
+        if (task.entry->desc.imported.ownerRank != owner) continue;
+        ++stats->failed;
+        stats->failedBytes += task.entry->size;
+      }
+    }
+    if (COMPILER_ATOMIC_LOAD(comm->abortFlag, std::memory_order_acquire)) return ncclInternalError;
+    if (connected != ncclSuccess) {
+      result = connected;
+      WARN("MemManager: Failed to connect to rank %d for peer FD requests", owner);
+      ownerIdx[owner] = -1;
+      continue;
+    }
+    ownerIdx[owner] = readyOwners++;
+  }
+
+  ImportQueue queue;
+  GetFdWorker getFdWorkers[NCCL_MEM_MANAGER_RESUME_MAX_PRODUCERS];
+  int producers = static_cast<int>(requestedProducers);
+  if (producers > readyOwners) producers = readyOwners;
+  for (const auto& task : pendingTasks) {
+    const int slot = ownerIdx[task.entry->desc.imported.ownerRank];
+    if (slot < 0) continue;
+    getFdWorkers[slot % producers].tasks.push_back(task);
+  }
+  for (int i = 0; i < producers; ++i) {
+    getFdWorkers[i].queue = &queue;
+    getFdWorkers[i].comm = comm;
+    getFdWorkers[i].noWarn = ncclDebugNoWarn;
+  }
+
+  ncclResult_t consumerResult = ncclSuccess;
+  std::thread getFdThreads[NCCL_MEM_MANAGER_RESUME_MAX_PRODUCERS];
+  int getFdStarted = 0;
+  *pipelineUsed = true;
+  queue.init(producers);
+  for (int i = 0; i < producers; ++i) {
+    bool threadFailed = false;
+    STDTHREADCREATE_IMPL(getFdThreads[i], getFdWorker, threadFailed = true, &getFdWorkers[i]);
+    if (threadFailed) {
+      result = ncclSystemError;
+      queue.producerDone(producers - i);
+      break;
+    }
+    ++getFdStarted;
+  }
+
+  // The calling thread acts as the consumer.
+  ImportTask task;
+  while (queue.pop(&task)) {
+    if (COMPILER_ATOMIC_LOAD(comm->abortFlag, std::memory_order_acquire)) {
+      if (ncclIpcFdClose(task.fd) != 0) {
+        WARN("MemManager: Pipeline FD close failed: %s", strerror(errno));
+        consumerResult = ncclSystemError;
+      }
+      break;
+    }
+    consumerResult = importBuffer(task, comm->cudaDev, stats);
+    if (consumerResult != ncclSuccess) break;
+  }
+
+  for (int i = 0; i < getFdStarted; ++i) {
+    ncclResult_t joinResult = ncclThreadJoin(getFdThreads[i]);
+    if (joinResult != ncclSuccess && result == ncclSuccess) result = joinResult;
+  }
+  for (const auto& task : queue.tasks) {
+    if (ncclIpcFdClose(task.fd) != 0) {
+      WARN("MemManager: Pipeline FD close failed: %s", strerror(errno));
+      result = ncclSystemError;
+    }
+  }
+  for (int i = 0; i < producers; ++i) {
+    stats->failed += getFdWorkers[i].failed;
+    stats->failedBytes += getFdWorkers[i].failedBytes;
+    if (result == ncclSuccess) result = getFdWorkers[i].result;
+  }
+  if (result == ncclSuccess) result = consumerResult;
+  if (result != ncclSuccess) return result;
+  return COMPILER_ATOMIC_LOAD(comm->abortFlag, std::memory_order_acquire) ? ncclInternalError : ncclSuccess;
+}
+
+static void freeUnusedBackup(ncclMemManager* manager) {
+  if (manager->cpuBackupBuffer == nullptr || manager->cpuBackupUsage != 0) return;
+  free(manager->cpuBackupBuffer);
+  manager->cpuBackupBuffer = nullptr;
+}
+
+}
 
 // Initialize memory manager
 ncclResult_t ncclMemManagerInit(struct ncclComm* comm) {
@@ -48,6 +357,7 @@ ncclResult_t ncclMemManagerInit(struct ncclComm* comm) {
   mgr->totalScratchImported = 0;
   mgr->totalOffload = 0;
   mgr->totalOffloadImported = 0;
+  mgr->cpuBackupBuffer = nullptr;
   mgr->cpuBackupUsage = 0;
   mgr->commCudaDev = comm->cudaDev;
 
@@ -90,11 +400,6 @@ ncclResult_t ncclMemManagerDestroy(struct ncclComm* comm) {
   while (entry != nullptr) {
     ncclDynMemEntry* next = entry->next;
 
-    // Free CPU backup if exists
-    if (entry->cpuBackup != nullptr) {
-      ncclCudaHostFree(entry->cpuBackup);
-    }
-
     // Close shareable FD if valid (defensive cleanup for POSIX FD handle type)
     if (!entry->isImportedFromPeer && entry->desc.local.shareableHandleValid &&
         entry->handleType == CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR && entry->desc.local.shareableHandle.fd >= 0) {
@@ -113,6 +418,9 @@ ncclResult_t ncclMemManagerDestroy(struct ncclComm* comm) {
     entry = next;
   }
 
+  free(mgr->cpuBackupBuffer);
+  mgr->cpuBackupBuffer = nullptr;
+  mgr->cpuBackupUsage = 0;
   mgr->entries = nullptr;
   mgr->numEntries = 0;
 
@@ -267,10 +575,8 @@ ncclResult_t ncclMemUntrackDynamic(struct ncclMemManager* manager, void* ptr, st
         }
         manager->numEntries--;
 
-        // Free CPU backup if exists
         if (entry->cpuBackup != nullptr) {
           manager->cpuBackupUsage -= entry->size;
-          ncclCudaHostFree(entry->cpuBackup);
         }
 
         // Close shareable FD if valid (defensive cleanup for POSIX FD handle type)
@@ -300,6 +606,7 @@ ncclResult_t ncclMemUntrackDynamic(struct ncclMemManager* manager, void* ptr, st
         }
 
         free(entry);
+        freeUnusedBackup(manager);
         break;
       }
       prev = entry;
@@ -428,6 +735,10 @@ ncclResult_t ncclCommMemSuspend(struct ncclComm* comm) {
     WARN("MemManager: Already suspended");
     return ncclInvalidUsage;
   }
+  if (manager->cpuBackupBuffer != nullptr) {
+    WARN("MemManager: Previous CPU backup buffer is still allocated (valid=%zu bytes)", manager->cpuBackupUsage);
+    return ncclInvalidUsage;
+  }
 
   ncclResult_t ret = ncclSuccess;
   size_t releasedScratch = 0;
@@ -435,6 +746,8 @@ ncclResult_t ncclCommMemSuspend(struct ncclComm* comm) {
   size_t releasedPeerImport = 0;
   int releasedCount = 0;
   int peerImportCount = 0;
+  size_t bufferSize = 0;
+  size_t offset = 0;
   ncclDynMemEntry* entry = nullptr;
 
   CUDACHECK(cudaDeviceSynchronize());
@@ -465,6 +778,13 @@ ncclResult_t ncclCommMemSuspend(struct ncclComm* comm) {
   }
 
   // Step 2: Offload and release local memory
+  for (auto* current = manager->entries; current; current = current->next) {
+    if (!current->isImportedFromPeer && current->state != ncclDynMemStateReleased &&
+        current->memType == ncclMemOffload) bufferSize += current->size;
+  }
+  if (bufferSize > 0) {
+    NCCLCHECKGOTO(ncclCalloc((char**)&manager->cpuBackupBuffer, bufferSize), ret, fail);
+  }
   entry = manager->entries;
   while (entry != nullptr) {
     // Skip buffer imported from peer
@@ -481,23 +801,16 @@ ncclResult_t ncclCommMemSuspend(struct ncclComm* comm) {
 
     // For OFFLOAD type: copy to CPU backup first
     if (entry->memType == ncclMemOffload) {
-      NCCLCHECKGOTO(ncclCudaHostCalloc((char**)&entry->cpuBackup, entry->size), ret, fail);
-      if (entry->cpuBackup == nullptr) {
-        WARN("MemManager: Failed to allocate CPU backup for offload");
-        ret = ncclSystemError;
-        goto fail;
-      }
-
-      // Copy GPU to CPU
-      cudaError_t err = cudaMemcpy(entry->cpuBackup, entry->ptr, entry->size, cudaMemcpyDeviceToHost);
+      void* backup = (char*)manager->cpuBackupBuffer + offset;
+      cudaError_t err = cudaMemcpy(backup, entry->ptr, entry->size, cudaMemcpyDeviceToHost);
       if (err != cudaSuccess) {
-        ncclCudaHostFree(entry->cpuBackup);
-        entry->cpuBackup = nullptr;
         WARN("MemManager: Failed to copy to CPU backup: %s", cudaGetErrorString(err));
         ret = ncclUnhandledCudaError;
         goto fail;
       }
 
+      entry->cpuBackup = backup;
+      offset += entry->size;
       manager->cpuBackupUsage += entry->size;
       releasedOffload += entry->size;
     } else {
@@ -536,6 +849,7 @@ ncclResult_t ncclCommMemSuspend(struct ncclComm* comm) {
   return ncclSuccess;
 
 fail:
+  freeUnusedBackup(manager);
   return ret;
 }
 
@@ -563,9 +877,9 @@ ncclResult_t ncclCommMemResume(struct ncclComm* comm) {
 
   ncclResult_t ret = ncclSuccess;
   int restoredLocalCount = 0;
-  int restoredPeerCount = 0;
   size_t restoredLocalBytes = 0;
-  size_t restoredPeerBytes = 0;
+  ImportStats importStats;
+  bool pipelineUsed = false;
 
   int localBroadcastCount = 0;
   int* allCounts = nullptr;
@@ -631,15 +945,13 @@ ncclResult_t ncclCommMemResume(struct ncclComm* comm) {
     // For OFFLOAD type: restore data from CPU backup
     if (entry->memType == ncclMemOffload && entry->cpuBackup != NULL) {
       cudaError_t err = cudaMemcpy(entry->ptr, entry->cpuBackup, entry->size, cudaMemcpyHostToDevice);
+      // Pageable H2D may return before DMA completes; wait before committing the entry.
+      if (err == cudaSuccess) err = cudaStreamSynchronize(0);
       if (err != cudaSuccess) {
-        WARN("MemManager: Failed to restore from CPU backup: %s (backup preserved)", cudaGetErrorString(err));
+        WARN("MemManager: Failed to restore or synchronize CPU backup: %s (backup preserved)", cudaGetErrorString(err));
         ret = ncclUnhandledCudaError;
         goto fail;
       }
-      // Free CPU backup on successful restore
-      ncclCudaHostFree(entry->cpuBackup);
-      entry->cpuBackup = nullptr;
-      manager->cpuBackupUsage -= entry->size;
     }
 
     entry->desc.local.shareableHandleValid = false;
@@ -657,6 +969,10 @@ ncclResult_t ncclCommMemResume(struct ncclComm* comm) {
       entry->desc.local.shareableHandleValid = true;
     }
 
+    if (entry->cpuBackup != nullptr) {
+      entry->cpuBackup = nullptr;
+      manager->cpuBackupUsage -= entry->size;
+    }
     entry->state = ncclDynMemStateActive;
     restoredLocalCount++;
     restoredLocalBytes += entry->size;
@@ -666,6 +982,7 @@ ncclResult_t ncclCommMemResume(struct ncclComm* comm) {
 
     entry = entry->next;
   }
+  freeUnusedBackup(manager);
 
   // Step 2: Barrier to ensure all ranks have resumed their local memory
   if (comm->bootstrap != nullptr) {
@@ -819,23 +1136,24 @@ ncclResult_t ncclCommMemResume(struct ncclComm* comm) {
    * Step 4: Re-import peer buffers using exchanged handle info
    */
 
-  entry = manager->entries;
+  // Snapshot the expected peer restore counts and bytes before changing entry states.
+  for (auto* current = manager->entries; current; current = current->next) {
+    if (!current->isImportedFromPeer || current->state != ncclDynMemStateReleased) continue;
+    ++importStats.expected;
+    importStats.expectedBytes += current->size;
+  }
+
+  NCCLCHECKGOTO(reimportPeers(comm, allInfos, totalInfoCount, &pipelineUsed, &importStats), ret, peer_done);
+  entry = pipelineUsed ? nullptr : manager->entries;
+  // Use the serial path only if the pipeline did not take over.
   while (entry != nullptr) {
     if (entry->isImportedFromPeer && entry->state == ncclDynMemStateReleased) {
       // Find matching info from AllGather results
-      ncclDynMemP2pHandleInfo* matchedInfo = nullptr;
-
-      if (allInfos != nullptr) {
-        for (int i = 0; i < totalInfoCount; i++) {
-          if (allInfos[i].ownerRank == entry->desc.imported.ownerRank &&
-              allInfos[i].ptr == entry->desc.imported.ownerPtr && allInfos[i].size == entry->size) {
-            matchedInfo = &allInfos[i];
-            break;
-          }
-        }
-      }
+      ncclDynMemP2pHandleInfo* matchedInfo = findPeerInfo(entry, allInfos, totalInfoCount);
 
       if (matchedInfo == nullptr) {
+        ++importStats.failed;
+        importStats.failedBytes += entry->size;
         ATTN("MemManager: Could not find matching handle info for ptr=%p from rank %d", entry->ptr,
              entry->desc.imported.ownerRank);
         entry = entry->next;
@@ -852,6 +1170,8 @@ ncclResult_t ncclCommMemResume(struct ncclComm* comm) {
         // POSIX FD handles only work within the same node - check hostHash
         if (comm->peerInfo && comm->peerInfoValid &&
             comm->peerInfo[entry->desc.imported.ownerRank].hostHash != comm->peerInfo[comm->rank].hostHash) {
+          ++importStats.failed;
+          importStats.failedBytes += entry->size;
           ATTN("MemManager: Cannot re-import peer buffer from rank %d (different node) using POSIX FD - skipping",
                entry->desc.imported.ownerRank);
           entry = entry->next;
@@ -864,8 +1184,11 @@ ncclResult_t ncclCommMemResume(struct ncclComm* comm) {
 
         // The handleData contains the cuMem handle - request FD conversion
         ret = ncclProxyClientGetFdBlocking(comm, entry->desc.imported.ownerRank, &matchedInfo->handleData, &fd);
-        if (ret != ncclSuccess || fd < 0) {
+        if (ret != ncclSuccess || fd == NCCL_INVALID_IPC_FD) {
+          ++importStats.failed;
+          importStats.failedBytes += entry->size;
           ATTN("MemManager: Failed to get FD from rank %d for ptr=%p", entry->desc.imported.ownerRank, entry->ptr);
+          if (ret == ncclSuccess) ret = ncclSystemError;
           entry = entry->next;
           continue;
         }
@@ -878,12 +1201,16 @@ ncclResult_t ncclCommMemResume(struct ncclComm* comm) {
         curet =
           CUPFN(cuMemImportFromShareableHandle(&newHandle, &matchedInfo->fabricHandle, CU_MEM_HANDLE_TYPE_FABRIC));
       } else {
+        ++importStats.failed;
+        importStats.failedBytes += entry->size;
         ATTN("MemManager: Unknown handle type %d for peer import", matchedInfo->handleType);
         entry = entry->next;
         continue;
       }
 
       if (curet != CUDA_SUCCESS) {
+        ++importStats.failed;
+        importStats.failedBytes += entry->size;
         ATTN("MemManager: cuMemImportFromShareableHandle failed for ptr=%p (curet=%d)", entry->ptr, curet);
         entry = entry->next;
         continue;
@@ -892,6 +1219,8 @@ ncclResult_t ncclCommMemResume(struct ncclComm* comm) {
       // Re-map to the same virtual address and set access permissions
       ncclResult_t mapResult = ncclCuMemMapAndSetAccess(entry->ptr, entry->size, newHandle, comm->cudaDev);
       if (mapResult != ncclSuccess) {
+        ++importStats.failed;
+        importStats.failedBytes += entry->size;
         CUCHECKIGNORE(cuMemRelease(newHandle));
         entry->handle = 0;
         ATTN("MemManager: ncclCuMemMapAndSetAccess failed for re-imported ptr=%p", entry->ptr);
@@ -901,8 +1230,8 @@ ncclResult_t ncclCommMemResume(struct ncclComm* comm) {
 
       entry->handle = newHandle;
       entry->state = ncclDynMemStateActive;
-      restoredPeerCount++;
-      restoredPeerBytes += entry->size;
+      importStats.restored++;
+      importStats.restoredBytes += entry->size;
 
       TRACE(NCCL_ALLOC, "MemManager: Successfully re-imported peer buffer ptr=%p from rank %d", entry->ptr,
             entry->desc.imported.ownerRank);
@@ -910,22 +1239,34 @@ ncclResult_t ncclCommMemResume(struct ncclComm* comm) {
     entry = entry->next;
   }
 
-  manager->released = 0;
-
-  // Final barrier to ensure all ranks have completed peer import setup
-  if (comm->bootstrap != nullptr) {
-    INFO(NCCL_ALLOC, "MemManager: rank %d resumed %d local + %d peer entries (%zu + %zu bytes)", comm->rank,
-         restoredLocalCount, restoredPeerCount, restoredLocalBytes, restoredPeerBytes);
-    ret = bootstrapBarrier(comm->bootstrap, comm->rank, comm->nRanks, 0xCAFE);
-    if (ret != ncclSuccess) {
-      // Cleanup
-      free(allCounts);
-      free(localInfos);
-      free(allInfos);
-      WARN("MemManager: Final barrier failed during resume");
-      return ret;
+peer_done:
+  if (ret == ncclSuccess && importStats.restored != importStats.expected) ret = ncclInternalError;
+  if (ret != ncclSuccess) {
+    WARN("MemManager: Peer restore summary comm=%p rank=%d result=%d "
+         "expected=%d restored=%d failed=%d unprocessed=%d "
+         "bytes_expected=%zu bytes_restored=%zu bytes_failed=%zu bytes_unprocessed=%zu",
+         (void*)comm, comm->rank, (int)ret,
+         importStats.expected, importStats.restored, importStats.failed,
+         importStats.expected - importStats.restored - importStats.failed,
+         importStats.expectedBytes, importStats.restoredBytes, importStats.failedBytes,
+         importStats.expectedBytes - importStats.restoredBytes - importStats.failedBytes);
+  }
+  // Reuse the count buffer to agree on restore results before committing the resumed state.
+  if (comm->bootstrap != nullptr && comm->nRanks > 1) {
+    allCounts[comm->rank] = (int)ret;
+    NCCLCHECKGOTO(bootstrapAllGather(comm->bootstrap, allCounts, sizeof(int)), ret, fail);
+    for (int r = 0; r < comm->nRanks; ++r) {
+      if (allCounts[r] != ncclSuccess) {
+        ret = (ncclResult_t)allCounts[r];
+        WARN("MemManager: Peer restore failed on rank %d (result=%d)", r, (int)ret);
+        goto fail;
+      }
     }
   }
+  if (ret != ncclSuccess) goto fail;
+  manager->released = 0;
+  INFO(NCCL_ALLOC, "MemManager: rank %d resumed %d local + %d peer entries (%zu + %zu bytes)", comm->rank,
+       restoredLocalCount, importStats.restored, restoredLocalBytes, importStats.restoredBytes);
 
   // Cleanup
   free(allCounts);
@@ -935,6 +1276,7 @@ ncclResult_t ncclCommMemResume(struct ncclComm* comm) {
   return ncclSuccess;
 
 fail:
+  freeUnusedBackup(manager);
   free(allCounts);
   free(localInfos);
   free(allInfos);

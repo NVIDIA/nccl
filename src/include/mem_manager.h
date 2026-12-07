@@ -125,6 +125,7 @@ typedef struct ncclMemManager {
   size_t totalScratchImported;
   size_t totalOffload;
   size_t totalOffloadImported;
+  void* cpuBackupBuffer;
   size_t cpuBackupUsage;
 
   int commCudaDev;

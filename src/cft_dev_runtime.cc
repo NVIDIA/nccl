@@ -61,14 +61,25 @@ exit:
 static int computeCftCliqueSize(struct ncclComm* comm, bool multicast) {
   int size = 0;
   int cliqueSize = 0;
-  uint32_t previousId = UINT32_MAX;
+  const unsigned char zeroFabricId[NVML_GPU_FABRIC_UUID_LEN] = {};
+  const unsigned char* prevFabricId = zeroFabricId;
+  uint32_t prevCliqueId = UINT32_MAX;
+
+  // CUDA clique IDs are scoped to a fabric.
+  // Use both cliqueId and fabricId to determine the right CFT team.
   for (int rank = 0; rank < comm->nRanks; rank++) {
-    uint32_t id = multicast ? comm->peerInfo[rank].cftMulticastCliqueId : comm->peerInfo[rank].cftUnicastCliqueId;
-    if (id == UINT32_MAX) return 0;
-    if (id != previousId) {
+    const auto& peer = comm->peerInfo[rank];
+    const auto& fabricId = peer.fabricInfo.clusterUuid;
+    const uint32_t cliqueId = multicast ? peer.cftMulticastCliqueId : peer.cftUnicastCliqueId;
+    if (cliqueId == UINT32_MAX || peer.fabricInfo.state != NVML_GPU_FABRIC_STATE_COMPLETED ||
+        memcmp(fabricId, zeroFabricId, sizeof(fabricId)) == 0)
+      return 0;
+
+    if (cliqueId != prevCliqueId || memcmp(fabricId, prevFabricId, sizeof(fabricId)) != 0) {
       size = gcd(size, cliqueSize);
       cliqueSize = 0;
-      previousId = id;
+      prevFabricId = fabricId;
+      prevCliqueId = cliqueId;
     }
     cliqueSize++;
   }

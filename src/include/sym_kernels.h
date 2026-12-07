@@ -561,7 +561,6 @@ extern void* ncclSymkKernelListProfile[/*ncclSymkKernelCount*/];
 extern int ncclSymkKernelRequirements[/*ncclSymkKernelCount*/];
 extern int ncclSymkKernelMaxDynamicSmem[/*ncclSymkKernelCount*/]; // initialized by ncclInitKernelsForDevice()
 extern int ncclSymkKernelMaxThreads[/*ncclSymkKernelCount*/]; // initialized by ncclInitKernelsForDevice()
-bool ncclSymkKernelAvailable(int kernelIndex, int cudaArch);
 int ncclSymkGetKernelIndex(ncclSymkKernelId kernelId, int /*ncclDevRedOp_t*/ red, ncclDataType_t ty);
 int ncclSymkKernelMaxWarps(ncclSymkKernelId kernelId, int /*ncclDevRedOp_t*/ red, ncclDataType_t ty);
 

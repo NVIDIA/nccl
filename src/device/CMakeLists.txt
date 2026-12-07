@@ -7,17 +7,10 @@ execute_process(
 string(STRIP "${files}" files)
 list(TRANSFORM files PREPEND ${CMAKE_CURRENT_BINARY_DIR}/gensrc/)
 
-string(JOIN "," symmetric_cuda_architectures ${CMAKE_CUDA_ARCHITECTURES})
-set(symmetric_generator_args
-    "--cmake-cuda-architectures=${symmetric_cuda_architectures}"
-    "--cmake-cuda-flags=${CMAKE_CUDA_FLAGS}"
-)
-
 execute_process(
-    COMMAND ${CMAKE_COMMAND} -E env NCCL_USE_CMAKE=1 ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/symmetric/generate.py ${CMAKE_CURRENT_BINARY_DIR}/gensrc/symmetric "${ONLY_FUNCS}" ${symmetric_generator_args}
+    COMMAND ${CMAKE_COMMAND} -E env NCCL_USE_CMAKE=1 ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/symmetric/generate.py ${CMAKE_CURRENT_BINARY_DIR}/gensrc/symmetric "${ONLY_FUNCS}"
     OUTPUT_VARIABLE symmetric_files
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-    COMMAND_ERROR_IS_FATAL ANY
 )
 string(STRIP "${symmetric_files}" symmetric_files)
 list(TRANSFORM symmetric_files PREPEND ${CMAKE_CURRENT_BINARY_DIR}/gensrc/symmetric/)
@@ -50,11 +43,10 @@ add_custom_command(
 
 add_custom_command(
     OUTPUT  ${symmetric_files}
-    COMMAND ${CMAKE_COMMAND} -E env NCCL_USE_CMAKE=1 ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/symmetric/generate.py ${CMAKE_CURRENT_BINARY_DIR}/gensrc/symmetric "${ONLY_FUNCS}" ${symmetric_generator_args}
+    COMMAND ${CMAKE_COMMAND} -E env ${symmetric_gen_env} ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/symmetric/generate.py ${CMAKE_CURRENT_BINARY_DIR}/gensrc/symmetric "${ONLY_FUNCS}"
     DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/symmetric/generate.py
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
     COMMENT "Generating symmetric device source files"
-    VERBATIM
 )
 
 add_custom_command(

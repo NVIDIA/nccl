@@ -9,10 +9,13 @@
 #define NCCL_INT_SYM_MODEL_MODEL_H_
 
 #include "../model.h"
+#include "selection_cache.h"
 #include "sym_kernels.h"
 #include "tuning.h"
 
+#include <array>
 #include <cstddef>
+#include <cstdint>
 
 int ncclSymkModelCtasEnvOverride();
 
@@ -20,6 +23,20 @@ struct ncclSymkLsaEstimate {
   double ctaSelectionTimeUs;
   float timeUs;
   float selectionTimeUs;
+};
+
+// A CTA count chosen by ncclSymkLsaModel and the times it reported for that count.
+struct ncclSymkLsaCtaChoice {
+  int nBlocks;
+  float timeUs;
+  float selectionTimeUs;
+};
+
+// ncclSymkLsaModel choices of one communicator (comm->tuningContext.symkLsaCache), keyed by the per-call values
+// the CTA search and the LSA models read. Values fixed for the communicator are not in the key.
+using ncclSymkLsaCacheKey = std::array<uint64_t, 12>;
+struct ncclSymkLsaCache {
+  ncclSymkSelectionCache<ncclSymkLsaCacheKey, ncclSymkLsaCtaChoice> choices;
 };
 
 ncclResult_t ncclSymkGinModel(struct ncclTuningInput_t* input, struct ncclTuningResult_t* tuning);

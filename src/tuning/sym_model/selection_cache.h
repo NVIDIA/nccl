@@ -13,7 +13,7 @@
 #include <map>
 
 // Bounded FIFO storage for model selections. Callers own keys and validity checks
-// and keep each instance thread-local. Hits do not change replacement order.
+// and use each instance from one thread at a time. Hits do not change replacement order.
 template <typename Key, typename Value>
 struct ncclSymkSelectionCache {
   using Map = std::map<Key, Value>;

@@ -29,7 +29,8 @@ __host__ __device__ inline ncclNvlsTmaScatterSpan ncclNvlsTmaScatterSplit(uintpt
 }
 
 // CCCL headers declare constants referenced by host registration.
-#if !defined(__CUDA_ARCH__) || NCCL_NVLS_TMA_SCATTER_ARCH(__CUDA_ARCH__)
+#if (!defined(__CUDA_ARCH__) || NCCL_NVLS_TMA_SCATTER_ARCH(__CUDA_ARCH__)) && defined(CUDART_VERSION) && \
+  CUDART_VERSION >= 12080
 #include <cuda/barrier>
 #include <cuda/ptx>
 #include <cuda/std/utility>

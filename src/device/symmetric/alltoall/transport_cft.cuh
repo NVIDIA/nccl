@@ -30,7 +30,7 @@ constexpr uint32_t ncclSymkA2ACftMaxPutBytes = ((1u << 20) - 1) * 16;
 
 // symk.cuh includes <cuda/barrier> only for the host pass and sm_100+, so older device passes (which never run this kernel)
 // get an empty stand-in for the barrier type.
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 1000
+#if (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 1000) && defined(CUDART_VERSION) && CUDART_VERSION >= 12080
 using ncclSymkA2ABar = cuda::barrier<cuda::thread_scope_block>;
 #else
 struct ncclSymkA2ABar {};

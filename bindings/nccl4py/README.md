@@ -28,7 +28,7 @@ The extras install CUDA Python and, on Linux, the matching NCCL runtime.
 | Windows ARM64 (experimental)   |   No   |  Yes   |
 
 On Windows the extras do not install the NCCL runtime. Set `NCCL_HOME` so that
-`%NCCL_HOME%\bin` contains `nccl.dll`.
+`%NCCL_HOME%\bin` contains `nccl64_2.dll` (or `nccl.dll` for older builds).
 
 ### Verify the installation
 

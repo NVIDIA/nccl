@@ -184,7 +184,6 @@ if(NCCL_OS_LINUX)
 endif()
 
 # Set version and output name
-# On Windows, use nccl.dll/nccl.lib (no "lib" prefix) so the import library matches what linkers expect
 # On Linux, use libnccl.so (PREFIX "lib" for Unix convention)
 set_target_properties(nccl PROPERTIES
     VERSION ${NCCL_MAJOR}.${NCCL_MINOR}.${NCCL_PATCH}
@@ -245,6 +244,16 @@ endif()
 set_target_properties(nccl PROPERTIES
     LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib"
 )
+
+# Keep the Windows import library name stable while versioning the DLL.
+if(NCCL_OS_WINDOWS)
+    set_target_properties(nccl PROPERTIES
+        ARCHIVE_OUTPUT_NAME "nccl"
+        ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib"
+        RUNTIME_OUTPUT_NAME "nccl64_${NCCL_MAJOR}"
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+    )
+endif()
 
 ###################### Create a ras binary executable ############################
 if(NOT NCCL_OS_WINDOWS)

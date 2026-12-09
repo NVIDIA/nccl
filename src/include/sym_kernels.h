@@ -581,6 +581,7 @@ ncclSymkKernelMask ncclSymkDynamicSmemKernelMask();
 ncclSymkKernelMask ncclSymkTmaKernelMask();
 ncclSymkKernelMask ncclSymkGinKernelMask();
 ncclSymkKernelMask ncclSymkCftAGKernelMask();
+ncclSymkKernelMask ncclSymkCftKernelMask(); // all CFT kernels (AllGather and AlltoAll)
 ncclSymkKernelMask ncclGenkKernelMask();
 ncclSymkKernelMask ncclSymkAGKernelMask();
 ncclSymkKernelMask ncclSymkARKernelMask();

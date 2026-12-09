@@ -158,6 +158,11 @@ ncclSymkKernelMask ncclSymkCftAGKernelMask() {
   return kernelMask_AGCft;
 }
 
+// All CFT kernels: AllGather and AlltoAll.
+ncclSymkKernelMask ncclSymkCftKernelMask() {
+  return kernelMask_AGCft | kernelMask_A2ACft;
+}
+
 ncclSymkKernelMask ncclSymkAGKernelMask() {
   return kernelMask_AG;
 }

@@ -77,10 +77,14 @@ static ncclResult_t fillCollTuningInput(struct ncclComm* comm, struct ncclRawTas
   if (sendWin != nullptr || recvWin != nullptr) {
     NCCLCHECK(ncclGetSymRegType(sendWin, recvWin, &in->winRegType));
   }
-  // Symmetric kernels do not support windows that contain host-backed segments, nor
-  // communicators that span NVLink cliques.
-  if (comm->p2pCrossClique || ncclDevrWindowHasSysmemSegment(sendWin) || ncclDevrWindowHasSysmemSegment(recvWin)) {
+  // Symmetric kernels do not support windows that contain host-backed segments.
+  if (ncclDevrWindowHasSysmemSegment(sendWin) || ncclDevrWindowHasSysmemSegment(recvWin)) {
     in->tuningMask &= ~NCCL_TUNING_MASK_SYM_KERNELS;
+  } else if (comm->p2pCrossClique) {
+    // Communicators that span NVLink cliques cannot use the LSA-based symmetric kernels. The CFT kernels
+    // (AllGather and AlltoAll) use their own teams, so they stay eligible.
+    ncclTuningMask const cftMask = ncclTuningMask(ncclSymkCftKernelMask()) << NCCL_TUNING_SYM_KERNEL_ID_OFFSET;
+    in->tuningMask &= ~(NCCL_TUNING_MASK_SYM_KERNELS & ~cftMask);
   }
   // The copy-engine models do not check availability themselves, so keep their entries out of the
   // selection when no copy-engine route can run this collective.

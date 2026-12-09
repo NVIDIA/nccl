@@ -234,6 +234,8 @@ struct ncclIbRequest {
 #endif
   uint64_t id;
   int nreqs;
+  // GIN: index of the QP this request was posted on (relative to comm->base.qps).
+  int ginQpIdx;
   union {
     struct {
       int size;
@@ -547,6 +549,15 @@ struct ncclIbSendComm {
   struct {
     uint64_t posted;
     uint64_t completed;
+    // Per-QP completion watermarks and round-robin state for GIN data QPs.
+    // RC queues complete in order, so one watermark per QP is sufficient when
+    // a single GIN context spreads its requests over several QPs.
+    uint64_t completedPerQp[NCCL_IB_MAX_QPS];
+    // Highest posted request id of an unsignaled RDMA WRITE (iput) per QP,
+    // used to enforce cross-QP ordering before standalone/strong signals or
+    // reads when multiple QPs are active.
+    uint64_t lastUnsignaledPutPerQp[NCCL_IB_MAX_QPS];
+    uint32_t qpSeq;
   } ginSeq;
 
   struct ncclIbRemoteSpeedBuf remoteSpeedBuf;

@@ -510,6 +510,11 @@ ncclResult_t ncclRmaIbProxyConnect(void* ctx, void* handles[], int nranks, int r
 #define NCCL_RMA_MAX_IB_WRS_PER_OP 2  // put+Signal (2 wrs)
 #define NCCL_RMA_IB_WR_BATCHSIZE 64
 NCCL_PARAM(RmaIbWrBatchsize, "RMA_IB_WR_BATCHSIZE", NCCL_RMA_IB_WR_BATCHSIZE);
+// Number of QPs a single GIN PROXY context creates per peer (per direction).
+// With a dual-plane bond, setting this to 2 makes one context use both bond
+// ports: the QPs are created back-to-back, so the driver's QPN-parity LAG
+// selection puts them on different slaves. Requests alternate between them.
+NCCL_PARAM(GinQpsPerContext, "GIN_QPS_PER_CONTEXT", 1);
 
 struct ncclRmaIbProxyWrBatch {
   struct ibv_qp* qp;
@@ -524,12 +529,13 @@ struct ncclRmaIbProxyCtx {
   int rank, nranks;
   int nContexts;
   int wrBatchsize;
-  struct ncclRmaIbProxyWrBatch batch;
+  int nqps;      // data QPs per peer (per direction) for this context
+  struct ncclRmaIbProxyWrBatch* batches; // nqps entries
 };
 
-// Ring the doorbell for the pending chain, if any.
-static ncclResult_t ncclRmaIbProxyPostBatch(struct ncclRmaIbProxyCtx* ctx) {
-  struct ncclRmaIbProxyWrBatch* batch = &ctx->batch;
+// Ring the doorbell for the pending chain of one QP, if any.
+static ncclResult_t ncclRmaIbProxyPostBatch(struct ncclRmaIbProxyCtx* ctx, int qpIdx) {
+  struct ncclRmaIbProxyWrBatch* batch = &ctx->batches[qpIdx];
   if (batch->nWrs == 0) return ncclSuccess;  // no wrs to post
 
   // make sure the last wr is signaled and NULL-terminated
@@ -545,12 +551,19 @@ static ncclResult_t ncclRmaIbProxyPostBatch(struct ncclRmaIbProxyCtx* ctx) {
   return ncclSuccess;
 }
 
+static ncclResult_t ncclRmaIbProxyPostAllBatches(struct ncclRmaIbProxyCtx* ctx) {
+  // batches may be NULL when DestroyContext runs on a partially created context.
+  if (ctx->batches == NULL) return ncclSuccess;
+  for (int q = 0; q < ctx->nqps; q++) NCCLCHECK(ncclRmaIbProxyPostBatch(ctx, q));
+  return ncclSuccess;
+}
+
 // allocate a slot (memset to 0)
-static ncclResult_t ncclRmaIbProxyReserveWrs(struct ncclRmaIbProxyCtx* ctx, struct ibv_qp* qp, int nWrs,
+static ncclResult_t ncclRmaIbProxyReserveWrs(struct ncclRmaIbProxyCtx* ctx, struct ibv_qp* qp, int qpIdx, int nWrs,
                                              struct ibv_send_wr** wrs, struct ibv_sge** sges) {
-  struct ncclRmaIbProxyWrBatch* batch = &ctx->batch;
+  struct ncclRmaIbProxyWrBatch* batch = &ctx->batches[qpIdx];
   if (batch->nWrs && (batch->qp != qp || batch->nWrs + nWrs > ctx->wrBatchsize)) {
-    NCCLCHECK(ncclRmaIbProxyPostBatch(ctx));
+    NCCLCHECK(ncclRmaIbProxyPostBatch(ctx, qpIdx));
   }
   batch->qp = qp;
   *wrs = batch->wrs + batch->nWrs;
@@ -561,16 +574,20 @@ static ncclResult_t ncclRmaIbProxyReserveWrs(struct ncclRmaIbProxyCtx* ctx, stru
 }
 
 // fill the slot (link the wrs)
-static ncclResult_t ncclRmaIbProxyCommitWrs(struct ncclRmaIbProxyCtx* ctx, int nWrs, bool aggregate) {
-  struct ncclRmaIbProxyWrBatch* batch = &ctx->batch;
+static ncclResult_t ncclRmaIbProxyCommitWrs(struct ncclRmaIbProxyCtx* ctx, int qpIdx, int nWrs, bool aggregate) {
+  struct ncclRmaIbProxyWrBatch* batch = &ctx->batches[qpIdx];
   for (int i = 0; i < nWrs; i++) {
     batch->wrs[batch->nWrs + i].next = batch->wrs + batch->nWrs + i + 1;
   }
   batch->nWrs += nWrs;
 
-  // in case we don't have enough space to fit the next put+signal
-  if (!aggregate || batch->nWrs + NCCL_RMA_MAX_IB_WRS_PER_OP > ctx->wrBatchsize) {
-    NCCLCHECK(ncclRmaIbProxyPostBatch(ctx));
+  if (!aggregate) {
+    // Upper layer ended the current batch; flush all per-QP batches so no
+    // aggregated WRs linger on sibling QPs.
+    NCCLCHECK(ncclRmaIbProxyPostAllBatches(ctx));
+  } else if (batch->nWrs + NCCL_RMA_MAX_IB_WRS_PER_OP > ctx->wrBatchsize) {
+    // Only ring doorbell for the full QP batch.
+    NCCLCHECK(ncclRmaIbProxyPostBatch(ctx, qpIdx));
   }
   return ncclSuccess;
 }
@@ -586,9 +603,15 @@ ncclResult_t ncclRmaIbProxyCreateContext(void* collComm, ncclRmaConfig_t* config
   int nranks;
   struct ncclRmaIbProxyCtx* rmaProxyCtx = NULL;
   *rmaCtx = NULL;
+  int nQpsPerPeer = (int)ncclParamGinQpsPerContext();
+  if (nQpsPerPeer < 1) nQpsPerPeer = 1;
+  if (nQpsPerPeer > NCCL_IB_MAX_QPS) nQpsPerPeer = NCCL_IB_MAX_QPS;
   NCCLCHECK(ncclCalloc(&rmaProxyCtx, config->nContexts));
   rmaProxyCtx[0].nContexts = config->nContexts;
+  rmaProxyCtx[0].nqps = nQpsPerPeer;
   rmaProxyCtx[0].nranks = nranks = cComm->nranks;
+  INFO(NCCL_NET, "GIN: backend RMA_IB_PROXY using %d QP(s) per context per peer (NCCL_GIN_QPS_PER_CONTEXT=%d)",
+       nQpsPerPeer, nQpsPerPeer);
 
   int64_t wrBatchsize = ncclParamRmaIbWrBatchsize();
   if (wrBatchsize < NCCL_RMA_MAX_IB_WRS_PER_OP) {
@@ -616,6 +639,8 @@ ncclResult_t ncclRmaIbProxyCreateContext(void* collComm, ncclRmaConfig_t* config
     NCCLCHECKGOTO(ncclIbMalloc((void**)&gc->fullRecvComm, sizeof(void*) * nranks), ret, end);
     gc->rank = cComm->rank;
     gc->wrBatchsize = (int)wrBatchsize;
+    gc->nqps = nQpsPerPeer;
+    NCCLCHECKGOTO(ncclIbMalloc((void**)&gc->batches, sizeof(struct ncclRmaIbProxyWrBatch) * gc->nqps), ret, end);
 
     // iterate through all ranks and barrier on each round to handle non-uniform peer counts across ranks.
     for (int i = 0; i < nranks; i++) {
@@ -634,13 +659,14 @@ ncclResult_t ncclRmaIbProxyCreateContext(void* collComm, ncclRmaConfig_t* config
       do {
         if (wantConnect && gc->fullSendComm[connectPeer] == NULL) {
           NCCLCHECKGOTO(ncclIbConnectImpl(cComm->ctx, cComm->dev, handles + NCCL_NET_HANDLE_MAXSIZE * connectPeer,
-                                          &gc->fullSendComm[connectPeer], NULL, /*nQpsPerDev*/ 1,
+                                          &gc->fullSendComm[connectPeer], NULL, /*nQpsPerDev*/ gc->nqps,
                                           ncclParamGinIbTc() != NCCL_PARAM_VAL_AUTO ? ncclParamGinIbTc() :
                                                                                       ncclParamIbTc()),
                         ret, end);
         }
         if (wantAccept && gc->fullRecvComm[acceptPeer] == NULL) {
-          NCCLCHECKGOTO(ncclIbAcceptImpl(lComm, &gc->fullRecvComm[acceptPeer], NULL, /*nQpsPerDev*/ 1), ret, end);
+          NCCLCHECKGOTO(ncclIbAcceptImpl(lComm, &gc->fullRecvComm[acceptPeer], NULL, /*nQpsPerDev*/ gc->nqps), ret,
+                        end);
         }
         if (ncclGinIbAborted(cComm->abortFlag)) {
           INFO(NCCL_NET, "NET/IB/GIN: proxy context connect aborted on rank %d/%d (peers %d/%d)", cComm->rank, nranks,
@@ -667,7 +693,11 @@ ncclResult_t ncclRmaIbProxyDestroyContext(void* rmaCtx) {
   int nContexts = gc[0].nContexts;
   int nranks = gc[0].nranks;
   for (int c = 0; c < nContexts; c++) {
-    NCCLCHECK(ncclRmaIbProxyPostBatch(&gc[c]));
+    NCCLCHECK(ncclRmaIbProxyPostAllBatches(&gc[c]));
+    if (gc[c].batches) {
+      free(gc[c].batches);
+      gc[c].batches = NULL;
+    }
     if (gc[c].fullRecvComm) {
       for (int i = 0; i < nranks; i++) {
         NCCLCHECK(ncclNetIb.closeRecv(gc[c].fullRecvComm[i]));
@@ -769,6 +799,79 @@ static ncclResult_t ncclRmaIbProxyGetRecvComm(struct ncclRmaIbProxyCtx* rmaProxy
   return ncclSuccess;
 }
 
+static ncclResult_t ncclRmaIbProxyPollCq(ncclIbNetCommBase* commBase, ncclIbNetCommDevBase* devBase, bool isFlush,
+                                         uint64_t* completedSeq, uint64_t* completedPerQp) {
+  int wrDone = 0;
+  struct ibv_wc wc[16];
+  NCCLCHECK(wrap_ibv_poll_cq(devBase->cq, 16, wc, &wrDone));
+  for (int i = 0; i < wrDone; i++) {
+    if (wc[i].status != IBV_WC_SUCCESS) {
+      struct ncclIbRequest* wcReq = commBase->reqs + wc[i].wr_id;
+      union ncclSocketAddress addr;
+      ncclSocketGetAddr(&commBase->sock, &addr);
+      char localGidString[INET6_ADDRSTRLEN] = "";
+      char remoteGidString[INET6_ADDRSTRLEN] = "";
+      const char *localGidStr = NULL, *remoteGidStr = NULL;
+      if (devBase->gidInfo.link_layer == IBV_LINK_LAYER_ETHERNET) {
+        localGidStr = ibvGetGidStr(&devBase->gidInfo.localGid, localGidString, sizeof(localGidString));
+        remoteGidStr = ibvGetGidStr(&commBase->remDevs[0].remoteGid, remoteGidString, sizeof(remoteGidString));
+      }
+
+      char line[SOCKET_NAME_MAXLEN + 1];
+      char* hcaName = devBase->pd->context->device->name;
+      WARN("NET/IB/GIN: Got completion from peer %s with status=%d opcode=%d len=%u vendor err %u (%s)%s%s%s%s hca %s",
+           ncclSocketToString(&addr, line), wc[i].status, wc[i].opcode, wc[i].byte_len, wc[i].vendor_err,
+           ncclIbReqTypeStr[wcReq->type], localGidStr ? " localGid " : "", localGidString,
+           remoteGidStr ? " remoteGids" : "", remoteGidString, hcaName);
+      printIbWcStatusHint(wc[i].status);
+      return ncclRemoteError;
+    }
+
+    struct ncclIbRequest* wcReq = commBase->reqs + wc[i].wr_id;
+    // Update the watermark of the QP the completed request was posted on.
+    uint64_t* wcSeq = isFlush ? completedSeq : &completedPerQp[wcReq->ginQpIdx];
+    if (wcReq->id > *wcSeq) *wcSeq = wcReq->id;
+  }
+  return ncclSuccess;
+}
+
+static inline int ncclRmaIbProxySelectQp(struct ncclIbSendComm* comm) {
+  int nqps = comm->base.nqps;
+  return (nqps > 1) ? (int)(comm->ginSeq.qpSeq++ % (uint32_t)nqps) : 0;
+}
+
+// Ensure all prior unsignaled RDMA WRITEs (iput) on sibling QPs have completed
+// before posting an ordering-sensitive operation (standalone signal, strong
+// signal, or read) on qpIdx. No-op when no sibling QP has an in-flight iput.
+static ncclResult_t ncclRmaIbProxyDrainUnsignaledPuts(struct ncclRmaIbProxyCtx* rmaProxyCtx,
+                                                      struct ncclIbSendComm* comm, int qpIdx) {
+  int nqps = comm->base.nqps;
+  if (nqps <= 1) return ncclSuccess;
+
+  bool needDrain = false;
+  for (int q = 0; q < nqps; q++) {
+    if (q != qpIdx && comm->ginSeq.lastUnsignaledPutPerQp[q] > comm->ginSeq.completedPerQp[q]) {
+      needDrain = true;
+      NCCLCHECK(ncclRmaIbProxyPostBatch(rmaProxyCtx, q));
+    }
+  }
+  if (!needDrain) return ncclSuccess;
+
+  while (true) {
+    NCCLCHECK(ncclRmaIbProxyPollCq(&comm->base, &comm->devs[0].base, /*isFlush*/ false, NULL,
+                                   comm->ginSeq.completedPerQp));
+    bool pending = false;
+    for (int q = 0; q < nqps; q++) {
+      if (q != qpIdx && comm->ginSeq.lastUnsignaledPutPerQp[q] > comm->ginSeq.completedPerQp[q]) {
+        pending = true;
+        break;
+      }
+    }
+    if (!pending) break;
+  }
+  return ncclSuccess;
+}
+
 ncclResult_t ncclRmaIbProxyIPut(void* rmaCtx, int context, uint64_t srcOff, void* srcMhandle, size_t size,
                                 uint64_t dstOff, void* dstMhandle, uint32_t rank, uint32_t optFlags, void** request) {
   struct ncclRmaIbProxyCtx* rmaProxyCtx = &((struct ncclRmaIbProxyCtx*)rmaCtx)[context];
@@ -783,15 +886,18 @@ ncclResult_t ncclRmaIbProxyIPut(void* rmaCtx, int context, uint64_t srcOff, void
 
   struct ncclIbSendComm* comm;
   NCCLCHECK(ncclRmaIbProxyGetSendComm(rmaProxyCtx, rank, &comm));
-  struct ncclIbQp* qp = &comm->base.qps[0];
+  int qpIdx = ncclRmaIbProxySelectQp(comm);
+  struct ncclIbQp* qp = &comm->base.qps[qpIdx];
 
   struct ncclIbRequest* req;
   NCCLCHECK(ncclIbGetRequest(&comm->base, &req));
   req->rmaProxyCtx = rmaProxyCtx;
+  req->ginQpIdx = qpIdx;
   req->type = NCCL_NET_IB_REQ_GIN_IPUT;
   req->sock = &comm->base.sock;
   req->iput.rank = rank;
   req->id = ++comm->ginSeq.posted;
+  comm->ginSeq.lastUnsignaledPutPerQp[qpIdx] = req->id;
   for (int i = 0; i < comm->base.vProps.ndevs; i++) {
     req->devBases[i] = &comm->devs[i].base;
   }
@@ -800,7 +906,7 @@ ncclResult_t ncclRmaIbProxyIPut(void* rmaCtx, int context, uint64_t srcOff, void
   struct ibv_sge* sge;
 
   // reserve empty wr and sge
-  NCCLCHECK(ncclRmaIbProxyReserveWrs(rmaProxyCtx, qp->qp, 1, &wr, &sge));
+  NCCLCHECK(ncclRmaIbProxyReserveWrs(rmaProxyCtx, qp->qp, qpIdx, 1, &wr, &sge));
 
   wr->opcode = IBV_WR_RDMA_WRITE;
   wr->wr_id = req - comm->base.reqs;
@@ -814,7 +920,7 @@ ncclResult_t ncclRmaIbProxyIPut(void* rmaCtx, int context, uint64_t srcOff, void
   sge->length = size;  // Size of the transfer
   sge->lkey = lkey;  // Local key
 
-  NCCLCHECK(ncclRmaIbProxyCommitWrs(rmaProxyCtx, 1, optFlags & ncclRmaOptFlagsAggregateRequests));
+  NCCLCHECK(ncclRmaIbProxyCommitWrs(rmaProxyCtx, qpIdx, 1, optFlags & ncclRmaOptFlagsAggregateRequests));
   ncclIbAddEvent(req, qp->devIndex);
 
   *request = req;
@@ -831,11 +937,14 @@ ncclResult_t ncclRmaIbProxyIGet(void* rmaCtx, int context, uint64_t remoteOffset
 
   struct ncclIbSendComm* comm;
   NCCLCHECK(ncclRmaIbProxyGetSendComm(rmaProxyCtx, rank, &comm));
-  struct ncclIbQp* qp = &comm->base.qps[0];
+  int qpIdx = ncclRmaIbProxySelectQp(comm);
+  NCCLCHECK(ncclRmaIbProxyDrainUnsignaledPuts(rmaProxyCtx, comm, qpIdx));
+  struct ncclIbQp* qp = &comm->base.qps[qpIdx];
 
   struct ncclIbRequest* req;
   NCCLCHECK(ncclIbGetRequest(&comm->base, &req));
   req->rmaProxyCtx = rmaProxyCtx;
+  req->ginQpIdx = qpIdx;
   req->type = NCCL_NET_IB_REQ_GIN_IGET;
   req->sock = &comm->base.sock;
   req->iget.rank = rank;
@@ -851,7 +960,7 @@ ncclResult_t ncclRmaIbProxyIGet(void* rmaCtx, int context, uint64_t remoteOffset
 
   struct ibv_send_wr* wr;
   struct ibv_sge* sge;
-  NCCLCHECK(ncclRmaIbProxyReserveWrs(rmaProxyCtx, qp->qp, 1, &wr, &sge));
+  NCCLCHECK(ncclRmaIbProxyReserveWrs(rmaProxyCtx, qp->qp, qpIdx, 1, &wr, &sge));
 
   wr->opcode = IBV_WR_RDMA_READ;
   wr->wr_id = req - comm->base.reqs;
@@ -865,7 +974,7 @@ ncclResult_t ncclRmaIbProxyIGet(void* rmaCtx, int context, uint64_t remoteOffset
   sge->length = size;
   sge->lkey = lkey;
 
-  NCCLCHECK(ncclRmaIbProxyCommitWrs(rmaProxyCtx, 1, optFlags & ncclRmaOptFlagsAggregateRequests));
+  NCCLCHECK(ncclRmaIbProxyCommitWrs(rmaProxyCtx, qpIdx, 1, optFlags & ncclRmaOptFlagsAggregateRequests));
 
   *request = req;
   return ncclSuccess;
@@ -875,7 +984,6 @@ ncclResult_t ncclRmaIbProxyIPutSignal(void* rmaCtx, int context, uint64_t srcOff
                                       uint64_t dstOff, void* dstMhandle, uint32_t rank, uint64_t signalOff,
                                       void* signalMhandle, uint64_t signalValue, uint32_t signalOp, bool isStrongSignal,
                                       uint32_t optFlags, void** request) {
-  (void)isStrongSignal;
   if (signalOp != NCCL_NET_SIGNAL_OP_INC && signalOp != NCCL_NET_SIGNAL_OP_ADD) {
     WARN("ncclRmaIbProxyIPutSignal: Unsupported signalOp %u", signalOp);
     return ncclInvalidArgument;
@@ -889,12 +997,44 @@ ncclResult_t ncclRmaIbProxyIPutSignal(void* rmaCtx, int context, uint64_t srcOff
 
   struct ncclIbSendComm* comm;
   NCCLCHECK(ncclRmaIbProxyGetSendComm(rmaProxyCtx, rank, &comm));
-  struct ncclIbQp* qp = &comm->base.qps[0];
+
+  // If size is 0, we only need to send the signal. srcMrHandle must be non-NULL
+  bool hasPut = size > 0 && dstMrHandle;
+  int qpIdx;
+  int nqps = comm->base.nqps;
+  if (!hasPut && nqps > 1) {
+    // Standalone signal (e.g. VA signal): if exactly one QP has an in-flight
+    // unsignaled iput, reuse that QP so RC hardware orders them with zero wait.
+    int pendingCount = 0;
+    int onlyPendingQp = -1;
+    for (int q = 0; q < nqps; q++) {
+      if (comm->ginSeq.lastUnsignaledPutPerQp[q] > comm->ginSeq.completedPerQp[q]) {
+        pendingCount++;
+        onlyPendingQp = q;
+      }
+    }
+    if (pendingCount == 1) {
+      qpIdx = onlyPendingQp;
+    } else {
+      qpIdx = ncclRmaIbProxySelectQp(comm);
+      if (pendingCount > 1) {
+        NCCLCHECK(ncclRmaIbProxyDrainUnsignaledPuts(rmaProxyCtx, comm, qpIdx));
+      }
+    }
+  } else {
+    qpIdx = ncclRmaIbProxySelectQp(comm);
+    if (isStrongSignal) {
+      NCCLCHECK(ncclRmaIbProxyDrainUnsignaledPuts(rmaProxyCtx, comm, qpIdx));
+    }
+  }
+
+  struct ncclIbQp* qp = &comm->base.qps[qpIdx];
   int devIndex = qp->devIndex;
 
   struct ncclIbRequest* req;
   NCCLCHECK(ncclIbGetRequest(&comm->base, &req));
   req->rmaProxyCtx = rmaProxyCtx;
+  req->ginQpIdx = qpIdx;
   req->type = NCCL_NET_IB_REQ_GIN_IPUT;
   req->sock = &comm->base.sock;
   req->iput.rank = rank;
@@ -903,12 +1043,10 @@ ncclResult_t ncclRmaIbProxyIPutSignal(void* rmaCtx, int context, uint64_t srcOff
     req->devBases[i] = &comm->devs[i].base;
   }
 
-  // If size is 0, we only need to send the signal. srcMrHandle must be non-NULL
-  bool hasPut = size > 0 && dstMrHandle;
   int nWrs = hasPut ? 2 : 1;
   struct ibv_send_wr* wr;
   struct ibv_sge* sge;
-  NCCLCHECK(ncclRmaIbProxyReserveWrs(rmaProxyCtx, qp->qp, nWrs, &wr, &sge));
+  NCCLCHECK(ncclRmaIbProxyReserveWrs(rmaProxyCtx, qp->qp, qpIdx, nWrs, &wr, &sge));
   // The signal is the last work request, whether or not a put precedes it.
   struct ibv_send_wr* signalWr = wr + nWrs - 1;
   struct ibv_sge* signalSge = sge + nWrs - 1;
@@ -952,7 +1090,7 @@ ncclResult_t ncclRmaIbProxyIPutSignal(void* rmaCtx, int context, uint64_t srcOff
   signalSge->lkey = comm->devs[devIndex].putSignalScratchpadMr->lkey;
 
   // Send the put and the signal in one go
-  NCCLCHECK(ncclRmaIbProxyCommitWrs(rmaProxyCtx, nWrs, optFlags & ncclRmaOptFlagsAggregateRequests));
+  NCCLCHECK(ncclRmaIbProxyCommitWrs(rmaProxyCtx, qpIdx, nWrs, optFlags & ncclRmaOptFlagsAggregateRequests));
   *request = req;
   return ncclSuccess;
 }
@@ -964,14 +1102,14 @@ ncclResult_t ncclRmaIbProxyTest(void* collComm, void* request, int* done) {
   bool isFlush = req->type == NCCL_NET_IB_REQ_FLUSH;
   *done = 0;
 
-  // The caller is already waiting on this op, so a deferred doorbell must not
-  // hold it back.
-  NCCLCHECK(ncclRmaIbProxyPostBatch(rmaProxyCtx));
-
   ncclIbNetCommBase* commBase;
   ncclIbNetCommDevBase* devBase;
 
-  uint64_t* completedSeq;
+  // Requests may be spread over several QPs. Completions are only ordered
+  // within one QP, so track a watermark per QP for data operations. Flushes
+  // use a dedicated QP and keep the single comm-wide watermark.
+  uint64_t* completedSeq = NULL;
+  uint64_t* completedPerQp = NULL;
   if (isFlush) {
     struct ncclIbRecvComm* comm = (struct ncclIbRecvComm*)rmaProxyCtx->fullRecvComm[rank];
     commBase = &comm->base;
@@ -981,47 +1119,27 @@ ncclResult_t ncclRmaIbProxyTest(void* collComm, void* request, int* done) {
     struct ncclIbSendComm* comm = (struct ncclIbSendComm*)rmaProxyCtx->fullSendComm[rank];
     commBase = &comm->base;
     devBase = &comm->devs[0].base;
-    completedSeq = &comm->ginSeq.completed;
+    completedPerQp = comm->ginSeq.completedPerQp;
   }
 
-  if (req->id <= *completedSeq) {
+  if (req->id <= (isFlush ? *completedSeq : completedPerQp[req->ginQpIdx])) {
     *done = 1;
     NCCLCHECK(ncclIbFreeRequest(req));
     return ncclSuccess;
   }
 
-  int wrDone = 0;
-  struct ibv_wc wc[4];
-  NCCLCHECK(wrap_ibv_poll_cq(devBase->cq, 4, wc, &wrDone));
-  for (int i = 0; i < wrDone; i++) {
-    if (wc[i].status != IBV_WC_SUCCESS) {
-      union ncclSocketAddress addr;
-      ncclSocketGetAddr(req->sock, &addr);
-      char localGidString[INET6_ADDRSTRLEN] = "";
-      char remoteGidString[INET6_ADDRSTRLEN] = "";
-      const char *localGidStr = NULL, *remoteGidStr = NULL;
-      if (devBase->gidInfo.link_layer == IBV_LINK_LAYER_ETHERNET) {
-        localGidStr = ibvGetGidStr(&devBase->gidInfo.localGid, localGidString, sizeof(localGidString));
-        remoteGidStr = ibvGetGidStr(&commBase->remDevs[0].remoteGid, remoteGidString, sizeof(remoteGidString));
-      }
-
-      char line[SOCKET_NAME_MAXLEN + 1];
-      char* hcaName = devBase->pd->context->device->name;
-      WARN("NET/IB/GIN: Got completion from peer %s with status=%d opcode=%d len=%u vendor err %u (%s)%s%s%s%s hca %s",
-           ncclSocketToString(&addr, line), wc[i].status, wc[i].opcode, wc[i].byte_len, wc[i].vendor_err,
-           ncclIbReqTypeStr[req->type], localGidStr ? " localGid " : "", localGidString,
-           remoteGidStr ? " remoteGids" : "", remoteGidString, hcaName);
-      printIbWcStatusHint(wc[i].status);
-      return ncclRemoteError;
-    }
-
-    struct ncclIbRequest* wcReq = commBase->reqs + wc[i].wr_id;
-
-    if (wcReq->id > *completedSeq) *completedSeq = wcReq->id;
+  // The caller is waiting on this op, so make sure its deferred doorbell is
+  // rung without prematurely flushing unrelated QPs.
+  if (isFlush) {
+    NCCLCHECK(ncclRmaIbProxyPostAllBatches(rmaProxyCtx));
+  } else {
+    NCCLCHECK(ncclRmaIbProxyPostBatch(rmaProxyCtx, req->ginQpIdx));
   }
 
-    // quick check if we get completion during this poll
-  if (req->id <= *completedSeq) {
+  NCCLCHECK(ncclRmaIbProxyPollCq(commBase, devBase, isFlush, completedSeq, completedPerQp));
+
+  // quick check if we get completion during this poll
+  if (req->id <= (isFlush ? *completedSeq : completedPerQp[req->ginQpIdx])) {
     *done = 1;
     NCCLCHECK(ncclIbFreeRequest(req));
   }
@@ -1038,8 +1156,8 @@ ncclResult_t ncclRmaIbProxyIFlush(void* rmaCtx, int context, void* mhandle, uint
     return ncclSuccess;
   }
 
-  // drain batch before posting the flush
-  NCCLCHECK(ncclRmaIbProxyPostBatch(rmaProxyCtx));
+  // drain all per-QP batches before posting the flush
+  NCCLCHECK(ncclRmaIbProxyPostAllBatches(rmaProxyCtx));
   NCCLCHECK(ncclIbCreateFlushQp(comm));
   struct ncclIbQp* qp = &comm->devs[0].gpuFlush.qp;
 

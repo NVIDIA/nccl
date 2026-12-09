@@ -3634,7 +3634,7 @@ static ncclResult_t taskAppend(struct ncclComm* comm, struct ncclInfo* info) {
             available = ((ncclTuningMask(availableMask) << NCCL_TUNING_SYM_KERNEL_ID_OFFSET) & algMask &
                          NCCL_TUNING_MASK_SYM_KERNELS) != 0;
           }
-          if (available && (availableMask & ~ncclSymkA2ACftKernelMask()) == 0) {
+          if (available && (availableMask & ~ncclSymkCftA2AKernelMask()) == 0) {
             // Only the CFT kernels can run: the receive window is required, and the send window too across domains.
             bool const hierarchical = ((availableMask >> ncclSymkKernelId_AlltoAll_RailDirect_Cft_Simple) & 1) != 0;
             bool const recvReg = winRegType == ncclSymSendRegRecvReg || winRegType == ncclSymSendNonregRecvReg;

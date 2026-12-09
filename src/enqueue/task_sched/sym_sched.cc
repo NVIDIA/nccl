@@ -231,7 +231,7 @@ static ncclResult_t symSchedEnqueueKernelTask(struct ncclComm* comm, struct nccl
   struct ncclSymSchedKernelTaskGroupKey key = {};
   key.kernelIndex = ncclSymkGetKernelIndex((ncclSymkKernelId)symKernelId, opDev.op, raw->datatype);
   // LL and CFT kernels do not support grouping, so each task gets its own group.
-  bool isUngroupedKernel = ((1ull << symKernelId) & (ncclSymkLLKernelMask() | ncclSymkCftKernelMask())) != 0;
+  bool isUngroupedKernel = ((1ull << symKernelId) & (ncclSymkLLKernelMask() | ncclSymkCftAGKernelMask())) != 0;
   // A task with per-call CTA bounds, algorithm selection, launch-completion event or a non-default
   // CTA policy also gets its own group, so its configuration applies to its launch only.
   bool isolate =

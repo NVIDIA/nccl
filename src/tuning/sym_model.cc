@@ -73,7 +73,7 @@ ncclResult_t ncclTuningSymkModelSim(struct ncclTuningInput_t* const inputs, stru
   // GPUs per thread if the internal symk devComm is not yet initialized (restriction to be removed when the new enqueue
   // becomes the default).
   bool isOneThreadMultiGpus = (inputs->comm->intraRanks > 1 && !ncclParamSingleProcMemRegEnable());
-  if ((inputs->nWorks > 1 && (tuning_kmask & (ungrouped_kmask | ncclSymkCftKernelMask())) != 0) ||
+  if ((inputs->nWorks > 1 && (tuning_kmask & (ungrouped_kmask | ncclSymkCftAGKernelMask())) != 0) ||
       (inputs->winRegType == ncclSymSendNonregRecvNonreg &&
        ((tuning_kmask & nowin_kmask) != 0 || ((tuning_kmask & window_optional_symk_kmask) != 0 &&
                                               isOneThreadMultiGpus && !inputs->comm->symkState.initialized)))) {
@@ -84,9 +84,9 @@ ncclResult_t ncclTuningSymkModelSim(struct ncclTuningInput_t* const inputs, stru
 
   // NVLink: peers write into our receive window, so it must be in a window. Hierarchical: peers pull from our send window
   // and the rail peers put into our receive window, so both must be.
-  if (tuning_kmask & ncclSymkA2ACftKernelMask()) {
+  if (tuning_kmask & ncclSymkCftA2AKernelMask()) {
     // Opt-in. Only selectable through collconfig or NCCL_SYM_KERNEL
-    ncclTuningMask const a2aCftBits = ncclTuningMask(ncclSymkA2ACftKernelMask()) << NCCL_TUNING_SYM_KERNEL_ID_OFFSET;
+    ncclTuningMask const a2aCftBits = ncclTuningMask(ncclSymkCftA2AKernelMask()) << NCCL_TUNING_SYM_KERNEL_ID_OFFSET;
     bool const requested =
       tuning->forced ? ncclGetEnv("NCCL_SYM_KERNEL") != nullptr : (inputs->tuningMask & ~a2aCftBits) == 0;
     bool hierarchical = false;
@@ -124,8 +124,8 @@ ncclResult_t ncclTuningSymkModelSim(struct ncclTuningInput_t* const inputs, stru
 
   if ((tuning_kmask & ncclGenkKernelMask()) != 0) return ncclTuningGenkModelSim(inputs, tuning);
 
-  if (tuning_kmask & ncclSymkCftKernelMask()) {
-    ncclTuningMask cftTuningMask = ncclTuningMask(ncclSymkCftKernelMask()) << NCCL_TUNING_SYM_KERNEL_ID_OFFSET;
+  if (tuning_kmask & ncclSymkCftAGKernelMask()) {
+    ncclTuningMask cftTuningMask = ncclTuningMask(ncclSymkCftAGKernelMask()) << NCCL_TUNING_SYM_KERNEL_ID_OFFSET;
     // CFT has no calibrated timing model yet. Accept explicit CFT-only selections
     // or environment overrides, and keep its selection cost above modeled kernels.
     if ((!tuning->forced && (inputs->tuningMask & ~cftTuningMask) != 0) ||

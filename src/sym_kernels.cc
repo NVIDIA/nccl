@@ -79,10 +79,10 @@ constexpr ncclSymkKernelMask kernelMask_A2AFlat = 1ull << ncclSymkKernelId_Allto
 constexpr ncclSymkKernelMask kernelMask_A2ARail = 1ull << ncclSymkKernelId_AlltoAll_RailDirect_Cft_Simple;
 constexpr ncclSymkKernelMask kernelMask_A2ACft = kernelMask_A2AFlat | kernelMask_A2ARail;
 
-constexpr ncclSymkKernelMask kernelMask_Cft = 1ull << ncclSymkKernelId_AllGather_RailA2A_Cft;
+constexpr ncclSymkKernelMask kernelMask_AGCft = 1ull << ncclSymkKernelId_AllGather_RailA2A_Cft;
 
 constexpr ncclSymkKernelMask kernelMask_AG =
-  kernelMask_Cft | 1ull << ncclSymkKernelId_AllGather_LL | 1ull << ncclSymkKernelId_AllGather_LLMC |
+  kernelMask_AGCft | 1ull << ncclSymkKernelId_AllGather_LL | 1ull << ncclSymkKernelId_AllGather_LLMC |
   1ull << ncclSymkKernelId_AllGather_ST | 1ull << ncclSymkKernelId_AllGather_STMC |
   1ull << ncclSymkKernelId_AllGather_TmaST | 1ull << ncclSymkKernelId_AllGather_TmaSTMC |
   1ull << ncclSymkKernelId_AllGather_RailRing_LsaSTMC | 1ull << ncclSymkKernelId_AllGather_Ring_Simple |
@@ -128,7 +128,7 @@ constexpr ncclSymkKernelMask kernelMask_Tma =
   1ull << ncclSymkKernelId_AllGather_TmaST | 1ull << ncclSymkKernelId_AllGather_TmaSTMC |
   1ull << ncclSymkKernelId_AllReduce_RSxTmaLD_AGxTmaST | 1ull << ncclSymkKernelId_ReduceScatter_TmaLD;
 
-constexpr ncclSymkKernelMask kernelMask_DynamicSmem = kernelMask_Tma | kernelMask_Cft | kernelMask_A2ACft;
+constexpr ncclSymkKernelMask kernelMask_DynamicSmem = kernelMask_Tma | kernelMask_AGCft | kernelMask_A2ACft;
 
 constexpr ncclSymkKernelMask kernelMask_Symk = (kernelMask_AG | kernelMask_AR | kernelMask_RS) & ~kernelMask_Genk;
 
@@ -146,7 +146,7 @@ ncclSymkKernelMask ncclSymkGinKernelMask() {
   return kernelMask_GinOnly | kernelMask_A2A | kernelMask_A2ARail;
 }
 
-ncclSymkKernelMask ncclSymkA2ACftKernelMask() {
+ncclSymkKernelMask ncclSymkCftA2AKernelMask() {
   return kernelMask_A2ACft;
 }
 
@@ -154,8 +154,8 @@ ncclSymkKernelMask ncclGenkKernelMask() {
   return kernelMask_Genk;
 }
 
-ncclSymkKernelMask ncclSymkCftKernelMask() {
-  return kernelMask_Cft;
+ncclSymkKernelMask ncclSymkCftAGKernelMask() {
+  return kernelMask_AGCft;
 }
 
 ncclSymkKernelMask ncclSymkAGKernelMask() {
@@ -481,7 +481,7 @@ static ncclSymkKernelMask ncclSymkCftMask(struct ncclComm* comm) {
   if (ncclSymkKernelList[kernelIndex] == nullptr ||
       ncclSymkKernelMaxDynamicSmem[kernelIndex] < ncclSymkAllGatherCftHierSmemBytes)
     return 0;
-  return kernelMask_Cft;
+  return kernelMask_AGCft;
 #else
   return 0;
 #endif
@@ -852,16 +852,16 @@ ncclSymkKernelMask ncclSymkMask(struct ncclComm* comm, ncclFunc_t coll, int /*nc
 
   if (!ncclSymkTmaAvailable(comm)) kmask &= ~kernelMask_Tma;
   if (!symAligned16B) kmask &= ~kernelMask_Tma;
-  if (kmask & kernelMask_Cft) kmask &= ~kernelMask_Cft | ncclSymkCftMask(comm);
+  if (kmask & kernelMask_AGCft) kmask &= ~kernelMask_AGCft | ncclSymkCftMask(comm);
 
   // CFT uses its own teams; other specialized kernels require direct NVLink.
-  if (!comm->isAllDirectNvlink) kmask &= kernelMask_Genk | kernelMask_Cft;
+  if (!comm->isAllDirectNvlink) kmask &= kernelMask_Genk | kernelMask_AGCft;
   if (!ncclGenkAvailable(comm)) kmask &= ~kernelMask_Genk;
 
   bool const hasGin = ncclSymGinKernelsEnabled(comm);
   bool const hasMultipleLsaTeams = comm->devrState.lsaTeamSize < comm->nRanks;
   if (hasMultipleLsaTeams) {
-    kmask &= kernelMask_GinCapable | kernelMask_A2A | kernelMask_Cft;
+    kmask &= kernelMask_GinCapable | kernelMask_A2A | kernelMask_AGCft;
     if (!hasGin) kmask &= ~(kernelMask_GinOnly | kernelMask_A2A);
     if (comm->globalGinSupport != NCCL_GIN_CONNECTION_FULL) kmask &= ~kernelMask_A2A;
   } else {

@@ -544,7 +544,7 @@ bool ncclSymkAlltoAllForced(struct ncclComm* comm);
 // the kernel is RailDirect (and needs GIN), else Flat.
 bool ncclSymkA2AResolveMode(struct ncclComm* comm, bool* hierarchical);
 // Both CFT AlltoAll kernel IDs.
-ncclSymkKernelMask ncclSymkA2ACftKernelMask();
+ncclSymkKernelMask ncclSymkCftA2AKernelMask();
 ncclSymkKernelMask ncclSymkMask(struct ncclComm* comm, ncclFunc_t coll, int /*ncclDevRedOp_t*/ red, ncclDataType_t ty,
                                 size_t nElts, bool symAligned16B = true, bool symInputAligned16B = true);
 
@@ -580,7 +580,7 @@ ncclSymkKernelMask ncclSymkLLKernelMask();
 ncclSymkKernelMask ncclSymkDynamicSmemKernelMask();
 ncclSymkKernelMask ncclSymkTmaKernelMask();
 ncclSymkKernelMask ncclSymkGinKernelMask();
-ncclSymkKernelMask ncclSymkCftKernelMask();
+ncclSymkKernelMask ncclSymkCftAGKernelMask();
 ncclSymkKernelMask ncclGenkKernelMask();
 ncclSymkKernelMask ncclSymkAGKernelMask();
 ncclSymkKernelMask ncclSymkARKernelMask();

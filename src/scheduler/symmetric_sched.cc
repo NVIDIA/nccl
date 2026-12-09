@@ -190,7 +190,7 @@ ncclResult_t ncclMakeSymmetricTaskList(struct ncclComm* comm, struct ncclTaskCol
       input.comm = comm;
       // CFT uses its own teams; retain the legacy cross-clique restriction for other kernels.
       input.tuningMask = comm->p2pCrossClique ?
-                           ncclTuningMask(ncclSymkCftKernelMask() | (1ull << ncclSymkKernelId_AlltoAll_Flat_Cft_Simple))
+                           ncclTuningMask(ncclSymkCftAGKernelMask() | (1ull << ncclSymkKernelId_AlltoAll_Flat_Cft_Simple))
                              << NCCL_TUNING_SYM_KERNEL_ID_OFFSET :
                            NCCL_TUNING_MASK_SYM_KERNELS;
       // Env (NCCL_ALGO/PROTO/SYM_KERNEL) is a global override that wins over per-call

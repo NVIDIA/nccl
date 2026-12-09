@@ -37,18 +37,35 @@ NCCL_HOST_DEVICE_INLINE constexpr ncclGinFenceLevel operator&(ncclGinFenceLevel 
   return static_cast<ncclGinFenceLevel>(static_cast<uint32_t>(a) & static_cast<uint32_t>(b));
 }
 
-// Pass `ncclGinAllContexts(comm)` to a barrier in place of an `ncclGin` to expand the fence
+// Pass `ncclGinAllContexts(comm)` to a barrier in place of a single-context GIN object to expand the fence
 // across every GIN context on the comm.
 struct ncclGinAllContexts {
   ncclDevComm const& comm;
   NCCL_HOST_DEVICE_INLINE constexpr ncclGinAllContexts(ncclDevComm const& comm_) : comm(comm_) {}
 };
 
-template <typename Coop>
+template <typename Coop, unsigned backendMask>
 struct ncclGinBarrierSession_internal;
 
+template <typename Coop, unsigned backendMask>
+struct ncclGinBarrierSession_BackendMask : ncclGinBarrierSession_internal<Coop, backendMask> {
+  NCCL_DEVICE_INLINE ncclGinBarrierSession_BackendMask(Coop, ncclGin_BackendMask<backendMask>, ncclTeam,
+                                                       ncclGinBarrierHandle, uint32_t index);
+  NCCL_DEVICE_INLINE ncclGinBarrierSession_BackendMask(Coop, ncclGin_BackendMask<backendMask>, ncclTeamTagRail,
+                                                       uint32_t index);
+  NCCL_DEVICE_INLINE ncclGinBarrierSession_BackendMask(Coop, ncclGin_BackendMask<backendMask>, ncclTeamTagWorld,
+                                                       uint32_t index);
+
+  NCCL_DEVICE_INLINE ~ncclGinBarrierSession_BackendMask() {}
+  ncclGinBarrierSession_BackendMask(ncclGinBarrierSession_BackendMask const&) = delete;
+
+  NCCL_DEVICE_INLINE void sync(Coop, cuda::memory_order,
+                               ncclGinFenceLevel = ncclGinFenceLevel::Put | ncclGinFenceLevel::Get);
+  NCCL_DEVICE_INLINE ncclResult_t sync(Coop, cuda::memory_order, ncclGinFenceLevel, uint64_t timeoutCycles);
+};
+
 template <typename Coop>
-struct ncclGinBarrierSession : ncclGinBarrierSession_internal<Coop> {
+struct ncclGinBarrierSession : ncclGinBarrierSession_BackendMask<Coop, NCCL_GIN_BACKEND_MASK_ALL> {
   // Bind the barrier's fence to a single GIN context.
   NCCL_DEVICE_INLINE ncclGinBarrierSession(Coop, ncclGin, ncclTeam, ncclGinBarrierHandle, uint32_t index);
   NCCL_DEVICE_INLINE ncclGinBarrierSession(Coop, ncclGin, ncclTeamTagRail, uint32_t index);

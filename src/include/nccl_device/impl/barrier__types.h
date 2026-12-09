@@ -11,13 +11,21 @@
 #include "../utility.h"
 
 #ifdef __CUDACC__
-template <typename Coop>
+#include <type_traits>
+
+template <typename Coop, unsigned backendMask>
 struct ncclBarrierSession_internal {
+  using GinBarrierSession = std::conditional_t<backendMask == NCCL_GIN_BACKEND_MASK_ALL, ncclGinBarrierSession<Coop>,
+                                               ncclGinBarrierSession_BackendMask<Coop, backendMask>>;
+
   Coop coop;
-  nccl::utility::Optional<ncclGin> gin;
+  nccl::utility::Optional<ncclGin_BackendMask<backendMask>> gin;
   nccl::utility::Optional<ncclLsaBarrierSession<Coop>> innerLsaBar;
-  nccl::utility::Optional<ncclGinBarrierSession<Coop>> outerRailGinBar;
-  nccl::utility::Optional<ncclGinBarrierSession<Coop>> outerDenseGinBar;
+  nccl::utility::Optional<GinBarrierSession> outerRailGinBar;
+  nccl::utility::Optional<GinBarrierSession> outerDenseGinBar;
+
+private:
+  friend struct ncclBarrierSession_BackendMask<Coop, backendMask>;
 
   template <typename GinInit, typename InnerInit, typename OuterInit, typename OuterWorldInit>
   NCCL_DEVICE_INLINE ncclBarrierSession_internal(Coop coop, GinInit ginInit, InnerInit innerInit, OuterInit outerInit,

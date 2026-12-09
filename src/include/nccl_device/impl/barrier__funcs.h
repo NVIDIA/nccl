@@ -15,22 +15,22 @@
 #include "../utility.h"
 
 #ifdef __CUDACC__
-template <typename Coop>
-NCCL_DEVICE_INLINE ncclBarrierSession<Coop>::ncclBarrierSession(Coop coop, ncclTeam innerTeam, ncclTeam outerTeam,
-                                                                ncclGin gin, ncclLsaBarrierHandle innerHandle,
-                                                                ncclGinBarrierHandle outerHandle, uint32_t index,
-                                                                bool multimem, ncclMultimemHandle innerMmHandle)
-  : ncclBarrierSession_internal<Coop>(
+template <typename Coop, unsigned backendMask>
+NCCL_DEVICE_INLINE ncclBarrierSession_BackendMask<Coop, backendMask>::ncclBarrierSession_BackendMask(
+  Coop coop, ncclTeam innerTeam, ncclTeam outerTeam, ncclGin_BackendMask<backendMask> gin,
+  ncclLsaBarrierHandle innerHandle, ncclGinBarrierHandle outerHandle, uint32_t index, bool multimem,
+  ncclMultimemHandle innerMmHandle)
+  : ncclBarrierSession_internal<Coop, backendMask>(
       coop, nccl::utility::present(gin),
       nccl::utility::present(coop, gin.comm, innerTeam, innerHandle, index, multimem, innerMmHandle),
       nccl::utility::present(coop, gin, outerTeam, outerHandle, index), nccl::utility::Absent()) {}
 #endif
 
 #ifdef __CUDACC__
-template <typename Coop>
-NCCL_DEVICE_INLINE ncclBarrierSession<Coop>::ncclBarrierSession(Coop coop, ncclTeamTagWorld, ncclGin gin,
-                                                                uint32_t index, bool multimem)
-  : ncclBarrierSession_internal<Coop>(
+template <typename Coop, unsigned backendMask>
+NCCL_DEVICE_INLINE ncclBarrierSession_BackendMask<Coop, backendMask>::ncclBarrierSession_BackendMask(
+  Coop coop, ncclTeamTagWorld, ncclGin_BackendMask<backendMask> gin, uint32_t index, bool multimem)
+  : ncclBarrierSession_internal<Coop, backendMask>(
       coop, nccl::utility::present(gin),
       nccl::utility::present(coop, gin.comm, ncclTeamLsa(gin.comm), gin.comm.hybridLsaBarrier, index, multimem,
                              gin.comm.lsaMultimem),
@@ -42,44 +42,45 @@ NCCL_DEVICE_INLINE ncclBarrierSession<Coop>::ncclBarrierSession(Coop coop, ncclT
 #endif
 
 #ifdef __CUDACC__
-template <typename Coop>
-NCCL_DEVICE_INLINE ncclBarrierSession<Coop>::ncclBarrierSession(Coop coop, ncclTeamTagLsa, ncclDevComm const& comm,
-                                                                uint32_t index, bool multimem)
-  : ncclBarrierSession_internal<Coop>(coop, nccl::utility::Absent(),
-                                      nccl::utility::present(coop, comm, ncclTeamLsa(comm), comm.hybridLsaBarrier,
-                                                             index, multimem, comm.lsaMultimem),
-                                      nccl::utility::Absent(), nccl::utility::Absent()) {}
+template <typename Coop, unsigned backendMask>
+NCCL_DEVICE_INLINE ncclBarrierSession_BackendMask<Coop, backendMask>::ncclBarrierSession_BackendMask(
+  Coop coop, ncclTeamTagLsa, ncclDevComm const& comm, uint32_t index, bool multimem)
+  : ncclBarrierSession_internal<Coop, backendMask>(
+      coop, nccl::utility::Absent(),
+      nccl::utility::present(coop, comm, ncclTeamLsa(comm), comm.hybridLsaBarrier, index, multimem, comm.lsaMultimem),
+      nccl::utility::Absent(), nccl::utility::Absent()) {}
 #endif
 
 #ifdef __CUDACC__
-template <typename Coop>
-NCCL_DEVICE_INLINE ncclBarrierSession<Coop>::ncclBarrierSession(Coop coop, ncclTeamTagRail, ncclGin gin, uint32_t index)
-  : ncclBarrierSession_internal<Coop>(coop, nccl::utility::present(gin), nccl::utility::Absent(),
-                                      nccl::utility::present(coop, gin, ncclTeamRail(gin.comm),
-                                                             gin.comm.hybridRailGinBarrier, index),
-                                      nccl::utility::Absent()) {}
+template <typename Coop, unsigned backendMask>
+NCCL_DEVICE_INLINE ncclBarrierSession_BackendMask<Coop, backendMask>::ncclBarrierSession_BackendMask(
+  Coop coop, ncclTeamTagRail, ncclGin_BackendMask<backendMask> gin, uint32_t index)
+  : ncclBarrierSession_internal<Coop, backendMask>(coop, nccl::utility::present(gin), nccl::utility::Absent(),
+                                                   nccl::utility::present(coop, gin, ncclTeamRail(gin.comm),
+                                                                          gin.comm.hybridRailGinBarrier, index),
+                                                   nccl::utility::Absent()) {}
 #endif
 
 #ifdef __CUDACC__
-template <typename Coop>
-NCCL_DEVICE_INLINE ncclLsaBarrierSession<Coop>& ncclBarrierSession<Coop>::lsaBarrier() {
+template <typename Coop, unsigned backendMask>
+NCCL_DEVICE_INLINE ncclLsaBarrierSession<Coop>& ncclBarrierSession_BackendMask<Coop, backendMask>::lsaBarrier() {
   return this->innerLsaBar.thing;
 }
 #endif
 
 #ifdef __CUDACC__
-template <typename Coop>
-NCCL_DEVICE_INLINE ncclGinBarrierSession<Coop>& ncclBarrierSession<Coop>::ginBarrier() {
+template <typename Coop, unsigned backendMask>
+NCCL_DEVICE_INLINE typename ncclBarrierSession_BackendMask<Coop, backendMask>::GinBarrierSession&
+ncclBarrierSession_BackendMask<Coop, backendMask>::ginBarrier() {
   return this->outerRailGinBar.thing;
 }
 #endif
 
 #ifdef __CUDACC__
-template <typename Coop>
-NCCL_DEVICE_INLINE void ncclBarrierSession<Coop>::selectBarrierAlgo(ncclGinFenceLevel fence, bool* needsLsaBarrier,
-                                                                    bool* needsRailGinBarrier,
-                                                                    bool* needsDenseGinBarrier,
-                                                                    bool* needsProducerFlush) const {
+template <typename Coop, unsigned backendMask>
+NCCL_DEVICE_INLINE void ncclBarrierSession_BackendMask<Coop, backendMask>::selectBarrierAlgo(
+  ncclGinFenceLevel fence, bool* needsLsaBarrier, bool* needsRailGinBarrier, bool* needsDenseGinBarrier,
+  bool* needsProducerFlush) const {
   *needsProducerFlush = false;
 
   // Barrier on TeamLsa
@@ -138,8 +139,9 @@ NCCL_DEVICE_INLINE void ncclBarrierSession<Coop>::selectBarrierAlgo(ncclGinFence
 #endif
 
 #ifdef __CUDACC__
-template <typename Coop>
-NCCL_DEVICE_INLINE void ncclBarrierSession<Coop>::sync(Coop, cuda::memory_order ord, ncclGinFenceLevel fence) {
+template <typename Coop, unsigned backendMask>
+NCCL_DEVICE_INLINE void ncclBarrierSession_BackendMask<Coop, backendMask>::sync(Coop, cuda::memory_order ord,
+                                                                                ncclGinFenceLevel fence) {
   bool needsLsaBarrier, needsRailGinBarrier, needsDenseGinBarrier, needsProducerFlush;
   selectBarrierAlgo(fence, &needsLsaBarrier, &needsRailGinBarrier, &needsDenseGinBarrier, &needsProducerFlush);
   if (needsProducerFlush) {
@@ -160,9 +162,9 @@ NCCL_DEVICE_INLINE void ncclBarrierSession<Coop>::sync(Coop, cuda::memory_order 
 #endif
 
 #ifdef __CUDACC__
-template <typename Coop>
-NCCL_DEVICE_INLINE ncclResult_t ncclBarrierSession<Coop>::sync(Coop, cuda::memory_order ord, ncclGinFenceLevel fence,
-                                                               uint64_t timeoutCycles) {
+template <typename Coop, unsigned backendMask>
+NCCL_DEVICE_INLINE ncclResult_t ncclBarrierSession_BackendMask<Coop, backendMask>::sync(
+  Coop, cuda::memory_order ord, ncclGinFenceLevel fence, uint64_t timeoutCycles) {
   bool needsLsaBarrier, needsRailGinBarrier, needsDenseGinBarrier, needsProducerFlush;
   selectBarrierAlgo(fence, &needsLsaBarrier, &needsRailGinBarrier, &needsDenseGinBarrier, &needsProducerFlush);
 
@@ -207,6 +209,31 @@ NCCL_DEVICE_INLINE ncclResult_t ncclBarrierSession<Coop>::sync(Coop, cuda::memor
   if (railResult != ncclSuccess) return railResult;
   return denseResult;
 }
+#endif
+
+#ifdef __CUDACC__
+template <typename Coop>
+NCCL_DEVICE_INLINE ncclBarrierSession<Coop>::ncclBarrierSession(Coop coop, ncclTeam innerTeam, ncclTeam outerTeam,
+                                                                ncclGin gin, ncclLsaBarrierHandle innerHandle,
+                                                                ncclGinBarrierHandle outerHandle, uint32_t index,
+                                                                bool multimem, ncclMultimemHandle innerMmHandle)
+  : ncclBarrierSession_BackendMask<Coop, NCCL_GIN_BACKEND_MASK_ALL>(coop, innerTeam, outerTeam, gin, innerHandle,
+                                                                    outerHandle, index, multimem, innerMmHandle) {}
+
+template <typename Coop>
+NCCL_DEVICE_INLINE ncclBarrierSession<Coop>::ncclBarrierSession(Coop coop, ncclTeamTagWorld tag, ncclGin gin,
+                                                                uint32_t index, bool multimem)
+  : ncclBarrierSession_BackendMask<Coop, NCCL_GIN_BACKEND_MASK_ALL>(coop, tag, gin, index, multimem) {}
+
+template <typename Coop>
+NCCL_DEVICE_INLINE ncclBarrierSession<Coop>::ncclBarrierSession(Coop coop, ncclTeamTagLsa tag, ncclDevComm const& comm,
+                                                                uint32_t index, bool multimem)
+  : ncclBarrierSession_BackendMask<Coop, NCCL_GIN_BACKEND_MASK_ALL>(coop, tag, comm, index, multimem) {}
+
+template <typename Coop>
+NCCL_DEVICE_INLINE ncclBarrierSession<Coop>::ncclBarrierSession(Coop coop, ncclTeamTagRail tag, ncclGin gin,
+                                                                uint32_t index)
+  : ncclBarrierSession_BackendMask<Coop, NCCL_GIN_BACKEND_MASK_ALL>(coop, tag, gin, index) {}
 #endif
 
 // Free-function hybrid barrier: thin wrappers around session construct + sync + destruct.

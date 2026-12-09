@@ -83,7 +83,9 @@ class GinBackendMask(IntFlag):
     """GPU-Push Interface backend."""
     EFA_GDA = 1 << NcclGinType.EFA_GDA
     """EFA GPUDirect Async backend."""
-    ALL = PROXY | GDAKI | GPI | EFA_GDA
+    MRC_GDA = 1 << NcclGinType.MRC_GDA
+    """MRC GPUDirect Async backend."""
+    ALL = PROXY | GDAKI | GPI | EFA_GDA | MRC_GDA
     """All backends, dispatching to the one configured during host setup. The
     only value :py:class:`Gin` accepts."""
 

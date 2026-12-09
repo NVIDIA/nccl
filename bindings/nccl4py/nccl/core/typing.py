@@ -23,6 +23,7 @@ __all__ = [
     "NcclRedOp",
     "NcclGinType",
     "NcclGinConnectionType",
+    "NcclGinSpecialization",
     "NcclHostCftMode",
     "NcclNvlsHostMode",
     "NcclCftTeamMode",
@@ -164,6 +165,9 @@ class NcclGinType(IntEnum):
     EFA_GDA = 5
     """EFA GPUDirect Async. Kernel-initiated network operations on AWS
     Elastic Fabric Adapter NICs."""
+    MRC_GDA = 6
+    """Multi-Path Reliable Connection (MRC) GPUDirect Async. Requires the
+    MRC GIN plugin."""
 
 
 class NcclGinConnectionType(IntEnum):
@@ -190,6 +194,19 @@ class NcclGinConnectionType(IntEnum):
     """Sparse. Ranks must be reachable via GIN only to the world ranks listed
     in :py:attr:`NCCLDevCommRequirements.gin_custom_peers`. Each connection
     must be requested on both sides (symmetric peer lists)."""
+
+
+class NcclGinSpecialization(IntFlag):
+    """GIN specializations, mirroring :c:type:`ncclGinSpecialization_t`.
+
+    Set on :py:attr:`NCCLDevCommRequirements.gin_specializations` as a bitmask
+    to request GIN optimizations when creating a device communicator.
+    """
+
+    NONE = 0
+    """No specialization requested."""
+    FAST_SUBMISSION = 1
+    """Prioritize submission time, possibly at the expense of completion time."""
 
 
 class NcclHostCftMode(IntEnum):

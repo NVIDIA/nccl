@@ -48,6 +48,7 @@ from nccl.core.typing import (
     NcclRedOp,
     NcclGinType,
     NcclGinConnectionType,
+    NcclGinSpecialization,
     NcclHostCftMode,
     NcclNvlsHostMode,
     NcclCftTeamMode,
@@ -685,6 +686,15 @@ class NCCLDevCommRequirements(LowppSpec, lowpp_cls=_nccl_bindings.DevCommRequire
     gin_type: NcclGinType | None = None
     """GIN transport to require. If unset, NCCL uses
     :py:attr:`NcclGinType.NONE`, accepting any available transport."""
+
+    gin_specializations: NcclGinSpecialization | None = None
+    """GIN specializations to request, as a bitmask of
+    :py:class:`NcclGinSpecialization` values. If unset, NCCL uses
+    :py:attr:`NcclGinSpecialization.NONE`."""
+
+    gin_small_signals_required: bool | None = None
+    """Request GIN small signals. Must match on every rank. If unset, NCCL
+    uses False."""
 
     cft_caps: NcclCftCap | None = None
     """Compute Fabric Transport capabilities to request, as a bitmask of
@@ -1918,16 +1928,16 @@ class Communicator:
         the peer waits for this signal (and thus for the put to complete)
         using :py:meth:`wait_signal`; the device consumer instead waits
         inside a CUDA kernel using ``ncclRma::waitSignal``.
-        Both the peer's memory and ``local_buffer``
-        must be registered with :py:meth:`register_window`; pass the peer's
-        window handle as ``peer_window`` (e.g. obtained via an allgather of
-        window handles).
+        Register the source and destination windows for RMA with
+        :py:meth:`register_window`. The window containing ``local_buffer``
+        requires :py:attr:`~nccl.core.WindowFlag.COLL_SYMMETRIC`.
 
         Args:
             local_buffer: Source buffer whose contents are put to the peer.
             peer: Target rank to put the data to and send the signal to.
-            peer_window: Peer's :py:class:`~nccl.core.RegisteredWindowHandle`
-                (from :py:meth:`register_window`).
+            peer_window: The :py:class:`~nccl.core.RegisteredWindowHandle`
+                returned on this rank when collectively registering the
+                destination window. ``peer`` selects the destination rank.
             peer_window_offset: Offset in the peer's window in elements.
                 Defaults to 0.
             signal_index: Signal index identifier. Must lie in
@@ -2699,6 +2709,27 @@ class Communicator:
 
         self._resources.append(resource)
         return resource
+
+    def get_rma_dev_handle(self) -> int:
+        """Returns the device handle for kernel-side waits on host RMA signals.
+
+        The handle is available before RMA initialization completes. Kernels
+        may use it only after initialization. The communicator owns the
+        handle, and all kernels using it must finish before finalization begins.
+
+        Available since NCCL 2.33.0.
+
+        Returns:
+            Integer device pointer representing :c:type:`ncclRmaDevHandle_t`.
+
+        Raises:
+            NcclInvalid: If the communicator is not initialized.
+
+        See Also:
+            :py:attr:`NCCLConfig.rma_eager_init`, :c:func:`ncclCommGetRmaDevHandle`
+        """
+        self._check_valid("get RMA device handle")
+        return _nccl_bindings.comm_get_rma_dev_handle(self._comm)
 
     def create_dev_comm(
         self, requirements: NCCLDevCommRequirements | None = None

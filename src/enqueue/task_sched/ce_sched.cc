@@ -1631,6 +1631,13 @@ static ncclResult_t ceSchedLaunchColl(struct ncclComm* comm, struct ncclCeSchedS
       break;
     case ncclFuncAlltoAll:
       NCCLCHECKGOTO(ceSchedHierCeAlltoAll(comm, streamPlan, args, stream), ret, fail);
+      // Without this line a hierarchical CE AlltoAll leaves no TUNING record. Rank 0 logs once per
+      // collective after its own submission succeeds (not GPU completion), with the legacy
+      // scheduleCeCollTaskToPlan text so log checks work with either enqueue path.
+      if (comm->rank == 0) {
+        INFO(NCCL_TUNING, "%s [Hierarchical CE]: %zu Bytes -> RMA proxy + CE", ncclFuncToString(args->func),
+             args->nElts * args->eltSize);
+      }
       break;
     default:
       WARN("Hierarchical CE collective not supported for %s", ncclFuncToString(args->func));
@@ -1653,6 +1660,15 @@ static ncclResult_t ceSchedLaunchColl(struct ncclComm* comm, struct ncclCeSchedS
     default:
       WARN("CE collective not supported for %s", ncclFuncToString(args->func));
       ret = ncclInvalidUsage;
+    }
+    // Without this line a single-LSA-team CE collective leaves no TUNING record, so a log check cannot
+    // tell it from a kernel. Rank 0 logs once per collective after its own submission succeeds (not
+    // GPU completion), with the legacy scheduleCeCollTaskToPlan text so log checks work with either
+    // enqueue path. The NVLS suffix names the CE barrier mode, not the copy method.
+    if (ret == ncclSuccess && comm->rank == 0) {
+      const char* nvlsSync = comm->symkState.hasLsaMultimem ? "; CE synchronization with NVLS" : "";
+      INFO(NCCL_TUNING, "%s [Copy Engine]: %zu Bytes -> cudaMemcpy%s", ncclFuncToString(args->func),
+           args->nElts * args->eltSize, nvlsSync);
     }
   }
 

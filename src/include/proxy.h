@@ -281,6 +281,7 @@ struct ncclProxyProgressState {
   // Per-local-rank scratch used only by the progress thread.
   int* freeOp;
   int* freeOpEnd;
+  int opsPoolFd = -1; // Linux: the pool's descriptor once its name has been unlinked (cuMem), else -1
 
   std::thread thread;
   std::atomic<int> stop{0};
@@ -451,7 +452,8 @@ enum ncclProxyMsgType {
   ncclProxyMsgGetFd = 9, // cuMem API support (UDS)
   ncclProxyMsgQueryFd = 10,
   ncclProxyMsgRegister = 11,
-  ncclProxyMsgDeregister = 12
+  ncclProxyMsgDeregister = 12,
+  ncclProxyMsgGetPoolFd = 13 // proxy ops pool descriptor for a rank in another process (UDS)
 };
 
 // This function is called by a client of the proxy that needs to invoke any of the non-progress proxyOp types

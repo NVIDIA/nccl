@@ -17,7 +17,7 @@ jobs:
         run: |
           apt-get update
           apt-get install --yes --no-install-recommends git diffutils
-          python -m pip install --no-cache-dir --disable-pip-version-check clang-format==22.1.3
+          python -m pip install --no-cache-dir --disable-pip-version-check clang-format==22.1.8
 
       - uses: actions/checkout@v6
 
@@ -32,7 +32,7 @@ jobs:
           else
             status=$?
             if [ "$status" -eq 1 ]; then
-              echo "::error::Source formatting differs. Run maint/run-clang-format.sh with clang-format 22.1.3 and commit the changes."
+              echo "::error::Source formatting differs. Run maint/run-clang-format.sh and commit the changes."
             else
               echo "::error::Git failed to check source formatting (exit $status)."
             fi

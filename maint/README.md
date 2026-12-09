@@ -38,10 +38,15 @@ Useful options:
 
 `--list` reports the files that would actually change if reformatted, plus a
 separate list of files skipped via `.clang-format-ignore`; `--diff` prints the
-unified diff of those changes. Neither modifies any files.
+unified diff of those changes. Both leave source files unchanged.
 
-The script requires `clang-format` version 22 or newer. Set `CLANG_FORMAT` to
-use a non-default binary:
+The script requires `clang-format` 22.1.8. On Linux and macOS, the first local
+run uses Python 3 and pip to install the matching PyPI wheel under
+`~/.local/clang-format-for-nccl`. Pip checks the wheel against pinned SHA-256
+hashes before extraction. The script also checks the installed binary before
+using it, including on later runs.
+CI uses the formatter installed by the job. To use another installation of
+22.1.8, set `CLANG_FORMAT`:
 
 ```sh
 CLANG_FORMAT=/path/to/clang-format ./maint/run-clang-format.sh --diff

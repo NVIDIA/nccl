@@ -1166,7 +1166,12 @@ struct ncclProxyInitReq {
 struct ncclProxyInitResp {
   ncclProxyConnection* connection;
   char devShmPath[16]; // shared memory suffix - May or may not be set
+  int poolFd; // Linux: proxy ops pool fd in the proxy's process if its name was unlinked, else -1
 };
+
+ncclResult_t ncclProxyCallBlockingUDS(struct ncclComm* comm, struct ncclProxyConnector* proxyConn, int type,
+                                      void* reqBuff, int reqSize, void* respBuff, int respSize, ncclIpcFd* reqFd,
+                                      ncclIpcFd* respFd);
 
 ncclResult_t ncclProxyConnect(struct ncclComm* comm, int transport, int send, int proxyRank,
                               struct ncclProxyConnector* proxyConn) {
@@ -1234,17 +1239,32 @@ ncclResult_t ncclProxyConnect(struct ncclComm* comm, int transport, int send, in
   // If we need proxy progress, map progress ops
   struct ncclTransportComm* tcomm = send ? &ncclTransports[transport]->send : &ncclTransports[transport]->recv;
   if (tcomm->proxyProgress) {
-#if defined(NCCL_OS_LINUX)
-    char poolPath[sizeof("/dev/shm/nccl-XXXXXX")];
-    snprintf(poolPath, sizeof(poolPath), "/dev/shm/nccl-%.6s", resp.devShmPath);
-#elif defined(NCCL_OS_WINDOWS)
-    char poolPath[64];
-    snprintf(poolPath, sizeof(poolPath), "Local\\nccl-shm-%s", resp.devShmPath);
-#endif
     struct ncclProxyOps* proxyOps = sharedProxyState->proxyOps + proxyConn->tpLocalRank;
     if (proxyOps->pool == NULL) {
-      NCCLCHECK(ncclShmOpen(poolPath, sizeof(poolPath), sizeof(struct ncclProxyOpsPool), (void**)(&proxyOps->pool),
-                            NULL, -1, &proxyOps->handle));
+#if defined(NCCL_OS_LINUX)
+      char poolPath[32];
+      ncclIpcFd poolFd = NCCL_INVALID_IPC_FD;
+      if (resp.poolFd < 0) {
+        snprintf(poolPath, sizeof(poolPath), "/dev/shm/nccl-%.6s", resp.devShmPath);
+      } else if (proxyConn->sameProcess) {
+        // The proxy unlinked the pool's name: open the pool through the proxy's descriptor
+        snprintf(poolPath, sizeof(poolPath), "/proc/self/fd/%d", resp.poolFd);
+      } else {
+        // The proxy, in another process, unlinked the pool's name: get a copy of its descriptor over UDS
+        NCCLCHECK(ncclProxyCallBlockingUDS(comm, proxyConn, ncclProxyMsgGetPoolFd, NULL, 0, NULL, 0, NULL, &poolFd));
+        snprintf(poolPath, sizeof(poolPath), "/proc/self/fd/%d", (int)poolFd);
+      }
+#elif defined(NCCL_OS_WINDOWS)
+      char poolPath[64];
+      snprintf(poolPath, sizeof(poolPath), "Local\\nccl-shm-%s", resp.devShmPath);
+#endif
+      ncclResult_t res = ncclShmOpen(poolPath, sizeof(poolPath), sizeof(struct ncclProxyOpsPool),
+                                     (void**)(&proxyOps->pool), NULL, -1, &proxyOps->handle);
+#if defined(NCCL_OS_LINUX)
+      // The mapping keeps the pool alive, the received descriptor is no longer needed
+      if (poolFd != NCCL_INVALID_IPC_FD) (void)ncclIpcFdClose(poolFd);
+#endif
+      NCCLCHECK(res);
       proxyOps->nextOps = proxyOps->nextOpsEnd = proxyOps->freeOp = -1;
     }
   }
@@ -1369,8 +1389,8 @@ fail:
   goto exit;
 }
 
-const char* ncclProxyMsgTypeStr[] = {"Unknown", "Init", "SharedInit", "Setup",   "Connect",  "Start",     "Close",
-                                     "Abort",   "Stop", "GetFd",      "QueryFd", "Register", "Deregister"};
+const char* ncclProxyMsgTypeStr[] = {"Unknown", "Init", "SharedInit", "Setup",   "Connect",  "Start",      "Close",
+                                     "Abort",   "Stop", "GetFd",      "QueryFd", "Register", "Deregister", "GetPoolFd"};
 ncclResult_t ncclProxyCallAsync(struct ncclComm* comm, struct ncclProxyConnector* proxyConn, int type, void* reqBuff,
                                 int reqSize, int respSize, void* opId) {
   struct ncclSocket* sock;
@@ -1516,6 +1536,23 @@ static ncclResult_t proxyProgressInit(struct ncclProxyState* proxyState) {
 
 #if defined(NCCL_OS_LINUX)
     memcpy(state->opsPoolShmSuffix, shmPath + sizeof("/dev/shm/nccl-") - 1, sizeof("XXXXXX") - 1);
+    // With cuMem, init does not unlink the pool (see ncclProxyShmUnlink in init.cc) and its name only goes once all
+    // local ranks have attached, but a rank attaches only to the proxies serving one of its connections with proxy
+    // progress. A process exiting without ncclCommDestroy, or killed, would then leave the pool in /dev/shm.
+    // Unlink the name now: ranks open the pool through its descriptor instead, via /proc/self/fd in this process or a
+    // copy received over UDS in other processes (ncclProxyMsgGetPoolFd), and the kernel frees the pool with its last
+    // mapping. The attach count is set to 0 so that later unlink calls for this pool do nothing.
+    if (ncclCuMemEnable()) {
+      struct ncclShmHandleInternal* shmHandle = (struct ncclShmHandleInternal*)state->handle;
+      if (unlink(shmPath) == 0) {
+        *shmHandle->refcount = 0;
+        state->opsPoolFd = shmHandle->shmDesc;
+        INFO(NCCL_PROXY, "Proxy ops pool %s unlinked at creation, fd %d", shmPath, state->opsPoolFd);
+      } else {
+        INFO(NCCL_PROXY, "Proxy ops pool %s: unlink failed, keeping its name: %s (%d)", shmPath, strerror(errno),
+             errno);
+      }
+    }
 #elif defined(NCCL_OS_WINDOWS)
     const char* shmPrefix = "Local\\nccl-shm-";
     size_t prefixLen = strlen(shmPrefix);
@@ -1540,6 +1577,7 @@ static void proxyOpsFree(struct ncclProxyState* proxyState) {
   }
   state->opsPool = NULL;
   state->handle = NULL;
+  state->opsPoolFd = -1;
 }
 
 ncclResult_t ncclProxyShmUnlink(struct ncclComm* comm) {
@@ -1570,6 +1608,7 @@ static ncclResult_t proxyConnInit(struct ncclProxyLocalPeer* peer, struct ncclPr
   peer->tpRank = req->tpRank;
 
   resp->connection = *connection;
+  resp->poolFd = -1;
 
   (*connection)->tcomm = (*connection)->send ? &ncclTransports[(*connection)->transport]->send :
                                                &ncclTransports[(*connection)->transport]->recv;
@@ -1578,6 +1617,7 @@ static ncclResult_t proxyConnInit(struct ncclProxyLocalPeer* peer, struct ncclPr
     NCCLCHECK(proxyProgressInit(proxyState));
     struct ncclProxyProgressState* state = &proxyState->progressState;
     memcpy(resp->devShmPath, state->opsPoolShmSuffix, sizeof(resp->devShmPath));
+    resp->poolFd = state->opsPoolFd;
   }
   INFO(NCCL_PROXY, "New proxy %s connection %d from local rank %d, transport %d", (*connection)->send ? "send" : "recv",
        id, (*connection)->tpLocalRank, (*connection)->transport);
@@ -1625,6 +1665,25 @@ error:
 #else
   return ncclInternalError;
 #endif
+}
+
+// A rank in another process asks for the proxy ops pool, whose name was unlinked at creation (proxyProgressInit):
+// send it a copy of the pool's descriptor, as proxyGetFd does for cuMem handles
+static ncclResult_t proxyGetPoolFd(struct ncclProxyState* proxyState, int rank, void* opId) {
+  ncclResult_t ret = ncclSuccess;
+  struct ncclIpcSocket ipcSock = {0};
+  uint64_t hash = (uint64_t)opId;
+  ncclIpcFd fd = (ncclIpcFd)proxyState->progressState.opsPoolFd;
+  INFO(NCCL_PROXY, "UDS proxyGetPoolFd peer %d opId %lx fd %lld", rank, hash, (long long)fd);
+  if (fd == NCCL_INVALID_IPC_FD) {
+    WARN("UDS proxyGetPoolFd: no proxy ops pool descriptor to send to peer %d", rank);
+    return ncclInternalError;
+  }
+  NCCLCHECKGOTO(ncclIpcSocketInit(&ipcSock, proxyState->tpRank, hash ^ 1, proxyState->abortFlag), ret, exit);
+  NCCLCHECKGOTO(ncclIpcSocketSendFd(&ipcSock, fd, rank, hash), ret, exit);
+exit:
+  NCCLCHECK(ncclIpcSocketClose(&ipcSock));
+  return ret;
 }
 
 static ncclResult_t proxyProgressAsync(struct ncclProxyAsyncOp* op, struct ncclProxyState* proxyState,
@@ -2033,6 +2092,11 @@ static ncclResult_t proxyUDSRecvReq(struct ncclProxyState* proxyState, ncclIpcFd
     INFO(NCCL_PROXY, "proxyUDSRecvReq::ncclProxyMsgGetFd rank %d opId %p handle=0x%lx", hdr.rank, hdr.opId, handle);
     ncclIpcFdClose(rmtFd);
     return proxyGetFd(proxyState, hdr.rank, hdr.opId, handle);
+  } else if (hdr.type == ncclProxyMsgGetPoolFd) {
+    // As for ncclProxyMsgGetFd, rmtFd is a dummy
+    INFO(NCCL_PROXY, "proxyUDSRecvReq::ncclProxyMsgGetPoolFd rank %d opId %p", hdr.rank, hdr.opId);
+    ncclIpcFdClose(rmtFd);
+    return proxyGetPoolFd(proxyState, hdr.rank, hdr.opId);
   } else if (hdr.type == ncclProxyMsgQueryFd) {
     // remote main thread registers buffer into this rank, it querys rmtFd of this rank through UDS
     // and the rmtFd is returned unchanged back to remote main thread which will use rmtFd to call into

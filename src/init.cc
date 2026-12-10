@@ -2370,7 +2370,7 @@ exit:
   free(parentRanks);
   return res;
 fail:
-  COMPILER_ATOMIC_STORE(&comm->initState, res, std::memory_order_release);
+  if (comm) COMPILER_ATOMIC_STORE(&comm->initState, res, std::memory_order_release);
   goto exit;
 }
 

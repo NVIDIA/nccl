@@ -28,6 +28,9 @@ typedef struct {
   int specializations; // Bitwise OR of ncclGinSpecialization_t values
   // Enables SignalAddSmall.
   bool ginSmallSignalsRequired;
+  // Kernels may call multicast() on the contexts created by this call. Plugins may use this to set up an
+  // optimized multicast path for them, or ignore it.
+  bool ginMulticastRequired;
 } ncclGinConfig_v16_t;
 
 typedef struct {

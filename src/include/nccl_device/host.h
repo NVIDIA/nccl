@@ -85,6 +85,10 @@ typedef struct ncclDevCommRequirements {
   int ginCustomArrayCount;
   ncclGinSpecialization_t ginSpecializations;
   bool ginSmallSignalsRequired;
+
+  // Set to true if kernels using this devComm call ncclGin::multicast() (defaults to false).
+  // When false, the use of ncclGin::multicast() results in undefined behavior.
+  bool ginMulticastRequired;
 } ncclDevCommRequirements_t;
 
 // clang-format off: maintain hand-formatted code
@@ -120,6 +124,7 @@ typedef struct ncclDevCommRequirements {
     0,                                           /* ginCustomArrayCount */    \
     NCCL_GIN_SPECIALIZATION_NONE,                /* ginSpecializations */     \
     false,                                       /* ginSmallSignalsRequired */ \
+    false,                                       /* ginMulticastRequired */    \
 }
 // clang-format on
 

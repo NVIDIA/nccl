@@ -105,7 +105,6 @@ struct ncclNetSocketHandle {
   uint64_t magic; // random number to help debugging
   int nSocks;
   int nThreads;
-  struct ncclNetSocketCommStage stage;
 };
 
 // Structure shared between the main thread and the helper threads.  Atomics are required for simultaneous accesses.
@@ -180,6 +179,7 @@ struct ncclNetSocketComm {
   struct ncclNetSocketRequest requests[MAX_REQUESTS];
   std::thread helperThread[MAX_THREADS];
   struct ncclNetSocketThreadResources threadResources[MAX_THREADS];
+  struct ncclNetSocketCommStage stage; // State of the connect, while it is in progress
 };
 
 void* persistentSocketThread(void* args_) {
@@ -348,21 +348,22 @@ ncclResult_t ncclNetSocketConnect(void* ctx, int dev, void* opaqueHandle, void**
 
   int ready;
   struct ncclNetSocketHandle* handle = (struct ncclNetSocketHandle*)opaqueHandle;
-  struct ncclNetSocketCommStage* stage = &handle->stage;
-  struct ncclNetSocketComm* comm = stage->comm;
+  // On the first call, allocate the comm and return it in *sendComm, with ncclInProgress, until the connect completes.
+  struct ncclNetSocketComm* comm = (struct ncclNetSocketComm*)*sendComm;
+  if (comm == NULL) {
+    comm = new ncclNetSocketComm();
+    *sendComm = comm;
+    comm->nSocks = handle->nSocks;
+    comm->nThreads = handle->nThreads;
+    comm->dev = dev;
+    CUDACHECK(cudaGetDevice(&comm->cudaDev));
+  }
+  struct ncclNetSocketCommStage* stage = &comm->stage;
   uint8_t i = stage->iteration;
   struct ncclSocket* sock = stage->sock;
-  *sendComm = NULL;
 
   if (stage->state == ncclNetSocketCommStateConnect) goto socket_connect_check;
   if (stage->state == ncclNetSocketCommStateSend) goto socket_send;
-
-  comm = new ncclNetSocketComm();
-  stage->comm = comm;
-  comm->nSocks = handle->nSocks;
-  comm->nThreads = handle->nThreads;
-  comm->dev = dev;
-  CUDACHECK(cudaGetDevice(&comm->cudaDev));
   for (; i < comm->nSocks + 1; i++) {
     sock = (i == comm->nSocks) ? &comm->ctrlSock : comm->socks + i;
     NCCLCHECK(ncclSocketInit(sock, &handle->connectAddr, handle->magic, ncclSocketTypeNetSocket, NULL, 1));
@@ -374,13 +375,13 @@ ncclResult_t ncclNetSocketConnect(void* ctx, int dev, void* opaqueHandle, void**
 
   socket_connect_check:
     NCCLCHECK(ncclSocketReady(sock, &ready));
-    if (!ready) return ncclSuccess;
+    if (!ready) return ncclInProgress;
     stage->state = ncclNetSocketCommStateSend;
 
   socket_send:
     int done = 0;
     NCCLCHECK(ncclSocketProgress(NCCL_SOCKET_SEND, sock, &i, sizeof(uint8_t), &done));
-    if (done == 0) return ncclSuccess;
+    if (done == 0) return ncclInProgress;
   }
   NCCLCHECK(ncclCalloc(&comm->inlineData, MAX_REQUESTS * (SOCKET_CTRL_SIZE + ncclParamSocketInlineSize())));
   *sendComm = comm;

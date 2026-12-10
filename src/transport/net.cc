@@ -887,6 +887,7 @@ static ncclResult_t sendProxyConnect(struct ncclProxyConnection* connection, str
   struct sendNetResources* resources = (struct sendNetResources*)(connection->transportResources);
   if (reqSize != sizeof(netSendConnectArgs)) return ncclInternalError;
   ncclResult_t ret = ncclSuccess;
+  void** pendingSendComm = NULL; // Set if this rank connects the shared comm
   netSendConnectArgs* req = (netSendConnectArgs*)reqBuff;
 
   setNetAttrs(proxyState, &req->netAttr);
@@ -917,8 +918,14 @@ static ncclResult_t sendProxyConnect(struct ncclProxyConnection* connection, str
       }
       if (comms->sendComm[resources->channelId] == NULL &&
           comms->activeConnect[resources->channelId] == (resources->tpLocalRank + 1)) {
-        ret = proxyState->ncclNet->connect(proxyState->netContext, resources->netDev, req->handle,
-                                           comms->sendComm + resources->channelId, &resources->netDeviceHandle);
+        // The comm is only published in sendComm, where other local ranks find it, once connected.
+        pendingSendComm = comms->pendingSendComm + resources->channelId;
+        ret = proxyState->ncclNet->connect(proxyState->netContext, resources->netDev, req->handle, pendingSendComm,
+                                           &resources->netDeviceHandle);
+        if (ret == ncclSuccess && comms->pendingSendComm[resources->channelId]) {
+          comms->sendComm[resources->channelId] = comms->pendingSendComm[resources->channelId];
+          comms->pendingSendComm[resources->channelId] = NULL;
+        }
       }
       resources->netSendComm = comms->sendComm[resources->channelId];
       if (comms->sendComm[resources->channelId]) comms->sendRefCount[resources->channelId]++;
@@ -933,11 +940,19 @@ static ncclResult_t sendProxyConnect(struct ncclProxyConnection* connection, str
     connection->proxyAppendPtr = &connection->proxyAppend;
   }
 
-  if (ret != ncclSuccess) {
-    if (resources->netSendComm) proxyState->ncclNet->closeSend(resources->netSendComm);
+  if (ret != ncclSuccess && ret != ncclInProgress) {
+    if (resources->netSendComm) {
+      proxyState->ncclNet->closeSend(resources->netSendComm);
+      resources->netSendComm = NULL;
+    }
+    if (pendingSendComm && *pendingSendComm) {
+      proxyState->ncclNet->closeSend(*pendingSendComm);
+      *pendingSendComm = NULL;
+    }
     NCCLCHECK(ret);
   }
-  if (resources->netSendComm == NULL) {
+  // While the connect is in progress, netSendComm is the pending comm.
+  if (ret == ncclInProgress || resources->netSendComm == NULL) {
     *done = 0;
     return ncclInProgress;
   }

@@ -266,6 +266,7 @@ struct ncclSharedNetComms {
   int activeConnect[MAXCHANNELS];
   int activeAccept[MAXCHANNELS];
   void* sendComm[MAXCHANNELS];
+  void* pendingSendComm[MAXCHANNELS]; // Send comm while its connect is in progress
   void* recvComm[MAXCHANNELS];
   int sendRefCount[MAXCHANNELS];
   int recvRefCount[MAXCHANNELS];

@@ -237,11 +237,15 @@ ncclResult_t ncclGinIbConnect(void* ctx, void* handles[], int nranks, int rank, 
   cComm->abortFlag = abortFlag;
 
   next = (cComm->rank + 1) % nranks;
+  bool sendDone;
+  sendDone = false;
   do {
-    if (cComm->sendComm == NULL) {
-      NCCLCHECKGOTO(ncclIbConnectImpl(ctx, lComm->dev, handles[next], &cComm->sendComm, NULL, /*nQpsPerDev*/ 1,
-                                      ncclParamGinIbTc() != NCCL_PARAM_VAL_AUTO ? ncclParamGinIbTc() : ncclParamIbTc()),
-                    ret, fail);
+    if (!sendDone) {
+      // cComm->sendComm is set while the connect is in progress
+      ret = ncclIbConnectImpl(ctx, lComm->dev, handles[next], &cComm->sendComm, NULL, /*nQpsPerDev*/ 1,
+                              ncclParamGinIbTc() != NCCL_PARAM_VAL_AUTO ? ncclParamGinIbTc() : ncclParamIbTc());
+      if (ret != ncclSuccess && ret != ncclInProgress) goto fail;
+      sendDone = (ret == ncclSuccess);
     }
     if (cComm->recvComm == NULL) {
       NCCLCHECKGOTO(ncclIbAcceptImpl(lComm, &cComm->recvComm, NULL, /*nQpsPerDev*/ 1), ret, fail);
@@ -251,7 +255,7 @@ ncclResult_t ncclGinIbConnect(void* ctx, void* handles[], int nranks, int rank, 
       ret = ncclInternalError;
       goto fail;
     }
-  } while (cComm->sendComm == NULL || cComm->recvComm == NULL);
+  } while (!sendDone || cComm->recvComm == NULL);
 
   cComm->getProperties = (ncclResult_t (*)(int dev, void* props))ncclIbGetProperties;
   cComm->allGather = ncclGinIbAllGather;
@@ -631,13 +635,16 @@ ncclResult_t ncclRmaIbProxyCreateContext(void* collComm, ncclRmaConfig_t* config
         wantAccept |= (bool)bsearch(&acceptPeer, config->peerArray, config->peerArrayCount, sizeof(int), compareInts);
       }
 
+      // gc->fullSendComm[connectPeer] is set while the connect is in progress
+      bool sendDone;
+      sendDone = !wantConnect;
       do {
-        if (wantConnect && gc->fullSendComm[connectPeer] == NULL) {
-          NCCLCHECKGOTO(ncclIbConnectImpl(cComm->ctx, cComm->dev, handles + NCCL_NET_HANDLE_MAXSIZE * connectPeer,
-                                          &gc->fullSendComm[connectPeer], NULL, /*nQpsPerDev*/ 1,
-                                          ncclParamGinIbTc() != NCCL_PARAM_VAL_AUTO ? ncclParamGinIbTc() :
-                                                                                      ncclParamIbTc()),
-                        ret, end);
+        if (!sendDone) {
+          ret = ncclIbConnectImpl(cComm->ctx, cComm->dev, handles + NCCL_NET_HANDLE_MAXSIZE * connectPeer,
+                                  &gc->fullSendComm[connectPeer], NULL, /*nQpsPerDev*/ 1,
+                                  ncclParamGinIbTc() != NCCL_PARAM_VAL_AUTO ? ncclParamGinIbTc() : ncclParamIbTc());
+          if (ret != ncclSuccess && ret != ncclInProgress) goto end;
+          sendDone = (ret == ncclSuccess);
         }
         if (wantAccept && gc->fullRecvComm[acceptPeer] == NULL) {
           NCCLCHECKGOTO(ncclIbAcceptImpl(lComm, &gc->fullRecvComm[acceptPeer], NULL, /*nQpsPerDev*/ 1), ret, end);
@@ -648,8 +655,7 @@ ncclResult_t ncclRmaIbProxyCreateContext(void* collComm, ncclRmaConfig_t* config
           ret = ncclInternalError;
           goto end;
         }
-      } while ((wantConnect && gc->fullSendComm[connectPeer] == NULL) ||
-               (wantAccept && gc->fullRecvComm[acceptPeer] == NULL));
+      } while (!sendDone || (wantAccept && gc->fullRecvComm[acceptPeer] == NULL));
       NCCLCHECKGOTO(ncclGinIbP2PBarrier(cComm), ret, end);
     }
   }

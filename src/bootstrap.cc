@@ -624,11 +624,17 @@ static ncclResult_t netRingConnect(void* ctx, ncclNet_t* net, struct bootstrapLi
                                    ncclNetDeviceHandle_t** sendDevHandle, void** recvComm,
                                    ncclNetDeviceHandle_t** recvDevHandle, volatile uint32_t* abortFlag) {
   int abortCounter = 0;
+  // The connect is done once connect() returns ncclSuccess with *sendComm set.
+  bool sendDone = false;
   do {
     NCCLCHECK(checkAbort(abortFlag, &abortCounter));
-    if (!*sendComm) NCCLCHECK(net->connect(ctx, listen->net.dev, peerHandle, sendComm, sendDevHandle));
+    if (!sendDone) {
+      ncclResult_t ret = net->connect(ctx, listen->net.dev, peerHandle, sendComm, sendDevHandle);
+      if (ret != ncclSuccess && ret != ncclInProgress) return ret;
+      sendDone = (ret == ncclSuccess && *sendComm != NULL);
+    }
     if (!*recvComm) NCCLCHECK(net->accept(listen->net.comm, recvComm, recvDevHandle));
-  } while (!*sendComm || !*recvComm);
+  } while (!sendDone || !*recvComm);
   return ncclSuccess;
 }
 // With TLS on the bootstrap sockets, a connector cannot finish its handshake (and

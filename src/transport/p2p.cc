@@ -39,6 +39,7 @@ struct ncclP2pRequest {
 struct p2pConnectInfo {
   int rank;
   int read;
+  int noLL128;
   struct ncclP2pBuff p2pBuff;
   // Used by CE memcpy
   ncclShmIpcDesc_t desc;
@@ -539,6 +540,8 @@ ncclResult_t p2pSendSetup(struct ncclComm* comm, struct ncclTopoGraph* graph, st
   info->read = useRead;
   // For CollNet, use write for scatter-reduce (conn 1), read for broadcast-gather (conn 0)
   if (graph && connIndex == 1) info->read = 0;
+  // Send/recv connection (no graph, conn 1): nothing on conn 1 runs LL128 (send/recv: LL, SIMPLE; CollNet: SIMPLE)
+  info->noLL128 = (graph == NULL && connIndex == 1);
   const char* useReadStr = info->read ? "/read" : "";
 
   int sendSize = sizeof(struct ncclSendMem);
@@ -621,11 +624,16 @@ ncclResult_t p2pRecvSetup(struct ncclComm* comm, struct ncclTopoGraph* graph, st
   info->read = useRead;
   // For CollNet, use write for scatter-reduce (conn 1), read for broadcast-gather (conn 0)
   if (graph && connIndex == 1) info->read = 0;
+  // Send/recv connection (no graph, conn 1): nothing on conn 1 runs LL128 (send/recv: LL, SIMPLE; CollNet: SIMPLE).
+  // Other connections follow the decision of the resource family (initLL128Buffers).
+  info->noLL128 = (graph == NULL && connIndex == 1) || comm->sharedRes->ll128IntraBuffers == 0;
 
   int recvSize = sizeof(struct ncclRecvMem);
-  // For P2P Read the SIMPLE buffer is tagged on the end of the ncclSendMem structure
   for (int p = 0; p < NCCL_NUM_PROTOCOLS; p++) {
-    if (!(info->read && p == NCCL_PROTO_SIMPLE)) recvSize += comm->buffSizes[p];
+    // For P2P Read the SIMPLE buffer is tagged on the end of the ncclSendMem structure
+    if (info->read && p == NCCL_PROTO_SIMPLE) continue;
+    if (info->noLL128 && p == NCCL_PROTO_LL128) continue;
+    recvSize += comm->buffSizes[p];
   }
   ALIGN_SIZE(recvSize, CUDA_IPC_MIN);
 
@@ -690,6 +698,8 @@ static ncclResult_t p2pSendConnect(struct ncclComm* comm, struct ncclConnect* co
       /* For P2P Read the SIMPLE buffer is local (ncclSendMem) */
       if (resources->sendDevMem == NULL) return ncclInternalError; // We should not use read + memcpy
       send->conn.buffs[p] = (char*)(resources->sendDevMem + 1);
+    } else if (info->noLL128 && p == NCCL_PROTO_LL128) {
+      send->conn.buffs[p] = NULL; // no LL128 buffer in this block
     } else {
       send->conn.buffs[p] = buff;
       buff += comm->buffSizes[p];
@@ -744,12 +754,16 @@ ncclResult_t p2pRecvConnect(struct ncclComm* comm, struct ncclConnect* connectIn
   }
   recv->conn.stepSize = comm->buffSizes[NCCL_PROTO_SIMPLE] / NCCL_STEPS;
 
+  // This rank allocated the block: use its own decision (the sender's bit marks a send/recv connection)
+  int noLL128 = info->noLL128 || comm->sharedRes->ll128IntraBuffers == 0;
   char* buff = (char*)(resources->recvDevMem + 1);
   for (int p = 0; p < NCCL_NUM_PROTOCOLS; p++) {
     if (info->read && p == NCCL_PROTO_SIMPLE) {
       if (remDevMem == NULL) return ncclInternalError; // We should not use read + memcpy
       /* For P2P Read the SIMPLE buffer is remote (ncclSendMem) */
       recv->conn.buffs[p] = (char*)(remDevMem + 1);
+    } else if (noLL128 && p == NCCL_PROTO_LL128) {
+      recv->conn.buffs[p] = NULL; // no LL128 buffer in this block
     } else {
       recv->conn.buffs[p] = buff;
       buff += comm->buffSizes[p];

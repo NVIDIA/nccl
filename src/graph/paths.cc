@@ -1051,6 +1051,34 @@ ncclResult_t ncclTopoComputeP2pChannels(struct ncclComm* comm) {
   return ncclSuccess;
 }
 
+// Whether any GPU pair (*intra) or NIC (*net) of this system passes the LL128 rule of the cost model
+// (isLL128Enabled). Without one, no communicator on these GPUs and NICs can select LL128.
+ncclResult_t ncclTopoLL128Possible(struct ncclTopoSystem* system, int* intra, int* net) {
+  int ngpus = system->nodes[GPU].count;
+  int nnets = system->nodes[NET].count;
+  int pair = 0, nic = 0;
+  for (int g = 0; g < ngpus; g++) {
+    struct ncclTopoNode* gpu = system->nodes[GPU].nodes + g;
+    int cc = gpu->gpu.cudaCompCap;
+    if (cc < 70) continue;
+    for (int p = 0; p < g; p++) {
+      int pcc = system->nodes[GPU].nodes[p].gpu.cudaCompCap;
+      // Different compute capabilities interoperate from Hopper on.
+      if (pcc < 70 || (pcc != cc && std::min(pcc, cc) < 90)) continue;
+      if (gpu->paths[GPU][p].type <= PATH_NVB) pair = 1;
+    }
+    if (gpu->paths[NET] == NULL) continue;
+    for (int n = 0; n < nnets; n++) {
+      if (gpu->paths[NET][n].type <= PATH_PXN) nic = 1;
+    }
+  }
+  // Nothing to decide with a single GPU or without NIC: keep the buffers
+  *intra = ngpus < 2 || pair;
+  // Ranks of one node can connect over NET while another GPU pair of the node passes the rule
+  *net = nnets == 0 || nic || pair;
+  return ncclSuccess;
+}
+
 ncclResult_t ncclTopoGetNvbGpus(struct ncclTopoSystem* system, int rank, int* nranks, int** ranks) {
   int ngpus = system->nodes[GPU].count;
   NCCLCHECK(ncclCalloc(ranks, ngpus));

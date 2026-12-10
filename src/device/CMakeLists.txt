@@ -15,8 +15,15 @@ execute_process(
 string(STRIP "${symmetric_files}" symmetric_files)
 list(TRANSFORM symmetric_files PREPEND ${CMAKE_CURRENT_BINARY_DIR}/gensrc/symmetric/)
 
+# generate.py only reads 1 as true, so resolve the CMake spellings (ON, TRUE, YES) here.
+set(genk_gen_env SYM_GENK=0 SYM_GENK_PROFILE=0)
+if(SYM_GENK AND SYM_GENK_PROFILE)
+    set(genk_gen_env SYM_GENK=1 SYM_GENK_PROFILE=1)
+elseif(SYM_GENK)
+    set(genk_gen_env SYM_GENK=1 SYM_GENK_PROFILE=0)
+endif()
 execute_process(
-    COMMAND ${CMAKE_COMMAND} -E env NCCL_USE_CMAKE=1 SYM_GENK=${SYM_GENK} ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/general/generate.py ${CMAKE_CURRENT_BINARY_DIR}/gensrc/general "${ONLY_FUNCS}"
+    COMMAND ${CMAKE_COMMAND} -E env NCCL_USE_CMAKE=1 ${genk_gen_env} ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/general/generate.py ${CMAKE_CURRENT_BINARY_DIR}/gensrc/general "${ONLY_FUNCS}"
     OUTPUT_VARIABLE general_files
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
 )
@@ -51,7 +58,7 @@ add_custom_command(
 
 add_custom_command(
     OUTPUT  ${general_files}
-    COMMAND ${CMAKE_COMMAND} -E env SYM_GENK=${SYM_GENK} ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/general/generate.py ${CMAKE_CURRENT_BINARY_DIR}/gensrc/general "${ONLY_FUNCS}"
+    COMMAND ${CMAKE_COMMAND} -E env ${genk_gen_env} ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/general/generate.py ${CMAKE_CURRENT_BINARY_DIR}/gensrc/general "${ONLY_FUNCS}"
     DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/general/generate.py
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
     COMMENT "Generating general device source files"

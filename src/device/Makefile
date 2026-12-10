@@ -105,9 +105,14 @@ $(OBJDIR)/gensrc/symmetric: $(OBJDIR)/gensrc symmetric/generate.py
 	@mkdir -p $@
 	python3 ./symmetric/generate.py $@
 
-$(OBJDIR)/gensrc/general: $(OBJDIR)/gensrc general/generate.py
+# Named after the option value, so changing SYM_GENK_PROFILE in a built tree reruns the generator.
+GENK_PROFILE_FLAG := $(OBJDIR)/genk_profile_$(SYM_GENK_PROFILE)
+$(GENK_PROFILE_FLAG): ALWAYS_REBUILD
+	@[ -e $@ ] || { mkdir -p $(OBJDIR) && rm -f $(OBJDIR)/genk_profile_* && touch $@; }
+
+$(OBJDIR)/gensrc/general: $(OBJDIR)/gensrc general/generate.py $(GENK_PROFILE_FLAG)
 	@mkdir -p $@
-	SYM_GENK="$(SYM_GENK)" python3 ./general/generate.py $@
+	SYM_GENK="$(SYM_GENK)" SYM_GENK_PROFILE="$(SYM_GENK_PROFILE)" python3 ./general/generate.py $@
 
 # The trailing ";" is necessary to make this an "empty recipe":
 # https://www.gnu.org/software/make/manual/html_node/Empty-Recipes.html
@@ -173,6 +178,6 @@ $(MANIFEST): $(LIB_OBJS) $(DEVGLUE_OBJ)
 -include $(wildcard $(OBJDIR)/genobj/symmetric/*.d)
 -include $(wildcard $(OBJDIR)/genobj/general/*.d)
 
-.PHONY: clean
+.PHONY: clean ALWAYS_REBUILD
 clean:
 	rm -rf $(OBJDIR)

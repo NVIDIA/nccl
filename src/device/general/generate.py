@@ -84,6 +84,8 @@ ty_to_ncclDataType = {
   "f8e5m2": "ncclFloat8e5m2",
 }
 
+build_profile = os.environ.get("SYM_GENK_PROFILE", "0") == "1"
+
 
 def enumerate_kernels():
   if os.environ.get("SYM_GENK", "0").upper() not in ("1", "ON"):
@@ -139,7 +141,7 @@ def kernel_cname(k):
 def prototype(k):
   cudart, _ = required_cuda(k)
   out = []
-  for cname in (kernel_cname(k), kernel_cname(k) + "_profile"):
+  for cname in (kernel_cname(k), kernel_cname(k) + "_profile")[:1 + build_profile]:
     form = (
       "#if CUDART_VERSION >= {cudart}\n"
       "  __global__ void {cname}(ncclGenkDevWorkArgs4K const);\n"
@@ -224,7 +226,7 @@ def generate(gensrc):
       emitln(f, '#include "general/{fbase}.cuh"'.format(fbase=fbase))
       for k in ks:
         emitln(f, instantiate(k, profile=False))
-    if ks:
+    if ks and build_profile:
       pfname = profile_fname(fname)
       files_to_print += pfname + ";"
       with open(os.path.join(gensrc, pfname), "w") as f:
@@ -253,7 +255,7 @@ def generate(gensrc):
 
     emitln(f, 'void* ncclGenkKernelListProfile[] = {')
     for k in kernels:
-      emitln(f, '(void*){cname}_profile,'.format(cname=kernel_cname(k)))
+      emitln(f, '(void*){cname}_profile,'.format(cname=kernel_cname(k)) if build_profile else 'nullptr,')
     emitln(f, 'nullptr};')
     emitln(f, '')
 
@@ -306,14 +308,14 @@ def generate(gensrc):
   else:
     with open(os.path.join(gensrc, "rules.mk"), "w") as f:
       inst_names = sorted(set(kernel_fname(k) for k in kernels))
-      names = inst_names + [profile_fname(n) for n in inst_names] + ["gen_kernels_host.cc"]
+      names = inst_names + [profile_fname(n) for n in inst_names if build_profile] + ["gen_kernels_host.cc"]
       f.write("LIB_OBJS_GENK_GEN = $(patsubst %,$(OBJDIR)/genobj/general/%.o,{names})\n"
               .format(names=" ".join(names)))
       f.write("\n")
 
       inst_names = sorted(set((kernel_fname(k), kernel_fbase(k)) for k in kernels))
       for fname, fbase in inst_names:
-        for src in (fname, profile_fname(fname)):
+        for src in (fname, profile_fname(fname))[:1 + build_profile]:
           f.write(
             "$(OBJDIR)/genobj/general/{src}.o: $(OBJDIR)/gensrc/general "
             "$(OBJDIR)/genobj/general/{fbase}.cu.d\n"

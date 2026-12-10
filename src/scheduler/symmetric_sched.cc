@@ -360,9 +360,8 @@ static ncclResult_t ncclSymmetricTaskSchedulerImpl(
   // Device-side instrumentation is eager-only: the args buffer is snapshotted at
   // cuLaunchKernel, so the mirrored counter can't advance across graph replays. Under
   // capture we launch the clean kernel and keep only host-side group/coll events.
-  bool profilerEnabled = profilingRequested && !plan->persistent;
-  plan->kernelFn = (profilerEnabled && kernelListProfile[kernelIndex] != nullptr) ? kernelListProfile[kernelIndex] :
-                                                                                    kernelList[kernelIndex];
+  bool profilerEnabled = profilingRequested && !plan->persistent && kernelListProfile[kernelIndex] != nullptr;
+  plan->kernelFn = profilerEnabled ? kernelListProfile[kernelIndex] : kernelList[kernelIndex];
   int maxDynamicSmem = kernelMaxDynamicSmem[kernelIndex];
   if (kernelId == ncclSymkKernelId_AllGather_RailA2A_Cft) {
     plan->kernelDynSmem = ncclSymkAllGatherCftHierSmemBytes;

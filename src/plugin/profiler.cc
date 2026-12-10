@@ -547,6 +547,9 @@ static ncclResult_t ncclProfilerPluginLoad(void) {
   }
   profilerPluginRefCount++;
   profilerPluginStatus = profilerPluginLoadSuccess;
+  if (ncclGenkKernelList[0] != nullptr && ncclGenkKernelListProfile[0] == nullptr) {
+    INFO(NCCL_PROFILE, "GenK kernels were built with SYM_GENK_PROFILE=0, they report no KernelCh events");
+  }
 
   // Store the pid of the process loading the profiler.
   // This is attached to the proxyOp event descriptor
@@ -1402,6 +1405,8 @@ ncclResult_t ncclProfilerStopGroupEvent(struct ncclKernelPlan* plan) {
   return ncclSuccess;
 }
 
+static uint64_t* profilerGetSymCounters(struct ncclKernelPlan* plan, struct ncclTaskColl* task);
+
 ncclResult_t ncclProfilerStartTaskEvents(struct ncclKernelPlan* plan) {
   if (COMPILER_EXPECT(ncclProfiler == NULL, 1)) {
     // Captured callbacks may not run on every rank.
@@ -1430,7 +1435,10 @@ ncclResult_t ncclProfilerStartTaskEvents(struct ncclKernelPlan* plan) {
       eDescr.coll.count = ct->count;
       eDescr.coll.root = ct->root;
       eDescr.coll.datatype = ncclDatatypeToString(ct->datatype);
-      eDescr.coll.nChannels = ct->nChannels;
+      // A sym kernel launched without counters posts no KernelCh events, so advertise no channels for them.
+      bool noKernelCh =
+        plan->isSymColl && (ct->eActivationMask & ncclProfileKernelCh) && profilerGetSymCounters(plan, ct) == nullptr;
+      eDescr.coll.nChannels = noKernelCh ? 0 : ct->nChannels;
       eDescr.coll.nWarps = ct->nWarps;
       eDescr.coll.isSymColl = plan->isSymColl;
       if (plan->isSymColl) {

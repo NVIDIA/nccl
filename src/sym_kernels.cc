@@ -267,6 +267,7 @@ NCCL_PARAM(SymGinBuffMaxSize, "SYM_GINBUFF_MAX_SIZE", 0)
 NCCL_PARAM(SymAgGinChunkSize, "SYM_AG_GIN_CHUNK_SIZE", -1)
 NCCL_PARAM(SymA2AGinChunkSize, "SYM_A2A_GIN_CHUNK_SIZE", -1)
 NCCL_PARAM(SymA2APeersPerIssue, "SYM_A2A_PEERS_PER_ISSUE", 0)
+NCCL_PARAM(SymGinContexts, "SYM_GIN_CONTEXTS", 4)
 NCCL_PARAM(SymTmaEnable, "SYM_TMA_ENABLE", 1)
 #ifdef SYM_GENK
 NCCL_PARAM(SymGenkEnable, "SYM_GENK_ENABLE", 1)
@@ -592,6 +593,9 @@ ncclResult_t ncclSymkInitOnce(struct ncclComm* comm) {
     }
     reqs.ginStrongSignalsRequired = false;
     reqs.ginVaSignalsRequired = false;
+    // GIN contexts for all symmetric GIN kernels: NCCL_SYM_GIN_CONTEXTS (default 4). Kernels map CTAs onto contexts.
+    int ginContexts = (int)ncclParamSymGinContexts();
+    reqs.ginContextCount = std::max(ginContexts, 1);
 
     // Preserve the existing LSA LL resource used by AllGather and
     // ReduceScatter. AlltoAll_LL uses the separate scratch resource below.
@@ -707,17 +711,6 @@ ncclResult_t ncclSymkInitOnce(struct ncclComm* comm) {
     if (a2aProvisioned) {
       reqs.cftCaps |= NCCL_CFT;
       reqs.cftBarrierCount = ncclSymkMaxBlocks;
-    }
-
-    // RailDirect puts from every CTA: one GIN context per CTA instead of the default hint of 4.
-    if (a2aProvisioned && a2aHierarchical) {
-      // Upper bound on the CTAs any call can use, in the same order as the rail GIN sizing above.
-      int ctas = ncclSymkMaxBlocks;
-      ctas = std::max(ctas, comm->config.minCTAs);
-      ctas = std::min(ctas, comm->config.maxCTAs);
-      if (ncclParamSymCTAs() >= 1) ctas = (int)ncclParamSymCTAs();
-      ctas = std::min(ctas, ncclSymkMaxBlocks);
-      reqs.ginContextCount = std::max(reqs.ginContextCount, ctas);
     }
 
     symk->kcomm.a2aGinChunkBytes = (uint32_t)ncclSymkA2AGinChunkBytes();

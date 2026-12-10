@@ -166,7 +166,7 @@ class GinSignalInc:
     see :ref:`devapi_signals`.
     """
 
-    signal_id: int | cutlass.Integer
+    signal: int | cutlass.Integer
     """Index of the signal, in the range configured on the device communicator."""
 
     strong: bool | cutlass.Boolean = field(kw_only=True)
@@ -186,7 +186,7 @@ class GinSignalAdd:
     see :ref:`devapi_signals`.
     """
 
-    signal_id: int | cutlass.Integer
+    signal: int | cutlass.Integer
     """Index of the signal, in the range configured on the device communicator."""
 
     value: int | cutlass.Integer
@@ -326,14 +326,14 @@ def _remote_action_to_ir_args(
     elif isinstance(action, GinSignalInc):
         signal_type, signal_id, strong = (
             _ir._NCCL_GIN_SIGNAL_TYPE_INDEXED,
-            action.signal_id,
+            action.signal,
             action.strong,
         )
         op, value = _ir._NCCL_GIN_SIGNAL_INC, 1
     elif isinstance(action, GinSignalAdd):
         signal_type, signal_id, strong = (
             _ir._NCCL_GIN_SIGNAL_TYPE_INDEXED,
-            action.signal_id,
+            action.signal,
             action.strong,
         )
         op, value = _ir._NCCL_GIN_SIGNAL_ADD, action.value
@@ -788,7 +788,7 @@ class Gin:
 
     def read_signal(
         self,
-        signal_id: int | cutlass.Integer,
+        signal: int | cutlass.Integer,
         *,
         bits: int | cutlass.Integer = 64,
         order: MemoryOrder = MemoryOrder.ACQUIRE,
@@ -797,7 +797,7 @@ class Gin:
         64].
 
         Args:
-            signal_id: Index of the signal in this view's context on this rank.
+            signal: Index of the signal in this view's context on this rank.
             bits: Width in bits of the returned value, in ``[1, 64]``.
             order: Memory order of the load.
 
@@ -812,7 +812,7 @@ class Gin:
         return cutlass.Uint64(
             _ir._nccl_ir_gin_read_signal(
                 self._ptr,
-                _ir._NcclGinSignalT(signal_id),
+                _ir._NcclGinSignalT(signal),
                 cutlass.Int32(bits),
                 _ir._CudaMemoryOrder(order),
             )
@@ -822,7 +822,7 @@ class Gin:
     def wait_signal(
         self,
         coop: Coop,
-        signal_id: int | cutlass.Integer,
+        signal: int | cutlass.Integer,
         *,
         least: int | cutlass.Integer,
         bits: int | cutlass.Integer = 64,
@@ -834,7 +834,7 @@ class Gin:
     def wait_signal(
         self,
         coop: Coop,
-        signal_id: int | cutlass.Integer,
+        signal: int | cutlass.Integer,
         *,
         least: int | cutlass.Integer,
         bits: int | cutlass.Integer = 64,
@@ -844,7 +844,7 @@ class Gin:
     def wait_signal(
         self,
         coop: Coop,
-        signal_id: int | cutlass.Integer,
+        signal: int | cutlass.Integer,
         *,
         least: int | cutlass.Integer,
         bits: int | cutlass.Integer = 64,
@@ -867,7 +867,7 @@ class Gin:
 
         Args:
             coop: The cooperative group that waits.
-            signal_id: Index of the signal in this view's context on this rank.
+            signal: Index of the signal in this view's context on this rank.
             least: Value the signal must reach (compared modulo ``2**bits``);
                 keep the distance to the actual value below ``2**(bits-1)``.
             bits: Comparison width in bits, in ``[1, 64]``.
@@ -893,7 +893,7 @@ class Gin:
         args = (
             self._ptr,
             coop._to_ptr(),
-            _ir._NcclGinSignalT(signal_id),
+            _ir._NcclGinSignalT(signal),
             cutlass.Uint64(least),
             cutlass.Int32(bits),
             _ir._CudaMemoryOrder(order),
@@ -1023,7 +1023,7 @@ class Gin:
         ptr = _ir._nccl_ir_gin_get_signal_shadow_ptr(self._ptr, _ir._NcclGinSignalT(signal_id))
         return cute.make_ptr(cutlass.Uint64, ptr)
 
-    def reset_signal(self, signal_id: int | cutlass.Integer) -> None:
+    def reset_signal(self, signal: int | cutlass.Integer) -> None:
         """Clear the signal and shadow; no outstanding operation may update
         either.
 
@@ -1032,9 +1032,9 @@ class Gin:
         also allows switching a signal between increment and add operations.
 
         Args:
-            signal_id: Index of the signal in this view's context on this rank.
+            signal: Index of the signal in this view's context on this rank.
         """
-        _ir._nccl_ir_gin_reset_signal(self._ptr, _ir._NcclGinSignalT(signal_id))
+        _ir._nccl_ir_gin_reset_signal(self._ptr, _ir._NcclGinSignalT(signal))
 
     def read_counter(
         self,

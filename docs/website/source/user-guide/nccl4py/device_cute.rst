@@ -97,7 +97,7 @@ Rank 1 waits for the signal. Run it with exactly two ranks.
                remote_action=nccl_cute.GinSignalInc(SIGNAL_ID, strong=False),
            )
        if team.rank == 1:
-           gin.wait_signal(coop, signal_id=SIGNAL_ID, least=1)
+           gin.wait_signal(coop, signal=SIGNAL_ID, least=1)
 
 
    @cute.jit

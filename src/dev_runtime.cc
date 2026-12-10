@@ -1980,6 +1980,9 @@ ncclResult_t ncclCommWindowRegister(ncclComm_t comm, void* buff, size_t size, nc
 exit:
   ncclGroupErrCheck(ret);
   NCCLCHECK(ncclGroupEndInternal());
+  if (comm && !comm->config.blocking && ret == ncclSuccess) {
+    NCCLCHECK(ncclCommGetAsyncError(comm, &ret));
+  }
   cudaSetDevice(saveDev);
   return ret;
 fail:

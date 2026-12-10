@@ -73,30 +73,9 @@ struct ncclIbDevExtraProps {
   bool oooRq;
 };
 
-enum ncclIbCommState {
-  ncclIbCommStateStart = 0,
-  ncclIbCommStateConnect = 1,
-  ncclIbCommStateAccept = 3,
-  ncclIbCommStateSend = 4,
-  ncclIbCommStateRecv = 5,
-  ncclIbCommStateConnecting = 6,
-  ncclIbCommStateConnected = 7,
-  ncclIbCommStatePendingReady = 8,
-  ncclIbCommStateSendDevList = 9,
-  ncclIbCommStateRecvDevList = 10,
-};
-
-struct ncclIbCommStage {
-  enum ncclIbCommState state;
-  int offset;
-  void* buffer;
-  void* comm;
-};
-
 struct ncclIbHandle {
   union ncclSocketAddress connectAddr; // Filled by the target
   uint64_t magic; // random number to help debugging
-  struct ncclIbCommStage stage; // Used by the other side when connecting
   // GIDs of the listener's device PFs, used by the connector to find a local
   // NIC on the same subnet (for multi-subnet RoCE direct-connect topologies).
   // Zero-valued slots are ignored (validGid() returns false).
@@ -883,12 +862,16 @@ ncclResult_t ncclIbConnectImpl(void* ctx, int dev, void* opaqueHandle, void** se
   // For single-subnet or IB deployments, all GIDs are zero → dev stays unchanged.
   if (ncclParamIbSubnetAwareRouting()) NCCLCHECK(ncclIbFindDevBySubnet(handle->listenGids, 2, dev, &dev));
 
-  struct ncclIbCommStage* stage = &handle->stage;
-  struct ncclIbSendComm* comm = (struct ncclIbSendComm*)stage->comm;
+  // On the first call, allocate the comm and return it in *sendComm, with ncclInProgress, until the connect completes.
+  struct ncclIbSendComm* comm = (struct ncclIbSendComm*)*sendComm;
+  if (comm == NULL) {
+    NCCLCHECK(ncclIbMalloc((void**)&comm, sizeof(struct ncclIbSendComm)));
+    *sendComm = comm;
+  }
+  struct ncclIbCommStage* stage = &comm->stage;
   int ready;
 
   uint8_t link_layer = IBV_LINK_LAYER_UNSPECIFIED;
-  *sendComm = NULL;
 
   if (stage->state == ncclIbCommStateConnect) goto ib_connect_check;
   if (stage->state == ncclIbCommStateSendDevList) goto ib_send_dev_list;
@@ -902,19 +885,17 @@ ncclResult_t ncclIbConnectImpl(void* ctx, int dev, void* opaqueHandle, void** se
   }
   stage->buffer = NULL;
 
-  NCCLCHECK(ncclIbMalloc((void**)&comm, sizeof(struct ncclIbSendComm)));
   NCCLCHECKGOTO(ncclIbSendCommInit(comm), ret, fail);
   NCCLCHECKGOTO(ncclIbStatsInit(&comm->base.stats), ret, fail);
   NCCLCHECKGOTO(ncclSocketInit(&comm->base.sock, &handle->connectAddr, handle->magic, ncclSocketTypeNetIb, NULL, 1),
                 ret, fail);
-  stage->comm = comm;
   stage->state = ncclIbCommStateConnect;
   NCCLCHECKGOTO(ncclSocketConnect(&comm->base.sock), ret, fail);
 
 ib_connect_check:
   /* since ncclSocketConnect is async, we must check if connection is complete */
   NCCLCHECKGOTO(ncclSocketReady(&comm->base.sock, &ready), ret, fail);
-  if (!ready) return ncclSuccess;
+  if (!ready) return ncclInProgress;
 
   // IB Setup
   struct ncclIbMergedDev* mergedDev;
@@ -945,7 +926,7 @@ ib_connect_check:
 ib_send_dev_list:
   NCCLCHECK(ncclSocketProgress(NCCL_SOCKET_SEND, &comm->base.sock, stage->buffer,
                                sizeof(ncclNetVDeviceProps_t) + sizeof(struct ncclIbDevExtraProps), &stage->offset));
-  if (stage->offset != (sizeof(ncclNetVDeviceProps_t) + sizeof(struct ncclIbDevExtraProps))) return ncclSuccess;
+  if (stage->offset != (sizeof(ncclNetVDeviceProps_t) + sizeof(struct ncclIbDevExtraProps))) return ncclInProgress;
 
   stage->state = ncclIbCommStateRecvDevList;
   stage->offset = 0;
@@ -953,7 +934,7 @@ ib_send_dev_list:
 ib_recv_dev_list:
   NCCLCHECK(ncclSocketProgress(NCCL_SOCKET_RECV, &comm->base.sock, stage->buffer,
                                sizeof(ncclNetVDeviceProps_t) + sizeof(struct ncclIbDevExtraProps), &stage->offset));
-  if (stage->offset != (sizeof(ncclNetVDeviceProps_t) + sizeof(struct ncclIbDevExtraProps))) return ncclSuccess;
+  if (stage->offset != (sizeof(ncclNetVDeviceProps_t) + sizeof(struct ncclIbDevExtraProps))) return ncclInProgress;
   stage->offset = 0;
   ncclNetVDeviceProps_t remoteVProps;
   int trafficClass;
@@ -1093,7 +1074,7 @@ ib_recv_dev_list:
 ib_send:
   NCCLCHECKGOTO(ncclSocketProgress(NCCL_SOCKET_SEND, &comm->base.sock, stage->buffer, sizeof(meta), &stage->offset),
                 ret, fail);
-  if (stage->offset != sizeof(meta)) return ncclSuccess;
+  if (stage->offset != sizeof(meta)) return ncclInProgress;
 
   stage->state = ncclIbCommStateConnecting;
   stage->offset = 0;
@@ -1105,7 +1086,7 @@ ib_connect:
   NCCLCHECKGOTO(ncclSocketProgress(NCCL_SOCKET_RECV, &comm->base.sock, stage->buffer, sizeof(ncclIbConnectionMetadata),
                                    &stage->offset),
                 ret, fail);
-  if (stage->offset != sizeof(remMeta)) return ncclSuccess;
+  if (stage->offset != sizeof(remMeta)) return ncclInProgress;
 
   memcpy(&remMeta, stage->buffer, sizeof(ncclIbConnectionMetadata));
 
@@ -1165,16 +1146,13 @@ ib_connect:
 ib_send_ready:
   NCCLCHECKGOTO(ncclSocketProgress(NCCL_SOCKET_SEND, &comm->base.sock, &comm->base.ready, sizeof(int), &stage->offset),
                 ret, fail);
-  if (stage->offset != sizeof(int)) return ncclSuccess;
+  if (stage->offset != sizeof(int)) return ncclInProgress;
 
-  *sendComm = comm;
-exit:
+fail:
   if (stage->buffer) free(stage->buffer);
+  stage->buffer = NULL;
   stage->state = ncclIbCommStateStart;
   return ret;
-fail:
-  free(comm);
-  goto exit;
 }
 
 ncclResult_t ncclIbConnect(void* ctx, int dev, void* opaqueHandle, void** sendComm,
@@ -1767,6 +1745,8 @@ ncclResult_t ncclIbAccept(void* listenComm, void** recvComm, ncclNetDeviceHandle
 ncclResult_t ncclIbCloseSend(void* sendComm) {
   struct ncclIbSendComm* comm = (struct ncclIbSendComm*)sendComm;
   if (comm) {
+    // The connect may not have completed
+    if (comm->stage.buffer) free(comm->stage.buffer);
     for (int q = 0; q < comm->base.nqps; q++)
       ncclIbWqeLatReportQpSummary(&comm->base, comm->base.qps[q].devIndex, &comm->base.qps[q]);
 
@@ -1786,6 +1766,7 @@ ncclResult_t ncclIbCloseSend(void* sendComm) {
 
     for (int i = 0; i < comm->base.vProps.ndevs; i++) {
       struct ncclIbSendCommDev* commDev = comm->devs + i;
+      if (commDev->base.cq == NULL) continue; // Device not initialized: the connect did not complete
       if (commDev->ctsFifoMr != NULL) NCCLCHECK(wrap_ibv_dereg_mr(commDev->ctsFifoMr));
       if (commDev->cmplsRecordsMr != NULL) NCCLCHECK(wrap_ibv_dereg_mr(commDev->cmplsRecordsMr));
       if (commDev->putSignalScratchpadMr != NULL) NCCLCHECK(wrap_ibv_dereg_mr(commDev->putSignalScratchpadMr));

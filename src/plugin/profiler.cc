@@ -35,13 +35,13 @@ extern ncclProfiler_t* getNcclProfiler_v5(void* lib, void** target);
 extern ncclProfiler_t* getNcclProfiler_v6(void* lib, void** target);
 extern ncclProfiler_t* getNcclProfiler_v7(void* lib, void** target);
 extern ncclProfiler_t* getNcclProfiler_v8(void* lib, void** target);
-extern void setNcclProfiler_v1(void* target);
-extern void setNcclProfiler_v2(void* target);
-extern void setNcclProfiler_v3(void* target);
-extern void setNcclProfiler_v4(void* target);
-extern void setNcclProfiler_v5(void* target);
-extern void setNcclProfiler_v6(void* target);
-extern void setNcclProfiler_v7(void* target);
+extern void setNcclProfiler_v1(void* target, bool bindSingle);
+extern void setNcclProfiler_v2(void* target, bool bindSingle);
+extern void setNcclProfiler_v3(void* target, bool bindSingle);
+extern void setNcclProfiler_v4(void* target, bool bindSingle);
+extern void setNcclProfiler_v5(void* target, bool bindSingle);
+extern void setNcclProfiler_v6(void* target, bool bindSingle);
+extern void setNcclProfiler_v7(void* target, bool bindSingle);
 
 // Observability threshold for pending+active ops. We keep enqueueing beyond
 // this so KernelCh events stay paired with their parent task events.
@@ -120,7 +120,8 @@ struct ncclProfilerPlugin {
   void* lib;
   ncclProfiler_t api;
   void* target;
-  void (*activate)(void*);
+  void (*activate)(void*, bool);
+  bool tlsActivate;
   bool legacyNetPlugin;
   // The word init() is handed, and the one delivery reads back. A lone plugin
   // owns ncclProfilerEventMask itself, exactly as before multi-plugin support,
@@ -400,8 +401,8 @@ static pid_t pid;
 // shim's thread-local plugin, which is how its stopEvent/recordEventState
 // adapters recover the owner of an event handle; native v8 needs no TLS shim
 // and has activate == nullptr. See profiler_shim.h.
-static ncclProfiler_t* profilerActivate(struct ncclProfilerPlugin* plugin) {
-  if (plugin->activate) plugin->activate(plugin->target);
+static inline ncclProfiler_t* profilerActivate(struct ncclProfilerPlugin* plugin) {
+  if (COMPILER_EXPECT(plugin->tlsActivate, 0)) plugin->activate(plugin->target, /*bindSingle=*/false);
   return &plugin->api;
 }
 
@@ -414,14 +415,14 @@ static bool profilerGetPlugin(void* lib, struct ncclProfilerPlugin* plugin) {
   static ncclProfiler_t* (*const get[])(void*, void**) = {getNcclProfiler_v8, getNcclProfiler_v7, getNcclProfiler_v6,
                                                           getNcclProfiler_v5, getNcclProfiler_v4, getNcclProfiler_v3,
                                                           getNcclProfiler_v2, getNcclProfiler_v1};
-  static void (*const activate[])(void*) = {nullptr,
-                                            setNcclProfiler_v7,
-                                            setNcclProfiler_v6,
-                                            setNcclProfiler_v5,
-                                            setNcclProfiler_v4,
-                                            setNcclProfiler_v3,
-                                            setNcclProfiler_v2,
-                                            setNcclProfiler_v1};
+  static void (*const activate[])(void*, bool) = {nullptr,
+                                                  setNcclProfiler_v7,
+                                                  setNcclProfiler_v6,
+                                                  setNcclProfiler_v5,
+                                                  setNcclProfiler_v4,
+                                                  setNcclProfiler_v3,
+                                                  setNcclProfiler_v2,
+                                                  setNcclProfiler_v1};
   for (int i = 0; i < 8; i++) {
     ncclProfiler_t* api = get[i](lib, &plugin->target);
     if (api) {
@@ -540,10 +541,17 @@ static ncclResult_t ncclProfilerPluginLoad(void) {
     return ncclSuccess;
   }
 
-  ncclProfiler = &profilerPlugins[0].api;
   for (int i = 0; i < profilerPluginCount; i++) {
     profilerPlugins[i].maskPtr = profilerPluginCount == 1 ? &ncclProfilerEventMask : &profilerPlugins[i].mask;
+    if (!profilerPlugins[i].activate) continue;
+    bool sharedShim = false;
+    for (int j = 0; j < profilerPluginCount; j++) {
+      if (i != j && profilerPlugins[j].activate == profilerPlugins[i].activate) sharedShim = true;
+    }
+    profilerPlugins[i].tlsActivate = sharedShim;
+    profilerPlugins[i].activate(sharedShim ? nullptr : profilerPlugins[i].target, /*bindSingle=*/true);
   }
+  ncclProfiler = &profilerPlugins[0].api;
   profilerPluginRefCount++;
   profilerPluginStatus = profilerPluginLoadSuccess;
 
@@ -560,6 +568,7 @@ static ncclResult_t ncclProfilerPluginUnload(void) {
   if (profilerPluginRefCount == 0) return ncclSuccess;
   if (--profilerPluginRefCount == 0) {
     for (int i = 0; i < profilerPluginCount; i++) {
+      if (profilerPlugins[i].activate) profilerPlugins[i].activate(nullptr, /*bindSingle=*/true);
       INFO(NCCL_DESTROY, "PROFILER/Plugin: Closing profiler plugin %s", profilerPlugins[i].api.name);
       NCCLCHECK(ncclClosePluginLibHandle(profilerPlugins[i].lib, ncclPluginTypeProfiler));
     }

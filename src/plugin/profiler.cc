@@ -1177,17 +1177,16 @@ ncclResult_t ncclProfilerStartGroupApiEvent(struct ncclInfo* info, bool isGraphC
   ncclProfilerApiState.eActivationMask = profilerRefreshEventMask();
 
   // Only count outermost groups when emitting group API events
-  if (ncclProfilerApiState.eActivationMask & profilerEventGate(ncclProfileGroupApi)) {
+  if ((ncclProfilerApiState.eActivationMask & profilerEventGate(ncclProfileGroupApi)) &&
+      ncclProfilerApiState.profilerGroupDepth == 0) {
     ncclProfilerEventDescr_t eDescr = {0};
     eDescr.type = ncclProfileGroupApi;
     eDescr.rank = info->comm->rank;
     eDescr.groupApi.graphCaptured = isGraphCaptured;
-    if (ncclProfilerApiState.profilerGroupDepth == 0) {
-      eDescr.groupApi.groupDepth = ncclGroupDepth;
-      profilerStart(info->comm->profilerContext, &ncclProfilerApiState.groupApiEventHandle, &eDescr, nullptr, nullptr);
-      ncclProfilerApiState.profilerGroupDepth = ncclGroupDepth;
-      ncclProfilerApiState.state = ncclProfilerGroupApiStartStateStarted;
-    }
+    eDescr.groupApi.groupDepth = ncclGroupDepth;
+    profilerStart(info->comm->profilerContext, &ncclProfilerApiState.groupApiEventHandle, &eDescr, nullptr, nullptr);
+    ncclProfilerApiState.profilerGroupDepth = ncclGroupDepth;
+    ncclProfilerApiState.state = ncclProfilerGroupApiStartStateStarted;
   }
   return ncclSuccess;
 }
@@ -1244,18 +1243,18 @@ ncclResult_t ncclProfilerStartCollApiEvent(struct ncclInfo* info, bool isGraphCa
     ncclProfilerApiState.eActivationMask = COMPILER_ATOMIC_LOAD(&ncclProfilerEventMask, std::memory_order_relaxed);
     return ncclSuccess;
   }
-  ncclProfilerEventDescr_t eDescr = {0};
-  eDescr.type = ncclProfileCollApi;
-  eDescr.rank = info->comm->rank;
-  eDescr.collApi.func = ncclFuncToString(info->coll);
-  eDescr.collApi.count = info->count;
-  eDescr.collApi.datatype = ncclDatatypeToString(info->datatype);
-  eDescr.collApi.stream = (void*)info->stream;
-  eDescr.collApi.root = info->root;
-  eDescr.collApi.graphCaptured = isGraphCaptured;
-  eDescr.collApi.userTag = info->collConfig.userProfilerTag;
   ncclProfilerApiState.eActivationMask = profilerRefreshEventMask();
   if (ncclProfilerApiState.eActivationMask & profilerEventGate(ncclProfileCollApi)) {
+    ncclProfilerEventDescr_t eDescr = {0};
+    eDescr.type = ncclProfileCollApi;
+    eDescr.rank = info->comm->rank;
+    eDescr.collApi.func = ncclFuncToString(info->coll);
+    eDescr.collApi.count = info->count;
+    eDescr.collApi.datatype = ncclDatatypeToString(info->datatype);
+    eDescr.collApi.stream = (void*)info->stream;
+    eDescr.collApi.root = info->root;
+    eDescr.collApi.graphCaptured = isGraphCaptured;
+    eDescr.collApi.userTag = info->collConfig.userProfilerTag;
     profilerStart(info->comm->profilerContext, &ncclProfilerApiState.collApiEventHandle, &eDescr,
                   &ncclProfilerApiState.groupApiEventHandle, nullptr);
   }
@@ -1270,7 +1269,6 @@ ncclResult_t ncclProfilerStopCollApiEvent() {
 
 ncclResult_t ncclProfilerStartKernelLaunchEvent(struct ncclKernelPlan* plan, cudaStream_t stream) {
   if (COMPILER_EXPECT(ncclProfiler == NULL, 1)) return ncclSuccess;
-  ncclProfilerEventDescr_t eDescr = {0};
   const struct ncclProfilerEventRef* groupParent = nullptr;
   struct ncclTaskColl* ct = ncclIntruQueueHead(&plan->collTaskQueue);
   struct ncclTaskP2p* pt = ncclIntruQueueHead(&plan->p2pTaskQueue);
@@ -1294,6 +1292,7 @@ ncclResult_t ncclProfilerStartKernelLaunchEvent(struct ncclKernelPlan* plan, cud
 
 startKernelLaunchEvent:
   if (eActivationMask_ & ncclProfileKernelLaunch) {
+    ncclProfilerEventDescr_t eDescr = {0};
     eDescr.type = ncclProfileKernelLaunch;
     eDescr.rank = plan->comm->rank;
     eDescr.kernelLaunch.stream = (void*)stream;
@@ -1442,7 +1441,11 @@ ncclResult_t ncclProfilerStopTaskEvents(struct ncclKernelPlan* plan) {
   return ncclSuccess;
 }
 
-// Bellow we set the proxy descriptor step number to DIVUP(step, args->sliceSteps).
+static inline int profilerStepDivup(int stepId, int sliceSteps) {
+  return COMPILER_EXPECT(sliceSteps == 1, 1) ? stepId : DIVUP(stepId, sliceSteps);
+}
+
+// Below we set the proxy descriptor step number to DIVUP(step, args->sliceSteps).
 // The reason is that for some ncclOp (e.g. AllReduce) one network transfer is
 // made of sliceSteps steps rather than one step. In the profiler we are still
 // interested in whole network transfers though, so we account for this when
@@ -1458,7 +1461,7 @@ ncclResult_t ncclProfilerStartProxyOpEvent(int s, struct ncclProxyArgs* args) {
     eDescr.proxyOp.pid = sub->pid;
     eDescr.proxyOp.channelId = sub->channelId;
     eDescr.proxyOp.peer = sub->peer;
-    eDescr.proxyOp.nSteps = DIVUP(sub->nsteps, args->sliceSteps);
+    eDescr.proxyOp.nSteps = profilerStepDivup(sub->nsteps, args->sliceSteps);
     eDescr.proxyOp.chunkSize = args->chunkSize * args->sliceSteps;
     eDescr.proxyOp.isSend = args->progress == ncclTransports[TRANSPORT_NET]->send.proxyProgress ? 1 : 0;
     profilerStart(sub->profilerContext, &sub->opEventHandle, &eDescr, &sub->taskEventHandle, nullptr);
@@ -1475,49 +1478,47 @@ ncclResult_t ncclProfilerStopProxyOpEvent(int s, struct ncclProxyArgs* args) {
   return ncclSuccess;
 }
 
-ncclResult_t ncclProfilerStartSendProxyStepEvent(int s, struct ncclProxyArgs* args, int stepId) {
+static __attribute__((noinline)) ncclResult_t profilerStartProxyStepEvent(int s, struct ncclProxyArgs* args,
+                                                                          int stepId) {
   if (COMPILER_EXPECT(ncclProfiler == NULL, 1)) return ncclSuccess;
   TIME_START_EVENT(proxyStepStart);
   struct ncclProxySubArgs* sub = &args->subs[s];
-  int step_ = DIVUP(stepId, args->sliceSteps);
-  sub->pHandles[step_ % NCCL_STEPS].stepEventHandle = {};
-  if (sub->eActivationMask & profilerEventGate(ncclProfileProxyStep)) {
-    ncclProfilerEventDescr_t eDescr = {0};
-    eDescr.type = ncclProfileProxyStep;
-    eDescr.rank = sub->rank;
-    eDescr.proxyStep.step = step_;
-    profilerStart(sub->profilerContext, &sub->pHandles[step_ % NCCL_STEPS].stepEventHandle, &eDescr,
-                  &sub->opEventHandle, nullptr);
+  if (sub->eActivationMask & (ncclProfileProxyStep | ncclProfileNetPlugin)) {
+    int step_ = profilerStepDivup(stepId, args->sliceSteps);
+    struct ncclProxyEventHandle* pHandle = &sub->pHandles[step_ % NCCL_STEPS];
+    if (sub->eActivationMask & ncclProfileProxyStep) {
+      ncclProfilerEventDescr_t eDescr = {0};
+      eDescr.type = ncclProfileProxyStep;
+      eDescr.rank = sub->rank;
+      eDescr.proxyStep.step = step_;
+      profilerStart(sub->profilerContext, &pHandle->stepEventHandle, &eDescr, &sub->opEventHandle, nullptr);
+    } else {
+      pHandle->stepEventHandle = {};
+    }
+    if (sub->eActivationMask & ncclProfileNetPlugin) {
+      pHandle->subArgPtr = sub;
+    }
   }
-  sub->pHandles[step_ % NCCL_STEPS].subArgPtr = sub;
   TIME_STOP_EVENT(proxyStepStart);
   return ncclSuccess;
 }
 
+ncclResult_t ncclProfilerStartSendProxyStepEvent(int s, struct ncclProxyArgs* args, int stepId) {
+  return profilerStartProxyStepEvent(s, args, stepId);
+}
+
 ncclResult_t ncclProfilerStartRecvProxyStepEvent(int s, struct ncclProxyArgs* args, int stepId) {
-  if (COMPILER_EXPECT(ncclProfiler == NULL, 1)) return ncclSuccess;
-  TIME_START_EVENT(proxyStepStart);
-  struct ncclProxySubArgs* sub = &args->subs[s];
-  int step_ = DIVUP(stepId, args->sliceSteps);
-  sub->pHandles[step_ % NCCL_STEPS].stepEventHandle = {};
-  if (sub->eActivationMask & profilerEventGate(ncclProfileProxyStep)) {
-    ncclProfilerEventDescr_t eDescr = {0};
-    eDescr.type = ncclProfileProxyStep;
-    eDescr.rank = sub->rank;
-    eDescr.proxyStep.step = step_;
-    profilerStart(sub->profilerContext, &sub->pHandles[step_ % NCCL_STEPS].stepEventHandle, &eDescr,
-                  &sub->opEventHandle, nullptr);
-  }
-  sub->pHandles[step_ % NCCL_STEPS].subArgPtr = sub;
-  TIME_STOP_EVENT(proxyStepStart);
-  return ncclSuccess;
+  return profilerStartProxyStepEvent(s, args, stepId);
 }
 
 ncclResult_t ncclProfilerStopProxyStepEvent(int s, struct ncclProxyArgs* args, int stepId) {
   if (COMPILER_EXPECT(ncclProfiler == NULL, 1)) return ncclSuccess;
   TIME_START_EVENT(proxyStepStop);
-  int step_ = DIVUP(stepId, args->sliceSteps);
-  profilerStop(&args->subs[s].pHandles[step_ % NCCL_STEPS].stepEventHandle);
+  struct ncclProxySubArgs* sub = &args->subs[s];
+  if (sub->eActivationMask & ncclProfileProxyStep) {
+    int step_ = profilerStepDivup(stepId, args->sliceSteps);
+    profilerStop(&sub->pHandles[step_ % NCCL_STEPS].stepEventHandle);
+  }
   TIME_STOP_EVENT(proxyStepStop);
   return ncclSuccess;
 }
@@ -1578,10 +1579,13 @@ ncclResult_t ncclProfilerRecordProxyStepEventState(int s, struct ncclProxyArgs* 
                                                    ncclProfilerEventState_t eState) {
   if (COMPILER_EXPECT(ncclProfiler == NULL, 1)) return ncclSuccess;
   TIME_START_EVENT(proxyStepRecord);
-  int step_ = DIVUP(stepId, args->sliceSteps);
-  ncclProfilerEventStateArgs_t a = {};
-  a.proxyStep.transSize = args->subs[s].transSize;
-  profilerRecord(&args->subs[s].pHandles[step_ % NCCL_STEPS].stepEventHandle, eState, &a);
+  struct ncclProxySubArgs* sub = &args->subs[s];
+  if (sub->eActivationMask & ncclProfileProxyStep) {
+    int step_ = profilerStepDivup(stepId, args->sliceSteps);
+    ncclProfilerEventStateArgs_t a = {};
+    a.proxyStep.transSize = sub->transSize;
+    profilerRecord(&sub->pHandles[step_ % NCCL_STEPS].stepEventHandle, eState, &a);
+  }
   TIME_STOP_EVENT(proxyStepRecord);
   return ncclSuccess;
 }
@@ -2104,9 +2108,12 @@ ncclResult_t ncclProfilerPostPlanWork(struct ncclComm* comm, struct ncclKernelPl
       struct ncclTaskP2p* t1 = (pid != 0 && p2pt->next && p2pt->next->p2pPairId == pid) ? p2pt->next : nullptr;
       uint64_t m0 = (t0->eActivationMask & ncclProfileKernelCh) ? t0->channelMask : 0;
       uint64_t m1 = (t1 && (t1->eActivationMask & ncclProfileKernelCh)) ? t1->channelMask : 0;
-      for (int c = 0; c < MAXCHANNELS; c++) {
+      static_assert(MAXCHANNELS == 64, "bit-scan channel loop assumes MAXCHANNELS == 64");
+      // Instead of checking all 64 channels, use ctzll to iterate only over set bits in (m0 | m1)
+      // (0 iterations when KernelCh is off). Reminder: m &= m - 1 clears the lowest set bit in m.
+      for (uint64_t m = m0 | m1; m; m &= m - 1) {
+        int c = __builtin_ctzll(m);
         uint64_t bit = 1ull << c;
-        if (!((m0 | m1) & bit)) continue;
         uint64_t wc = ++comm->profiler.workCounter[c];
         if (m0 & bit) profilerEnqueueOp(thr, comm, c, wc, t0->eActivationMask, t0->eventHandle, /*sym=*/false);
         if (m1 & bit) profilerEnqueueOp(thr, comm, c, wc, t1->eActivationMask, t1->eventHandle, /*sym=*/false);
@@ -2137,8 +2144,8 @@ ncclResult_t ncclProfilerCallback(void** eHandle, int type, void* pHandle, int64
   if (COMPILER_EXPECT(ncclProfiler == NULL, 1)) return ncclSuccess;
   if (type == ncclProfilerNetEventStart) {
     struct ncclProxyEventHandle* proxyEvent = (struct ncclProxyEventHandle*)pHandle;
-    struct ncclProxySubArgs* sub = proxyEvent->subArgPtr;
-    if (sub->eActivationMask & ncclProfileNetPlugin) {
+    struct ncclProxySubArgs* sub = proxyEvent ? proxyEvent->subArgPtr : nullptr;
+    if (sub && (sub->eActivationMask & ncclProfileNetPlugin)) {
       ncclProfilerEventDescr_t eDescr = {0};
       eDescr.type = ncclProfileNetPlugin;
       eDescr.rank = sub->rank;

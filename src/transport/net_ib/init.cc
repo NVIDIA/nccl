@@ -68,11 +68,33 @@ static int ncclIbCompareVDevsByPlane(const void* a, const void* b) {
   return ncclIbCompareDevs(&ncclIbDevs[idxA], &ncclIbDevs[idxB]);
 }
 
+// An SF RDMA device's sysfs "device" link can resolve to an auxiliary device.
+// Strip auxiliary levels before using the path for PCI ordering or normalization.
+static char* ncclIbStripAuxiliaryPath(char* path) {
+  if (path == NULL) return NULL;
+  char subsystemLink[PATH_MAX];
+  char subsystemTarget[PATH_MAX];
+  while (*path != '\0') {
+    int len = snprintf(subsystemLink, sizeof(subsystemLink), "%s/subsystem", path);
+    if (len < 0 || len >= PATH_MAX) break;
+
+    if (realpath(subsystemLink, subsystemTarget) == NULL) break;
+    const char* subsystemSlash = strrchr(subsystemTarget, '/');
+    if (subsystemSlash == NULL || strcmp(subsystemSlash + 1, "auxiliary") != 0) return path;
+
+    char* lastSlash = strrchr(path, '/');
+    if (lastSlash == NULL) break;
+    *lastSlash = '\0';
+  }
+  free(path);
+  return NULL;
+}
+
 static ncclResult_t ncclIbGetPciPath(char* devName, char** path, char* fullPath) {
   char devicePath[PATH_MAX];
   snprintf(devicePath, PATH_MAX, "/sys/class/infiniband/%s/device", devName);
-  char* p = realpath(devicePath, NULL);
-  // set fullPath to empty if realpath returned NULL
+  char* p = ncclIbStripAuxiliaryPath(realpath(devicePath, NULL));
+  // Set fullPath to empty if the PCI path could not be resolved.
   snprintf(fullPath, PATH_MAX, "%s", p ? p : "");
   if (p == NULL) {
     WARN("Could not find real path of %s (%s)", devName, devicePath);

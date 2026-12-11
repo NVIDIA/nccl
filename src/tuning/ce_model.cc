@@ -32,7 +32,7 @@ enum {
 };
 
 static const struct ncclCeAgFloorParams CE_AG_FLOOR[CE_ARCH_COUNT][2][2] = {
-  // [uc/mc][no-graph, graph]. Captured batch UC uses the no-graph calibration.
+  // [uc/mc][no-graph, graph]. Captured batch UC defaults to the no-graph calibration.
   {{{17.50f, 1.957f}, {9.98f, 6.160f}},    // Hopper UC
    {{14.90f, 0.726f}, {14.45f, 2.004f}}},   // Hopper MC
   {{{32.04f, 0.130f}, {22.28f, 6.664f}},    // Blackwell UC
@@ -40,6 +40,11 @@ static const struct ncclCeAgFloorParams CE_AG_FLOOR[CE_ARCH_COUNT][2][2] = {
   // Preserve the Blackwell calibration when Rubin falls back from its detailed model.
   {{{32.04f, 0.130f}, {22.28f, 6.664f}},    // Rubin UC
    {{29.14f, 0.137f}, {24.51f, 2.755f}}},   // Rubin MC
+};
+
+static const struct ncclCeAgFloorParams CE_AG_ARM_BLACKWELL_UC_SYNC[2] = {
+  {16.00f, 5.250f},  // non-graph
+  {22.28f, 6.664f},  // graph, including batched copies
 };
 
 static constexpr float CE_NVLINK_BW[CE_ARCH_COUNT] = {392.0f, 779.0f, 779.0f};  // Hopper, Blackwell, Rubin
@@ -62,13 +67,18 @@ static float ncclCeAllGatherFallbackTimeUs(struct ncclComm* comm, bool multicast
                                            bool captured, bool inPlace, int driverVersion) {
   ncclCeArch arch = ncclCeArchForComm(comm);
   bool useMemcpyBatch = ncclCeMemcpyBatchSupported(driverVersion, captured, false);
+  bool coherent = (comm->cpuArch == NCCL_TOPO_CPU_ARCH_ARM);
+  const struct ncclCeAgFloorParams* params = CE_AG_FLOOR[arch][multicast ? 1 : 0];
   int capturedIdx = captured && (multicast || !useMemcpyBatch) ? CE_GRAPH : CE_NOGRAPH;
-  const struct ncclCeAgFloorParams f = CE_AG_FLOOR[arch][multicast ? 1 : 0][capturedIdx];
+  if (arch == CE_ARCH_BLACKWELL && coherent && !comm->symkState.hasLsaMultimem) {
+    // Both copy APIs use the same graph barriers, including per-rank flag resets.
+    params = CE_AG_ARM_BLACKWELL_UC_SYNC;
+    capturedIdx = captured ? CE_GRAPH : CE_NOGRAPH;
+  }
+  const struct ncclCeAgFloorParams f = params[capturedIdx];
   float floorUs = f.base + f.perRank * (float)nRanks;
 
-  // D2H effects (MC bw cap + OOP-unicast slice) only apply on non-coherent CPUs; skip on coherent.
-  bool coherent = (comm->cpuArch == NCCL_TOPO_CPU_ARCH_ARM);
-
+  // D2H effects only apply on non-coherent CPUs.
   // Pre-fix driver caps multicast D2H bw at min(d2hBw, nvlinkBw/N)*N.
   float nvlinkBw = CE_NVLINK_BW[arch];
   float bw = nvlinkBw;

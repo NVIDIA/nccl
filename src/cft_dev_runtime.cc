@@ -75,6 +75,29 @@ static int computeCftCliqueSize(struct ncclComm* comm, bool multicast) {
   return gcd(size, cliqueSize);
 }
 
+#if CUDA_VERSION >= 13030
+// NCCL exports its logical endpoints as fabric handles, which needs access to an IMEX channel. A device can report
+// logical endpoint support on a system that has none, where creating such an endpoint is not permitted.
+static ncclResult_t probeFabricLogicalEndpoint(CUdevice dev, bool* permitted) {
+  CUlogicalEndpointProp prop = {};
+  prop.type = CU_LOGICAL_ENDPOINT_TYPE_UNICAST;
+  prop.unicast.device = dev;
+  prop.ipcHandleTypes = CU_LOGICAL_ENDPOINT_IPC_HANDLE_TYPE_FABRIC;
+  cuuint64_t bindAlignment = 0, maxSize = 0;
+  CUCHECK(cuLogicalEndpointGetLimits(&bindAlignment, &maxSize, &prop));
+  prop.size = bindAlignment > 0 ? bindAlignment : 1ULL << 21;
+
+  ncclCftLeId id = NCCL_LE_ID_INVALID;
+  CUCHECK(cuLogicalEndpointIdReserve(&id, 1));
+  CUresult err = CUPFN(cuLogicalEndpointCreate(id, &prop));
+  if (err == CUDA_SUCCESS) CUCHECKIGNORE(cuLogicalEndpointDestroy(id));
+  CUCHECKIGNORE(cuLogicalEndpointIdRelease(id, 1));
+  // Any other failure is left for the real endpoint creation to report.
+  *permitted = err != CUDA_ERROR_NOT_PERMITTED;
+  return ncclSuccess;
+}
+#endif
+
 ncclResult_t ncclGpuCftSupport(struct ncclComm* comm, int* gpuCftSupport, bool* gpuCftMulticastSupport,
                                bool* gpuCftCountedSupport) {
   *gpuCftSupport = 0;
@@ -90,6 +113,15 @@ ncclResult_t ncclGpuCftSupport(struct ncclComm* comm, int* gpuCftSupport, bool* 
                                    (CUdevice)comm->cudaDev));
       CUCHECK(cuDeviceGetAttribute(&multicastSupported, CU_DEVICE_ATTRIBUTE_LOGICAL_ENDPOINT_MULTICAST_SUPPORTED,
                                    (CUdevice)comm->cudaDev));
+    }
+    if (unicastSupported) {
+      bool permitted = true;
+      NCCLCHECK(probeFabricLogicalEndpoint((CUdevice)comm->cudaDev, &permitted));
+      if (!permitted) {
+        INFO(NCCL_INIT, "CFT disabled: creating a logical endpoint with a fabric handle is not permitted. Check access "
+                        "to /dev/nvidia-caps-imex-channels");
+        return ncclSuccess;
+      }
     }
     if (unicastSupported) {
       *gpuCftSupport = std::min(CUDA_VERSION, driverVersion);

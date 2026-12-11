@@ -98,7 +98,6 @@ struct IbBwEndpointConfig {
   int tc;
   bool strictOrdering;
   bool dataDirect;
-  bool builtIn;
 };
 
 struct IbBwPairConfig {
@@ -237,7 +236,8 @@ static GidRange parseGidRange(const char* text, bool ipv6) {
 // The GID index NCCL selects on a RoCE port when NCCL_IB_GID_INDEX is not set. From index 0, it
 // moves to the first entry of the requested address family, then to the first valid entry of that
 // family with the requested RoCE version. Entries outside `range` are passed over. This is the
-// selection of the built-in IB plugin (ncclIbGetGidIndex) and has to stay in step with it.
+// selection of the built-in IB plugin (ncclIbGetGidIndex), which SPCX and IBext also use, and has
+// to stay in step with it.
 static int selectGidIndex(const std::vector<GidEntry>& table, bool ipv6, int roceVersion, const GidRange& range) {
   int selected = 0;
   for (int candidate = 1; candidate < static_cast<int>(table.size()); candidate++) {
@@ -251,10 +251,10 @@ static int selectGidIndex(const std::vector<GidEntry>& table, bool ipv6, int roc
   return selected;
 }
 
-// The GID index NCCL connects with on a RoCE port: NCCL_IB_GID_INDEX, or else, with `selectFromTable`,
-// the one selected in the port's GID table. False on InfiniBand ports, which are addressed by LID and
-// need no GID index, when there is no index to pass, and when sysfs cannot be read.
-static bool roceGidIndex(const char* device, int port, bool selectFromTable, int* gidIndex) {
+// The GID index NCCL connects with on a RoCE port: NCCL_IB_GID_INDEX, or else the one selected in
+// the port's GID table. False on InfiniBand ports, which are addressed by LID and need no GID index,
+// and when sysfs cannot be read.
+static bool roceGidIndex(const char* device, int port, int* gidIndex) {
   char portPath[PATH_MAX];
   char linkLayer[32];
   snprintf(portPath, sizeof(portPath), "/sys/class/infiniband/%s/ports/%d", device, port);
@@ -262,7 +262,6 @@ static bool roceGidIndex(const char* device, int port, bool selectFromTable, int
   if (strcmp(linkLayer, "Ethernet") != 0) return false;
   *gidIndex = ncclParamIbGidIndex();
   if (*gidIndex != NCCL_PARAM_VAL_AUTO) return true;
-  if (!selectFromTable) return false;
   const std::vector<GidEntry> table = readGidTable(portPath);
   if (table.empty()) return false;
   const char* family = ncclGetEnv("NCCL_IB_ADDR_FAMILY");
@@ -304,7 +303,6 @@ static void addMemoryOptions(const ncclComm* comm, const LocalInfo& local, const
   option.tc = backend.category == ncclDiagNet ? local.tc : local.ginTc;
   if (option.sl >= 0) option.sl &= 0xf;
   option.dataDirect = dataDirect;
-  option.builtIn = backend.name == "IB" || backend.name == "RMA_IB_PROXY" || backend.name == "GIN_IB_GDAKI";
   for (int side = 0; side < 2; side++) {
     bool cuda = gpuAllowed[side] && local.tool.cuda && comm->cudaDev >= 0;
     bool available[IbBwMemoryModeCount] = {
@@ -395,7 +393,6 @@ static IbBwEndpointConfig makeEndpointConfig(const LocalInfo& local, const ncclD
   config.tc = option.tc;
   config.strictOrdering = local.strictOrdering;
   config.dataDirect = memory == IbBwCudaDmaBuf && local.tool.dataDirect && option.dataDirect;
-  config.builtIn = option.builtIn;
   return config;
 }
 
@@ -511,7 +508,7 @@ static bool buildCommand(char* out, int outSize, const ncclComm* comm, const Loc
       (!server && !isSafeShellArgument(hostname, IB_BW_HOSTNAME_SIZE)))
     return false;
   int gidIndex;
-  bool hasGidIndex = roceGidIndex(endpoint.rdmaDevice.c_str(), endpoint.rdmaPort, settings.builtIn, &gidIndex);
+  bool hasGidIndex = roceGidIndex(endpoint.rdmaDevice.c_str(), endpoint.rdmaPort, &gidIndex);
   char options[256] = "";
   int used = 0;
   if (hasGidIndex) used += snprintf(options + used, sizeof(options) - used, " -x %d", gidIndex);

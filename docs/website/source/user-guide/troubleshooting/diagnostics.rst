@@ -150,8 +150,8 @@ round-robin order across both batches. GPU tests use that rank's GPU; host tests
 Matching RMA/GIN endpoints assigned to the same rank contribute settings without adding tests.
 The tool runs with the ``NCCL_IB_SL``, ``NCCL_IB_TC``, ``NCCL_IB_GID_INDEX``,
 ``NCCL_IB_PCI_RELAXED_ORDERING`` and ``NCCL_IB_OOO_RQ`` settings, and with the traffic class of the
-communicator when ``NCCL_IB_SL`` or ``NCCL_IB_TC`` is unset. With the internal IB network, unset
-settings follow NCCL's defaults and the GID index is the one NCCL selects.
+communicator when ``NCCL_IB_SL`` or ``NCCL_IB_TC`` is unset. When ``NCCL_IB_GID_INDEX`` is unset,
+the check automatically selects the GID index.
 Built-in RMA/GIN traffic-class selection also uses ``NCCL_GIN_IB_TC``.
 
 Rank 0 reports minimum, median, and maximum bandwidth across physical tests, separately for

@@ -52,7 +52,6 @@ struct ncclDiagNetMemoryConfig {
   int sl;
   int tc;
   bool dataDirect;
-  bool builtIn;
 };
 
 struct ncclDiagNetDev {

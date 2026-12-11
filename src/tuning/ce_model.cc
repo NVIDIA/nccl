@@ -15,15 +15,15 @@
 #include <algorithm>
 
 // Fallback: latency floor plus transfer time for architectures/APIs without a detailed fit.
-// Blackwell uses the B200 floors until its detailed model is enabled.
 struct ncclCeAgFloorParams {
   float base;
   float perRank;
 };
 
-enum {
-  CE_ARCH_SM90 = 0,
-  CE_ARCH_SM100 = 1,
+enum ncclCeArch {
+  CE_ARCH_HOPPER,
+  CE_ARCH_BLACKWELL,
+  CE_ARCH_RUBIN,
   CE_ARCH_COUNT
 };
 enum {
@@ -33,30 +33,34 @@ enum {
 
 static const struct ncclCeAgFloorParams CE_AG_FLOOR[CE_ARCH_COUNT][2][2] = {
   // [uc/mc][no-graph, graph]. Captured batch UC uses the no-graph calibration.
-  {{{17.50f, 1.957f}, {9.98f, 6.160f}},    // sm_90 UC
-   {{14.90f, 0.726f}, {14.45f, 2.004f}}},   // sm_90 MC
-  {{{32.04f, 0.130f}, {22.28f, 6.664f}},    // sm_100 UC
-   {{29.14f, 0.137f}, {24.51f, 2.755f}}},   // sm_100 MC
+  {{{17.50f, 1.957f}, {9.98f, 6.160f}},    // Hopper UC
+   {{14.90f, 0.726f}, {14.45f, 2.004f}}},   // Hopper MC
+  {{{32.04f, 0.130f}, {22.28f, 6.664f}},    // Blackwell UC
+   {{29.14f, 0.137f}, {24.51f, 2.755f}}},   // Blackwell MC
+  // Preserve the Blackwell calibration when Rubin falls back from its detailed model.
+  {{{32.04f, 0.130f}, {22.28f, 6.664f}},    // Rubin UC
+   {{29.14f, 0.137f}, {24.51f, 2.755f}}},   // Rubin MC
 };
 
-static constexpr float CE_NVLINK_BW[CE_ARCH_COUNT] = {392.0f, 779.0f};  // sm_90, sm_100
+static constexpr float CE_NVLINK_BW[CE_ARCH_COUNT] = {392.0f, 779.0f, 779.0f};  // Hopper, Blackwell, Rubin
 
-static inline int ncclCeArchBucket(struct ncclComm* comm) {
-  return (comm->minCompCap >= 100) ? CE_ARCH_SM100 : CE_ARCH_SM90;
+static inline ncclCeArch ncclCeArchForComm(const struct ncclComm* comm) {
+  if (comm->minCompCap < 100) return CE_ARCH_HOPPER;
+  return RUBIN_AND_LATER(comm->minCompCap) ? CE_ARCH_RUBIN : CE_ARCH_BLACKWELL;
 }
 
-static constexpr float CE_D2H_BW_PER_ENGINE[CE_ARCH_COUNT] = {53.0f, 53.0f};  // [arch] sm_90, sm_100
-static constexpr int CE_D2H_NUM_ENGINES_X86[CE_ARCH_COUNT] = {2, 2};   // [arch] sm_90, sm_100
+static constexpr float CE_D2H_BW_PER_ENGINE[CE_ARCH_COUNT] = {53.0f, 53.0f, 53.0f};  // Hopper, Blackwell, Rubin
+static constexpr int CE_D2H_NUM_ENGINES_X86[CE_ARCH_COUNT] = {2, 2, 2};   // Hopper, Blackwell, Rubin
 static constexpr int CE_BLACKWELL_FIX_DRIVER = 13040;
 
 static float ncclCeD2hBw(struct ncclComm* comm) {
-  int arch = ncclCeArchBucket(comm);
+  ncclCeArch arch = ncclCeArchForComm(comm);
   return CE_D2H_BW_PER_ENGINE[arch] * (float)CE_D2H_NUM_ENGINES_X86[arch];
 }
 
 static float ncclCeAllGatherFallbackTimeUs(struct ncclComm* comm, bool multicast, int nRanks, size_t perRankBytes,
                                            bool captured, bool inPlace, int driverVersion) {
-  int arch = ncclCeArchBucket(comm);
+  ncclCeArch arch = ncclCeArchForComm(comm);
   bool useMemcpyBatch = ncclCeMemcpyBatchSupported(driverVersion, captured, false);
   int capturedIdx = captured && (multicast || !useMemcpyBatch) ? CE_GRAPH : CE_NOGRAPH;
   const struct ncclCeAgFloorParams f = CE_AG_FLOOR[arch][multicast ? 1 : 0][capturedIdx];
@@ -149,7 +153,7 @@ static const ncclCeAllGatherConstants* ncclCeAllGatherConstantsForComm(const str
   if (comm->minCompCap != comm->maxCompCap || comm->devrState.lsaTeamSize != comm->nRanks || comm->hasMloPart ||
       comm->hasMultiRankNvml)
     return nullptr;
-  if (RUBIN_AND_LATER(comm->minCompCap) && comm->cpuArch == NCCL_TOPO_CPU_ARCH_ARM)
+  if (ncclCeArchForComm(comm) == CE_ARCH_RUBIN && comm->cpuArch == NCCL_TOPO_CPU_ARCH_ARM)
     return &ceAllGatherConstants[ncclCeAllGatherArch_VR200];
   return nullptr;
 }
@@ -157,7 +161,7 @@ static const ncclCeAllGatherConstants* ncclCeAllGatherConstantsForComm(const str
 bool ncclCeAllGatherModelAvailable(const struct ncclComm* comm) {
   if (ncclCeAllGatherConstantsForComm(comm) != nullptr) return true;
   // Blackwell compares its fallback model with SM kernels until its detailed fit is enabled.
-  return comm->minCompCap >= 100 && !RUBIN_AND_LATER(comm->minCompCap) && comm->devrState.lsaTeamSize == comm->nRanks;
+  return ncclCeArchForComm(comm) == CE_ARCH_BLACKWELL && comm->devrState.lsaTeamSize == comm->nRanks;
 }
 
 // Predict collective completion time in microseconds, including both barriers.

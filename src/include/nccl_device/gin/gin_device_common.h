@@ -46,7 +46,7 @@
 #endif
 
 #ifndef NCCL_GIN_MRC_ENABLE
-#if CUDA_VERSION >= 13000 && __CUDA_ARCH__ >= 1000
+#if CUDA_VERSION >= 12020 && __CUDA_ARCH__ >= 700
 #define NCCL_GIN_MRC_ENABLE 1
 #else
 #define NCCL_GIN_MRC_ENABLE 0

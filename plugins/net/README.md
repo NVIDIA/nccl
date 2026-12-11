@@ -331,8 +331,10 @@ be `NULL` if the call succeeds.
 
 NCCL will use its bootstrap infrastructure to provide the `handle` to the sender side, then call
 `connect` on the sender side on a given device index `dev`, providing the `handle`. `connect`
-should not block either, and instead set `sendComm` to `NULL` and return `ncclSuccess`. In that
-case, NCCL will call `connect` again until it succeeds.
+should not block either, and instead set `sendComm` to `NULL` and return `ncclSuccess`, or
+return `ncclInProgress` (API v14 and later; the plugin may then already set `sendComm`). In either
+case, NCCL will call `connect` again, passing the same `sendComm` pointer, until it returns
+`ncclSuccess` with `*sendComm` set. If `connect` fails, NCCL calls `closeSend` on `sendComm` if it is not `NULL`.
 
 `accept`
 

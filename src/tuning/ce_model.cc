@@ -47,6 +47,9 @@ static const struct ncclCeAgFloorParams CE_AG_ARM_BLACKWELL_UC_SYNC[2] = {
   {22.28f, 6.664f},  // graph, including batched copies
 };
 
+// Out-of-place batched UC includes a self copy in addition to the peer copies.
+static const struct ncclCeAgFloorParams CE_AG_BLACKWELL_UC_MC_SYNC_OOP = {36.50f, 0.270f};
+
 static constexpr float CE_NVLINK_BW[CE_ARCH_COUNT] = {392.0f, 779.0f, 779.0f};  // Hopper, Blackwell, Rubin
 
 static inline ncclCeArch ncclCeArchForComm(const struct ncclComm* comm) {
@@ -68,15 +71,17 @@ static float ncclCeAllGatherFallbackTimeUs(struct ncclComm* comm, bool multicast
   ncclCeArch arch = ncclCeArchForComm(comm);
   bool useMemcpyBatch = ncclCeMemcpyBatchSupported(driverVersion, captured, false);
   bool coherent = (comm->cpuArch == NCCL_TOPO_CPU_ARCH_ARM);
-  const struct ncclCeAgFloorParams* params = CE_AG_FLOOR[arch][multicast ? 1 : 0];
   int capturedIdx = captured && (multicast || !useMemcpyBatch) ? CE_GRAPH : CE_NOGRAPH;
-  if (arch == CE_ARCH_BLACKWELL && coherent && !comm->symkState.hasLsaMultimem) {
-    // Both copy APIs use the same graph barriers, including per-rank flag resets.
-    params = CE_AG_ARM_BLACKWELL_UC_SYNC;
-    capturedIdx = captured ? CE_GRAPH : CE_NOGRAPH;
+  const struct ncclCeAgFloorParams* f = &CE_AG_FLOOR[arch][multicast ? 1 : 0][capturedIdx];
+  if (arch == CE_ARCH_BLACKWELL) {
+    if (coherent && !comm->symkState.hasLsaMultimem) {
+      // Both copy APIs use the same graph barriers, including per-rank flag resets.
+      f = &CE_AG_ARM_BLACKWELL_UC_SYNC[captured ? CE_GRAPH : CE_NOGRAPH];
+    } else if (!multicast && !captured && !inPlace && useMemcpyBatch && comm->symkState.hasLsaMultimem) {
+      f = &CE_AG_BLACKWELL_UC_MC_SYNC_OOP;
+    }
   }
-  const struct ncclCeAgFloorParams f = params[capturedIdx];
-  float floorUs = f.base + f.perRank * (float)nRanks;
+  float floorUs = f->base + f->perRank * (float)nRanks;
 
   // D2H effects only apply on non-coherent CPUs.
   // Pre-fix driver caps multicast D2H bw at min(d2hBw, nvlinkBw/N)*N.

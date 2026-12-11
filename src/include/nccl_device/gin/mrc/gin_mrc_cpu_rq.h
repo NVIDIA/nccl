@@ -145,19 +145,41 @@ NCCL_DEVICE_INLINE static uint64_t rdwCompleted(ncclGinCtx ctx, ncclGinMrcGPUCon
 
 /* ── Send path ────────────────────────────────────────────────────── */
 
+// Counter record: the low 32 bits of the WQE index it belongs to, and counterId+1 (never 0).
+NCCL_DEVICE_INLINE static uint64_t counterRecord(uint64_t wqeIdx, uint32_t counterId) {
+  return ((uint64_t)(uint32_t)wqeIdx << 32) | (uint32_t)(counterId + 1);
+}
+
 // Record that the operation whose last WQE index is wqeIdx must advance counter counterId
 // (increment by 1) once it completes locally. The SQ-CQ drainer applies it. The slot is keyed
 // by the WQE index so concurrent posters write disjoint slots without coordination; the paired
 // counter_pending bump gates the drainer so counter-free traffic pays nothing. Must be called
-// before the doorbell is rung so the slot store is ordered ahead of the completion. No-op when
-// the context has no counter table installed.
-NCCL_DEVICE_INLINE static void recordCounter(ncclGinMrcPeerState* state, uint64_t wqeIdx, uint32_t counterId) {
+// before the WQEs are marked ready, so the record is ordered ahead of any doorbell covering them.
+// No-op when the context has no counter table installed.
+//
+// GPUNetIO hands out a WQE slot again once the WQE one ring lap earlier has completed, regardless
+// of the drainer, which may lag behind. So the slot may still hold the record of that earlier
+// WQE: retire it here, crediting its counter, rather than overwrite it. Its WQE is complete unless
+// it completed in error (the slot wait ignores errors, and the CQ consumer index then stops short
+// of it); the drainer stops on an error, so such a record is dropped. The drainer only credits a
+// record tagged with the index it is at, so it skips one a poster has already replaced.
+NCCL_DEVICE_INLINE static void recordCounter(doca_gpu_dev_verbs_qp* qp, ncclGinMrcPeerState* state,
+                                             uint64_t* countersBuf, uint64_t wqeIdx, uint32_t counterId) {
   if (state == nullptr || state->counter_slots == nullptr) return;
-  uint32_t slot = (uint32_t)wqeIdx & state->sq_wqe_mask;
-  cuda::atomic_ref<uint32_t, cuda::thread_scope_device>(state->counter_slots[slot])
-    .store(counterId + 1, cuda::memory_order_release);
-  cuda::atomic_ref<unsigned int, cuda::thread_scope_device>(state->counter_pending)
-    .fetch_add(1, cuda::memory_order_relaxed);
+  const uint32_t slot = (uint32_t)wqeIdx & state->sq_wqe_mask;
+  const uint64_t old = cuda::atomic_ref<uint64_t, cuda::thread_scope_device>(state->counter_slots[slot])
+                         .exchange(counterRecord(wqeIdx, counterId), cuda::memory_order_acq_rel);
+  if (old == 0) {
+    cuda::atomic_ref<unsigned int, cuda::thread_scope_device>(state->counter_pending)
+      .fetch_add(1, cuda::memory_order_relaxed);
+    return;
+  }
+  // One record retired, one recorded: counter_pending is unchanged.
+  const uint64_t oldIdx = wqeIdx - (uint32_t)((uint32_t)wqeIdx - (uint32_t)(old >> 32));
+  doca_gpu_dev_verbs_cq* cq = doca_gpu_dev_verbs_qp_get_cq<DOCA_GPUNETIO_VERBS_QP_SQ>(qp);
+  if (doca_gpu_dev_verbs_load_relaxed<DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_GPU>(&cq->cqe_ci) > oldIdx)
+    cuda::atomic_ref<uint64_t, cuda::thread_scope_device>(countersBuf[(uint32_t)old - 1])
+      .fetch_add(1, cuda::memory_order_relaxed);
 }
 
 // Remote target of a zero-length write to peer: the NIC accesses no memory, but the WQE still names
@@ -263,17 +285,18 @@ NCCL_DEVICE_INLINE static uint64_t writeSignaled(ncclGinMrcGPUContext* mrc, doca
       hasImm ? signalImm(sig, firstBareImm + k) : 0, bare.addr, bare.key, 0, 0, 0);
   }
 
+  // Record the counter before marking the WQEs ready: once they are, another thread's doorbell can
+  // cover them, and mark_wqes_ready's release fence orders the record ahead of that doorbell, so the
+  // SQ-CQ drainer can never observe the completion before the record.
+  if (counterState != nullptr) recordCounter(qp, counterState, loadConst(&mrc->counters), wqe_idx, counterId);
   doca_gpu_dev_verbs_mark_wqes_ready<resource_sharing_mode>(qp, base_wqe_idx, wqe_idx);
-  // Record the counter before submit: submit's release fence then orders the slot store ahead of
-  // the doorbell, so the SQ-CQ drainer can never observe the completion before the slot is set.
-  if (counterState != nullptr) recordCounter(counterState, wqe_idx, counterId);
   doca_gpu_dev_verbs_submit<resource_sharing_mode, DOCA_GPUNETIO_VERBS_SYNC_SCOPE_GPU, kNicHandler>(qp, wqe_idx + 1);
   return wqe_idx;
 }
 
 // Non-blocking send-CQ drain that advances counters for completed put-with-counter operations
 // on one peer QP. Walks the SQ CQ from sq_cons_index while counter records are outstanding;
-// each completed WQE that carries a recorded counterId bumps counters[counterId] by 1.
+// each completed WQE whose record is still in its slot bumps counters[counterId] by 1.
 // Caller holds the peer's drain lock.
 NCCL_DEVICE_INLINE static void sqDrainCounters(doca_gpu_dev_verbs_qp* qp, ncclGinMrcPeerState* state,
                                                uint64_t* countersBuf) {
@@ -289,11 +312,13 @@ NCCL_DEVICE_INLINE static void sqDrainCounters(doca_gpu_dev_verbs_qp* qp, ncclGi
       return;
     }
     const uint32_t slot = (uint32_t)idx & state->sq_wqe_mask;
-    cuda::atomic_ref<uint32_t, cuda::thread_scope_device> rec(state->counter_slots[slot]);
-    const uint32_t v = rec.load(cuda::memory_order_acquire);
-    if (v != 0) {
-      rec.store(0, cuda::memory_order_relaxed);
-      cuda::atomic_ref<uint64_t, cuda::thread_scope_device>(countersBuf[v - 1])
+    cuda::atomic_ref<uint64_t, cuda::thread_scope_device> rec(state->counter_slots[slot]);
+    uint64_t v = rec.load(cuda::memory_order_acquire);
+    // A record with another tag belongs to a later WQE that reused the slot (this index's record,
+    // if any, was retired by its poster); the CAS loses to a poster retiring this one.
+    if (v != 0 && (uint32_t)(v >> 32) == (uint32_t)idx &&
+        rec.compare_exchange_strong(v, 0, cuda::memory_order_relaxed, cuda::memory_order_relaxed)) {
+      cuda::atomic_ref<uint64_t, cuda::thread_scope_device>(countersBuf[(uint32_t)v - 1])
         .fetch_add(1, cuda::memory_order_relaxed);
       cuda::atomic_ref<unsigned int, cuda::thread_scope_device>(state->counter_pending)
         .fetch_sub(1, cuda::memory_order_relaxed);

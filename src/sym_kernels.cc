@@ -378,6 +378,17 @@ static bool ncclGenkAvailable(struct ncclComm* comm) {
   return true;
 }
 
+bool ncclGenkLL128Enabled(struct ncclComm* comm) {
+  ncclSymkKernelMask kmask = kernelMask_GenkLL128;
+  while (kmask != 0) {
+    int const tuningId = NCCL_TUNING_SYM_KERNEL_ID_OFFSET + popFirstOneBit(&kmask);
+    for (int f = 0; f < NCCL_NUM_TUNING_FUNCTIONS; f++) {
+      if (comm->tuningContext.enabled[tuningId][f] != 0) return true;
+    }
+  }
+  return false;
+}
+
 extern int64_t ncclParamSymCTAs();
 
 bool ncclSymkTmaAvailable(struct ncclComm* comm) {

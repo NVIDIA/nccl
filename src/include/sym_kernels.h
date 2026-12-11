@@ -383,6 +383,7 @@ struct ncclGenkDevComm {
   ncclDevResourceHandle treeBuffer;
   ncclDevResourceHandle ringLLBuffer;
   ncclDevResourceHandle treeLLBuffer;
+  // The LL128 buffers are empty when no GenK LL128 kernel is enabled.
   ncclDevResourceHandle ringLL128Buffer;
   ncclDevResourceHandle treeLL128Buffer;
   ncclDevResourceHandle connState; // Ring states followed by Tree states.
@@ -645,4 +646,7 @@ int64_t ncclParamSymGenkEnable();
 // GenK kernels enabled for this communicator: those listed in NCCL_SYM_GENK_KERNELS_ENABLE, or the defaults.
 // TODO: Remove when GenK kernels are enabled by hardware support alone.
 ncclSymkKernelMask ncclGenkEnabledMask(struct ncclComm* comm);
+
+// True if the tuner can pick a GenK LL128 kernel on this communicator, as set at communicator init.
+bool ncclGenkLL128Enabled(struct ncclComm* comm);
 #endif

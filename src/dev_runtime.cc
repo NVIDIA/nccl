@@ -1529,13 +1529,17 @@ ncclResult_t ncclDevrCommCreateInternal(struct ncclComm* comm, struct ncclDevCom
   // This function always operates on the current version of the ncclDevResourceRequirements structure, thanks
   // to the deepCopyDevCommRequirements() function, so version checks are not needed.  The data in reqs can also
   // be changed by this function, which is again OK thanks to the fact that it's not a user-supplied structure.
-  ncclGinConnectionType_t requestedConnectionType = reqs->ginConnectionType;
-
   if (reqs->ginForceEnable) {
-    INFO(NCCL_INIT, "ginForceEnable set to true, defaulting ginConnectionType to NCCL_GIN_CONNECTION_FULL");
     INFO(NCCL_INIT, "ginForceEnable is being deprecated in favor of explicitly setting ginConnectionType!");
-    requestedConnectionType = NCCL_GIN_CONNECTION_FULL;
+    if (reqs->ginConnectionType == NCCL_GIN_CONNECTION_NONE) {
+      INFO(NCCL_INIT, "ginForceEnable set to true, defaulting ginConnectionType to NCCL_GIN_CONNECTION_FULL");
+      reqs->ginConnectionType = NCCL_GIN_CONNECTION_FULL;
+    } else if (reqs->ginConnectionType != NCCL_GIN_CONNECTION_FULL) {
+      INFO(NCCL_INIT, "ginForceEnable is ignored because ginConnectionType is explicitly set to %d",
+           reqs->ginConnectionType);
+    }
   }
+  ncclGinConnectionType_t const requestedConnectionType = reqs->ginConnectionType;
 
   bool requestedGinResources = ncclGinResourcesRequested(reqs);
   if (requestedGinResources && requestedConnectionType == NCCL_GIN_CONNECTION_NONE) {

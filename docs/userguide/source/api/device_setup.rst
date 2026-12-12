@@ -130,10 +130,11 @@ ncclDevCommRequirements
 
    .. c:member:: bool ginForceEnable
 
-      **Deprecated since NCCL 2.29.7.** Forces GIN (GPU-Initiated Networking) support to be enabled by automatically setting
-      ``ginConnectionType`` to :c:enumerator:`NCCL_GIN_CONNECTION_FULL <ncclGinConnectionType_t.NCCL_GIN_CONNECTION_FULL>`. This field is deprecated in favor of explicitly
-      setting :c:member:`ginConnectionType` to the desired value. When set to ``true``, it overrides the
-      ``ginConnectionType`` field. New code should use :c:member:`ginConnectionType` directly instead of this field.
+      **Deprecated since NCCL 2.29.7.** Forces GIN (GPU-Initiated Networking) support to be enabled by defaulting
+      ``ginConnectionType`` to :c:enumerator:`NCCL_GIN_CONNECTION_FULL <ncclGinConnectionType_t.NCCL_GIN_CONNECTION_FULL>` when ``ginConnectionType`` is
+      :c:enumerator:`NCCL_GIN_CONNECTION_NONE <ncclGinConnectionType_t.NCCL_GIN_CONNECTION_NONE>`. This field is deprecated in favor of explicitly
+      setting :c:member:`ginConnectionType` to the desired value. If :c:member:`ginConnectionType` is explicitly set to
+      another value, :c:member:`ginConnectionType` takes precedence. New code should use :c:member:`ginConnectionType` directly instead of this field.
       Available since NCCL 2.28.7.
 
    .. c:member:: ncclGinConnectionType_t ginConnectionType

@@ -628,7 +628,7 @@ FILE* inspectorDumpThread::getOrCreateFileHandle(const char* deviceUuidStr,
 
 inspectorResult_t inspectorDumpThread::reportWriteError(int error) {
   if (!warnedWriteError) {
-    logFn(INSPECTOR_WARN_LEVEL, NCCL_ALL, __func__, __LINE__,
+    logFn(NCCL_LOG_WARN, NCCL_ALL, __func__, __LINE__,
           "NCCL Inspector: Failed to write dump in %s: %s", outputRoot, strerror(error));
     warnedWriteError = true;
   }

@@ -423,11 +423,10 @@ extern ncclDebugLogger_t logFn;
 #define TRACE_INSPECTOR(...) logFn(NCCL_LOG_TRACE, NCCL_PROFILE, __func__, __LINE__, __VA_ARGS__)
 // Set NCCL_INSPECTOR_ENABLE_WARN=1 to enable WARN-level inspector logging (default: 0 -> INFO)
 #if NCCL_INSPECTOR_ENABLE_WARN
-#define INSPECTOR_WARN_LEVEL NCCL_LOG_WARN
+#define WARN_INSPECTOR(...) logFn(NCCL_LOG_WARN, NCCL_PROFILE, __func__, __LINE__, __VA_ARGS__)
 #else
-#define INSPECTOR_WARN_LEVEL NCCL_LOG_INFO
+#define WARN_INSPECTOR(...) INFO_INSPECTOR(__VA_ARGS__)
 #endif
-#define WARN_INSPECTOR(...) logFn(INSPECTOR_WARN_LEVEL, NCCL_PROFILE, __func__, __LINE__, __VA_ARGS__)
 
 inline int ncclTypeSize(ncclDataType_t type) {
   switch (type) {

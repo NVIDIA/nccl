@@ -101,6 +101,7 @@ enum inspectorResult_t : int {
   inspectorNullTally,
   inspectorGlobalInitError,
   inspectorReturn,
+  inspectorFileWriteError,
 };
 
 typedef enum {
@@ -285,6 +286,7 @@ struct deviceFlushInfo {
 struct inspectorDumpThread {
   bool run{false};
   bool threadStarted{false};
+  bool warnedWriteError{false};
   jsonFileOutput* jfo;
   char* outputRoot;
   int64_t sampleIntervalUsecs;
@@ -303,6 +305,7 @@ struct inspectorDumpThread {
                               const char* filename,
                               uint64_t currentTime);
 
+  inspectorResult_t reportWriteError(int error);
   void startThread();
   void stopThread();
   inspectorResult_t inspectorStateDump(const char* output_root);

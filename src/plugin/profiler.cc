@@ -35,13 +35,13 @@ extern ncclProfiler_t* getNcclProfiler_v5(void* lib, void** target);
 extern ncclProfiler_t* getNcclProfiler_v6(void* lib, void** target);
 extern ncclProfiler_t* getNcclProfiler_v7(void* lib, void** target);
 extern ncclProfiler_t* getNcclProfiler_v8(void* lib, void** target);
-extern void setNcclProfiler_v1(void* target);
-extern void setNcclProfiler_v2(void* target);
-extern void setNcclProfiler_v3(void* target);
-extern void setNcclProfiler_v4(void* target);
-extern void setNcclProfiler_v5(void* target);
-extern void setNcclProfiler_v6(void* target);
-extern void setNcclProfiler_v7(void* target);
+extern void setNcclProfiler_v1(void* target, bool bindSingle);
+extern void setNcclProfiler_v2(void* target, bool bindSingle);
+extern void setNcclProfiler_v3(void* target, bool bindSingle);
+extern void setNcclProfiler_v4(void* target, bool bindSingle);
+extern void setNcclProfiler_v5(void* target, bool bindSingle);
+extern void setNcclProfiler_v6(void* target, bool bindSingle);
+extern void setNcclProfiler_v7(void* target, bool bindSingle);
 
 // Observability threshold for pending+active ops. We keep enqueueing beyond
 // this so KernelCh events stay paired with their parent task events.
@@ -120,7 +120,8 @@ struct ncclProfilerPlugin {
   void* lib;
   ncclProfiler_t api;
   void* target;
-  void (*activate)(void*);
+  void (*activate)(void*, bool);
+  bool tlsActivate;
   bool legacyNetPlugin;
   // The word init() is handed, and the one delivery reads back. A lone plugin
   // owns ncclProfilerEventMask itself, exactly as before multi-plugin support,
@@ -400,8 +401,8 @@ static pid_t pid;
 // shim's thread-local plugin, which is how its stopEvent/recordEventState
 // adapters recover the owner of an event handle; native v8 needs no TLS shim
 // and has activate == nullptr. See profiler_shim.h.
-static ncclProfiler_t* profilerActivate(struct ncclProfilerPlugin* plugin) {
-  if (plugin->activate) plugin->activate(plugin->target);
+static inline ncclProfiler_t* profilerActivate(struct ncclProfilerPlugin* plugin) {
+  if (COMPILER_EXPECT(plugin->tlsActivate, 0)) plugin->activate(plugin->target, /*bindSingle=*/false);
   return &plugin->api;
 }
 
@@ -414,14 +415,14 @@ static bool profilerGetPlugin(void* lib, struct ncclProfilerPlugin* plugin) {
   static ncclProfiler_t* (*const get[])(void*, void**) = {getNcclProfiler_v8, getNcclProfiler_v7, getNcclProfiler_v6,
                                                           getNcclProfiler_v5, getNcclProfiler_v4, getNcclProfiler_v3,
                                                           getNcclProfiler_v2, getNcclProfiler_v1};
-  static void (*const activate[])(void*) = {nullptr,
-                                            setNcclProfiler_v7,
-                                            setNcclProfiler_v6,
-                                            setNcclProfiler_v5,
-                                            setNcclProfiler_v4,
-                                            setNcclProfiler_v3,
-                                            setNcclProfiler_v2,
-                                            setNcclProfiler_v1};
+  static void (*const activate[])(void*, bool) = {nullptr,
+                                                  setNcclProfiler_v7,
+                                                  setNcclProfiler_v6,
+                                                  setNcclProfiler_v5,
+                                                  setNcclProfiler_v4,
+                                                  setNcclProfiler_v3,
+                                                  setNcclProfiler_v2,
+                                                  setNcclProfiler_v1};
   for (int i = 0; i < 8; i++) {
     ncclProfiler_t* api = get[i](lib, &plugin->target);
     if (api) {
@@ -540,10 +541,17 @@ static ncclResult_t ncclProfilerPluginLoad(void) {
     return ncclSuccess;
   }
 
-  ncclProfiler = &profilerPlugins[0].api;
   for (int i = 0; i < profilerPluginCount; i++) {
     profilerPlugins[i].maskPtr = profilerPluginCount == 1 ? &ncclProfilerEventMask : &profilerPlugins[i].mask;
+    if (!profilerPlugins[i].activate) continue;
+    bool sharedShim = false;
+    for (int j = 0; j < profilerPluginCount; j++) {
+      if (i != j && profilerPlugins[j].activate == profilerPlugins[i].activate) sharedShim = true;
+    }
+    profilerPlugins[i].tlsActivate = sharedShim;
+    profilerPlugins[i].activate(sharedShim ? nullptr : profilerPlugins[i].target, /*bindSingle=*/true);
   }
+  ncclProfiler = &profilerPlugins[0].api;
   profilerPluginRefCount++;
   profilerPluginStatus = profilerPluginLoadSuccess;
 
@@ -560,6 +568,7 @@ static ncclResult_t ncclProfilerPluginUnload(void) {
   if (profilerPluginRefCount == 0) return ncclSuccess;
   if (--profilerPluginRefCount == 0) {
     for (int i = 0; i < profilerPluginCount; i++) {
+      if (profilerPlugins[i].activate) profilerPlugins[i].activate(nullptr, /*bindSingle=*/true);
       INFO(NCCL_DESTROY, "PROFILER/Plugin: Closing profiler plugin %s", profilerPlugins[i].api.name);
       NCCLCHECK(ncclClosePluginLibHandle(profilerPlugins[i].lib, ncclPluginTypeProfiler));
     }
@@ -814,6 +823,16 @@ static bool profilerLive(const struct ncclProfilerEventRef* event) {
   return false;
 }
 
+static_assert(NCCL_PROFILER_TS_NONE == 0ULL, "zero-initialized tsCpu must equal NCCL_PROFILER_TS_NONE");
+
+static inline void profilerInitDescr(ncclProfilerEventDescr_t* descr, uint64_t type, int rank) {
+  descr->type = type;
+  descr->parentObj = nullptr;
+  descr->rank = rank;
+  descr->tsCpu = NCCL_PROFILER_TS_NONE;
+  descr->tsCpuUncertainty = 0;
+}
+
 static void profilerSetParents(ncclProfilerEventDescr_t* descr, const struct ncclProfilerEventRef* parent,
                                const struct ncclProfilerEventRef* parentGroup, int slot) {
   if (parent) descr->parentObj = parent->h[slot];
@@ -828,8 +847,8 @@ enum profilerTimestampKind {
   profilerTimestampGpu,
 };
 
-static void profilerStampDescr(ncclProfilerEventDescr_t* descr, uint32_t mode, profilerTimestampKind kind,
-                               uint64_t tsGpu) {
+static __attribute__((noinline)) void profilerStampDescr(ncclProfilerEventDescr_t* descr, uint32_t mode,
+                                                         profilerTimestampKind kind, uint64_t tsGpu) {
   descr->tsCpu = NCCL_PROFILER_TS_NONE;
   descr->tsCpuUncertainty = 0;
   if (kind == profilerTimestampHost) {
@@ -839,8 +858,8 @@ static void profilerStampDescr(ncclProfilerEventDescr_t* descr, uint32_t mode, p
   }
 }
 
-static void profilerStampArgs(ncclProfilerEventStateArgs_t* args, uint32_t mode, profilerTimestampKind kind,
-                              uint64_t tsGpu) {
+static __attribute__((noinline)) void profilerStampArgs(ncclProfilerEventStateArgs_t* args, uint32_t mode,
+                                                        profilerTimestampKind kind, uint64_t tsGpu) {
   args->tsCpu = NCCL_PROFILER_TS_NONE;
   args->tsCpuUncertainty = 0;
   if (kind == profilerTimestampHost) {
@@ -857,17 +876,12 @@ static void profilerStampArgs(ncclProfilerEventStateArgs_t* args, uint32_t mode,
 // ncclProfilerMultiContext. The process-wide mask is then only the union, so
 // each slot must be gated against its own mask, or the RAS override replacing
 // it, before remapping parent handles and delivering the event.
-static void profilerStartDispatch(void* ctx, struct ncclProfilerEventRef* out, ncclProfilerEventDescr_t* descr,
-                                  const struct ncclProfilerEventRef* parent,
-                                  const struct ncclProfilerEventRef* parentGroup, profilerTimestampKind timestampKind,
-                                  uint64_t tsGpu) {
+static __attribute__((noinline)) void profilerStartMulti(void* ctx, struct ncclProfilerEventRef* out,
+                                                         ncclProfilerEventDescr_t* descr,
+                                                         const struct ncclProfilerEventRef* parent,
+                                                         const struct ncclProfilerEventRef* parentGroup,
+                                                         profilerTimestampKind timestampKind, uint64_t tsGpu) {
   memset(out, 0, sizeof(*out));
-  if (COMPILER_EXPECT(profilerPluginCount <= 1, 1)) {
-    profilerStampDescr(descr, profilerTsModeGet(), timestampKind, tsGpu);
-    profilerSetParents(descr, parent, parentGroup, 0);
-    profilerActivate(&profilerPlugins[0])->startEvent(ctx, &out->h[0], descr);
-    return;
-  }
   if (ctx == NULL) return;
   struct ncclProfilerMultiContext* multi = (struct ncclProfilerMultiContext*)ctx;
   int gate = profilerEventGate(descr->type);
@@ -878,93 +892,135 @@ static void profilerStartDispatch(void* ctx, struct ncclProfilerEventRef* out, n
     int mask = ras ? rasMask : profilerPluginEffectiveMask(&profilerPlugins[slot]);
     if (!(mask & gate)) continue;
     ncclProfilerEventDescr_t slotDescr = *descr;
-    profilerStampDescr(&slotDescr, COMPILER_ATOMIC_LOAD(&profilerPlugins[slot].tsMode, std::memory_order_relaxed),
-                       timestampKind, tsGpu);
+    uint32_t mode = COMPILER_ATOMIC_LOAD(&profilerPlugins[slot].tsMode, std::memory_order_relaxed);
+    profilerStampDescr(&slotDescr, mode, timestampKind, tsGpu);
     profilerSetParents(&slotDescr, parent, parentGroup, slot);
     profilerActivate(&profilerPlugins[slot])->startEvent(multi->slots[slot].context, &out->h[slot], &slotDescr);
   }
 }
 
-static void profilerStart(void* ctx, struct ncclProfilerEventRef* out, ncclProfilerEventDescr_t* descr,
-                          const struct ncclProfilerEventRef* parent, const struct ncclProfilerEventRef* parentGroup) {
+static __attribute__((noinline)) void profilerStartDispatch(void* ctx, struct ncclProfilerEventRef* out,
+                                                            ncclProfilerEventDescr_t* descr,
+                                                            const struct ncclProfilerEventRef* parent,
+                                                            const struct ncclProfilerEventRef* parentGroup,
+                                                            profilerTimestampKind timestampKind, uint64_t tsGpu) {
+  if (COMPILER_EXPECT(profilerPluginCount > 1, 0)) {
+    profilerStartMulti(ctx, out, descr, parent, parentGroup, timestampKind, tsGpu);
+    return;
+  }
+  memset(out, 0, sizeof(*out));
+  uint32_t mode = profilerTsModeGet();
+  if (COMPILER_EXPECT(mode != 0 && timestampKind != profilerTimestampNone, 0)) {
+    profilerStampDescr(descr, mode, timestampKind, tsGpu);
+  }
+  profilerSetParents(descr, parent, parentGroup, 0);
+  profilerActivate(&profilerPlugins[0])->startEvent(ctx, &out->h[0], descr);
+}
+
+static inline void profilerStart(void* ctx, struct ncclProfilerEventRef* out, ncclProfilerEventDescr_t* descr,
+                                 const struct ncclProfilerEventRef* parent,
+                                 const struct ncclProfilerEventRef* parentGroup) {
   profilerStartDispatch(ctx, out, descr, parent, parentGroup, profilerTimestampHost, 0);
 }
 
-static void profilerStartNone(void* ctx, struct ncclProfilerEventRef* out, ncclProfilerEventDescr_t* descr,
-                              const struct ncclProfilerEventRef* parent,
-                              const struct ncclProfilerEventRef* parentGroup) {
+static inline void profilerStartNone(void* ctx, struct ncclProfilerEventRef* out, ncclProfilerEventDescr_t* descr,
+                                     const struct ncclProfilerEventRef* parent,
+                                     const struct ncclProfilerEventRef* parentGroup) {
   profilerStartDispatch(ctx, out, descr, parent, parentGroup, profilerTimestampNone, 0);
 }
 
-static void profilerStartGpu(void* ctx, struct ncclProfilerEventRef* out, ncclProfilerEventDescr_t* descr,
-                             const struct ncclProfilerEventRef* parent, const struct ncclProfilerEventRef* parentGroup,
-                             uint64_t tsGpu) {
+static inline void profilerStartGpu(void* ctx, struct ncclProfilerEventRef* out, ncclProfilerEventDescr_t* descr,
+                                    const struct ncclProfilerEventRef* parent,
+                                    const struct ncclProfilerEventRef* parentGroup, uint64_t tsGpu) {
   profilerStartDispatch(ctx, out, descr, parent, parentGroup, profilerTimestampGpu, tsGpu);
 }
 
-static void profilerStopDispatch(struct ncclProfilerEventRef* event, profilerTimestampKind timestampKind,
-                                 uint64_t tsGpu) {
-  if (COMPILER_EXPECT(profilerPluginCount <= 1, 1)) {
-    if (event->h[0]) {
+static __attribute__((noinline)) void profilerStopSlow(struct ncclProfilerEventRef* event,
+                                                       profilerTimestampKind timestampKind, uint64_t tsGpu) {
+  int count = profilerPluginCount;
+  for (int slot = 0; slot < count; slot++) {
+    void* h = event->h[slot];
+    if (!h) continue;
+    event->h[slot] = nullptr;
+    uint32_t mode = count <= 1 ? profilerTsModeGet() :
+                      COMPILER_ATOMIC_LOAD(&profilerPlugins[slot].tsMode, std::memory_order_relaxed);
+    if (COMPILER_EXPECT(mode == 0 || timestampKind == profilerTimestampNone, 1)) {
+      profilerActivate(&profilerPlugins[slot])->stopEvent(h, nullptr);
+    } else {
       ncclProfilerEventDescr_t descr = {};
-      profilerStampDescr(&descr, profilerTsModeGet(), timestampKind, tsGpu);
-      profilerActivate(&profilerPlugins[0])->stopEvent(event->h[0], &descr);
-    }
-  } else {
-    for (int slot = 0; slot < profilerPluginCount; slot++) {
-      if (event->h[slot]) {
-        ncclProfilerEventDescr_t descr = {};
-        profilerStampDescr(&descr, COMPILER_ATOMIC_LOAD(&profilerPlugins[slot].tsMode, std::memory_order_relaxed),
-                           timestampKind, tsGpu);
-        profilerActivate(&profilerPlugins[slot])->stopEvent(event->h[slot], &descr);
-      }
+      profilerStampDescr(&descr, mode, timestampKind, tsGpu);
+      profilerActivate(&profilerPlugins[slot])->stopEvent(h, &descr);
     }
   }
-  memset(event, 0, sizeof(*event));
 }
 
-static void profilerStop(struct ncclProfilerEventRef* event) {
+static __attribute__((noinline)) void profilerStopDispatch(struct ncclProfilerEventRef* event,
+                                                           profilerTimestampKind timestampKind, uint64_t tsGpu) {
+  if (COMPILER_EXPECT(profilerPluginCount > 1, 0)) {
+    profilerStopSlow(event, timestampKind, tsGpu);
+    return;
+  }
+  void* h = event->h[0];
+  if (!h) return;
+  if (COMPILER_EXPECT(profilerTsModeGet() != 0 && timestampKind != profilerTimestampNone, 0)) {
+    profilerStopSlow(event, timestampKind, tsGpu);
+    return;
+  }
+  memset(event, 0, sizeof(*event));
+  // profiler_v8.h allows eDescr == NULL when no timestamp is available; v1-v7 shims ignore it.
+  profilerActivate(&profilerPlugins[0])->stopEvent(h, nullptr);
+}
+
+static inline void profilerStop(struct ncclProfilerEventRef* event) {
   profilerStopDispatch(event, profilerTimestampHost, 0);
 }
 
-static void profilerStopNone(struct ncclProfilerEventRef* event) {
+static inline void profilerStopNone(struct ncclProfilerEventRef* event) {
   profilerStopDispatch(event, profilerTimestampNone, 0);
 }
 
-static void profilerStopGpu(struct ncclProfilerEventRef* event, uint64_t tsGpu) {
+static inline void profilerStopGpu(struct ncclProfilerEventRef* event, uint64_t tsGpu) {
   profilerStopDispatch(event, profilerTimestampGpu, tsGpu);
 }
 
-static void profilerRecordDispatch(struct ncclProfilerEventRef* event, ncclProfilerEventState_t eState,
-                                   ncclProfilerEventStateArgs_t* args, profilerTimestampKind timestampKind,
-                                   uint64_t tsGpu) {
-  if (!profilerLive(event)) return;
-  if (COMPILER_EXPECT(profilerPluginCount <= 1, 1)) {
-    profilerStampArgs(args, profilerTsModeGet(), timestampKind, tsGpu);
-    profilerActivate(&profilerPlugins[0])->recordEventState(event->h[0], eState, args);
-    return;
-  }
+static __attribute__((noinline)) void profilerRecordMulti(struct ncclProfilerEventRef* event,
+                                                          ncclProfilerEventState_t eState,
+                                                          ncclProfilerEventStateArgs_t* args,
+                                                          profilerTimestampKind timestampKind, uint64_t tsGpu) {
   for (int slot = 0; slot < profilerPluginCount; slot++) {
     if (event->h[slot]) {
       ncclProfilerEventStateArgs_t slotArgs = *args;
-      profilerStampArgs(&slotArgs, COMPILER_ATOMIC_LOAD(&profilerPlugins[slot].tsMode, std::memory_order_relaxed),
-                        timestampKind, tsGpu);
+      uint32_t mode = COMPILER_ATOMIC_LOAD(&profilerPlugins[slot].tsMode, std::memory_order_relaxed);
+      profilerStampArgs(&slotArgs, mode, timestampKind, tsGpu);
       profilerActivate(&profilerPlugins[slot])->recordEventState(event->h[slot], eState, &slotArgs);
     }
   }
 }
 
-static void profilerRecord(struct ncclProfilerEventRef* event, ncclProfilerEventState_t eState,
-                           ncclProfilerEventStateArgs_t* args) {
-  ncclProfilerEventStateArgs_t local = {};
-  if (args == nullptr) args = &local;
+static __attribute__((noinline)) void profilerRecordDispatch(struct ncclProfilerEventRef* event,
+                                                             ncclProfilerEventState_t eState,
+                                                             ncclProfilerEventStateArgs_t* args,
+                                                             profilerTimestampKind timestampKind, uint64_t tsGpu) {
+  if (COMPILER_EXPECT(profilerPluginCount > 1, 0)) {
+    profilerRecordMulti(event, eState, args, timestampKind, tsGpu);
+    return;
+  }
+  void* h = event->h[0];
+  if (!h) return;
+  uint32_t mode = profilerTsModeGet();
+  if (COMPILER_EXPECT(mode != 0 && timestampKind != profilerTimestampNone, 0)) {
+    profilerStampArgs(args, mode, timestampKind, tsGpu);
+  }
+  profilerActivate(&profilerPlugins[0])->recordEventState(h, eState, args);
+}
+
+static inline void profilerRecord(struct ncclProfilerEventRef* event, ncclProfilerEventState_t eState,
+                                  ncclProfilerEventStateArgs_t* args) {
   profilerRecordDispatch(event, eState, args, profilerTimestampHost, 0);
 }
 
-static void profilerRecordGpu(struct ncclProfilerEventRef* event, ncclProfilerEventState_t eState,
-                              ncclProfilerEventStateArgs_t* args, uint64_t tsGpu) {
-  ncclProfilerEventStateArgs_t local = {};
-  if (args == nullptr) args = &local;
+static inline void profilerRecordGpu(struct ncclProfilerEventRef* event, ncclProfilerEventState_t eState,
+                                     ncclProfilerEventStateArgs_t* args, uint64_t tsGpu) {
   profilerRecordDispatch(event, eState, args, profilerTimestampGpu, tsGpu);
 }
 
@@ -1177,17 +1233,16 @@ ncclResult_t ncclProfilerStartGroupApiEvent(struct ncclInfo* info, bool isGraphC
   ncclProfilerApiState.eActivationMask = profilerRefreshEventMask();
 
   // Only count outermost groups when emitting group API events
-  if (ncclProfilerApiState.eActivationMask & profilerEventGate(ncclProfileGroupApi)) {
-    ncclProfilerEventDescr_t eDescr = {0};
-    eDescr.type = ncclProfileGroupApi;
-    eDescr.rank = info->comm->rank;
+  if ((ncclProfilerApiState.eActivationMask & profilerEventGate(ncclProfileGroupApi)) &&
+      ncclProfilerApiState.profilerGroupDepth == 0) {
+    ncclProfilerEventDescr_t eDescr;
+    profilerInitDescr(&eDescr, ncclProfileGroupApi, info->comm->rank);
+    eDescr.groupApi = {};
     eDescr.groupApi.graphCaptured = isGraphCaptured;
-    if (ncclProfilerApiState.profilerGroupDepth == 0) {
-      eDescr.groupApi.groupDepth = ncclGroupDepth;
-      profilerStart(info->comm->profilerContext, &ncclProfilerApiState.groupApiEventHandle, &eDescr, nullptr, nullptr);
-      ncclProfilerApiState.profilerGroupDepth = ncclGroupDepth;
-      ncclProfilerApiState.state = ncclProfilerGroupApiStartStateStarted;
-    }
+    eDescr.groupApi.groupDepth = ncclGroupDepth;
+    profilerStart(info->comm->profilerContext, &ncclProfilerApiState.groupApiEventHandle, &eDescr, nullptr, nullptr);
+    ncclProfilerApiState.profilerGroupDepth = ncclGroupDepth;
+    ncclProfilerApiState.state = ncclProfilerGroupApiStartStateStarted;
   }
   return ncclSuccess;
 }
@@ -1209,7 +1264,10 @@ ncclResult_t ncclProfilerRecordGroupApiEventState(ncclProfilerEventState_t eStat
     ncclProfilerApiState.state = ncclProfilerGroupApiStartStateReset;
     shouldRecord = true;
   }
-  if (shouldRecord) profilerRecord(&ncclProfilerApiState.groupApiEventHandle, eState, NULL);
+  if (shouldRecord) {
+    ncclProfilerEventStateArgs_t a = {};
+    profilerRecord(&ncclProfilerApiState.groupApiEventHandle, eState, &a);
+  }
   return ncclSuccess;
 }
 
@@ -1217,9 +1275,9 @@ ncclResult_t ncclProfilerStartP2pApiEvent(struct ncclInfo* info, bool isGraphCap
   if (COMPILER_EXPECT(ncclProfiler == NULL, 1)) return ncclSuccess;
   ncclProfilerApiState.eActivationMask = profilerRefreshEventMask();
   if (ncclProfilerApiState.eActivationMask & profilerEventGate(ncclProfileP2pApi)) {
-    ncclProfilerEventDescr_t eDescr = {0};
-    eDescr.type = ncclProfileP2pApi;
-    eDescr.rank = info->comm->rank;
+    ncclProfilerEventDescr_t eDescr;
+    profilerInitDescr(&eDescr, ncclProfileP2pApi, info->comm->rank);
+    eDescr.p2pApi = {};
     eDescr.p2pApi.func = ncclFuncToString(info->coll);
     eDescr.p2pApi.count = info->count;
     eDescr.p2pApi.datatype = ncclDatatypeToString(info->datatype);
@@ -1244,18 +1302,18 @@ ncclResult_t ncclProfilerStartCollApiEvent(struct ncclInfo* info, bool isGraphCa
     ncclProfilerApiState.eActivationMask = COMPILER_ATOMIC_LOAD(&ncclProfilerEventMask, std::memory_order_relaxed);
     return ncclSuccess;
   }
-  ncclProfilerEventDescr_t eDescr = {0};
-  eDescr.type = ncclProfileCollApi;
-  eDescr.rank = info->comm->rank;
-  eDescr.collApi.func = ncclFuncToString(info->coll);
-  eDescr.collApi.count = info->count;
-  eDescr.collApi.datatype = ncclDatatypeToString(info->datatype);
-  eDescr.collApi.stream = (void*)info->stream;
-  eDescr.collApi.root = info->root;
-  eDescr.collApi.graphCaptured = isGraphCaptured;
-  eDescr.collApi.userTag = info->collConfig.userProfilerTag;
   ncclProfilerApiState.eActivationMask = profilerRefreshEventMask();
   if (ncclProfilerApiState.eActivationMask & profilerEventGate(ncclProfileCollApi)) {
+    ncclProfilerEventDescr_t eDescr;
+    profilerInitDescr(&eDescr, ncclProfileCollApi, info->comm->rank);
+    eDescr.collApi = {};
+    eDescr.collApi.func = ncclFuncToString(info->coll);
+    eDescr.collApi.count = info->count;
+    eDescr.collApi.datatype = ncclDatatypeToString(info->datatype);
+    eDescr.collApi.stream = (void*)info->stream;
+    eDescr.collApi.root = info->root;
+    eDescr.collApi.graphCaptured = isGraphCaptured;
+    eDescr.collApi.userTag = info->collConfig.userProfilerTag;
     profilerStart(info->comm->profilerContext, &ncclProfilerApiState.collApiEventHandle, &eDescr,
                   &ncclProfilerApiState.groupApiEventHandle, nullptr);
   }
@@ -1270,7 +1328,6 @@ ncclResult_t ncclProfilerStopCollApiEvent() {
 
 ncclResult_t ncclProfilerStartKernelLaunchEvent(struct ncclKernelPlan* plan, cudaStream_t stream) {
   if (COMPILER_EXPECT(ncclProfiler == NULL, 1)) return ncclSuccess;
-  ncclProfilerEventDescr_t eDescr = {0};
   const struct ncclProfilerEventRef* groupParent = nullptr;
   struct ncclTaskColl* ct = ncclIntruQueueHead(&plan->collTaskQueue);
   struct ncclTaskP2p* pt = ncclIntruQueueHead(&plan->p2pTaskQueue);
@@ -1294,8 +1351,9 @@ ncclResult_t ncclProfilerStartKernelLaunchEvent(struct ncclKernelPlan* plan, cud
 
 startKernelLaunchEvent:
   if (eActivationMask_ & ncclProfileKernelLaunch) {
-    eDescr.type = ncclProfileKernelLaunch;
-    eDescr.rank = plan->comm->rank;
+    ncclProfilerEventDescr_t eDescr;
+    profilerInitDescr(&eDescr, ncclProfileKernelLaunch, plan->comm->rank);
+    eDescr.kernelLaunch = {};
     eDescr.kernelLaunch.stream = (void*)stream;
     profilerStart(plan->comm->profilerContext, &plan->kernelLaunchEventHandle, &eDescr, groupParent, nullptr);
   }
@@ -1331,8 +1389,8 @@ ncclResult_t ncclProfilerStartGroupEvent(struct ncclKernelPlan* plan) {
 
 startGroup:
   if (eActivationMask_ & profilerEventGate(ncclProfileGroup)) {
-    ncclProfilerEventDescr_t eDescr = {0};
-    eDescr.type = ncclProfileGroup;
+    ncclProfilerEventDescr_t eDescr;
+    profilerInitDescr(&eDescr, ncclProfileGroup, 0);
     profilerStart(plan->comm->profilerContext, &plan->groupEventHandle, &eDescr, nullptr, nullptr);
   }
   TIME_STOP_EVENT(groupStart);
@@ -1363,9 +1421,9 @@ ncclResult_t ncclProfilerStartTaskEvents(struct ncclKernelPlan* plan) {
   while (ct) {
     int enable = ct->eActivationMask & profilerEventGate(ncclProfileColl);
     if (enable) {
-      ncclProfilerEventDescr_t eDescr = {0};
-      eDescr.type = ncclProfileColl;
-      eDescr.rank = plan->comm->rank;
+      ncclProfilerEventDescr_t eDescr;
+      profilerInitDescr(&eDescr, ncclProfileColl, plan->comm->rank);
+      eDescr.coll = {};
       eDescr.coll.seqNumber = plan->comm->seqNumber[ct->func];
       eDescr.coll.func = ncclFuncToString(ct->func);
       eDescr.coll.sendBuff = ct->sendbuff;
@@ -1406,9 +1464,9 @@ ncclResult_t ncclProfilerStartTaskEvents(struct ncclKernelPlan* plan) {
     uint8_t profNChannels = pt->nChannels;
     if (pt->eActivationMask & ncclProfileKernelCh) profNChannels = (uint8_t)countOneBits(pt->channelMask);
     if (enable) {
-      ncclProfilerEventDescr_t eDescr = {0};
-      eDescr.type = ncclProfileP2p;
-      eDescr.rank = plan->comm->rank;
+      ncclProfilerEventDescr_t eDescr;
+      profilerInitDescr(&eDescr, ncclProfileP2p, plan->comm->rank);
+      eDescr.p2p = {};
       eDescr.p2p.func = ncclFuncToString(pt->func);
       eDescr.p2p.buff = pt->buff;
       eDescr.p2p.count = pt->count;
@@ -1442,7 +1500,11 @@ ncclResult_t ncclProfilerStopTaskEvents(struct ncclKernelPlan* plan) {
   return ncclSuccess;
 }
 
-// Bellow we set the proxy descriptor step number to DIVUP(step, args->sliceSteps).
+static inline int profilerStepDivup(int stepId, int sliceSteps) {
+  return COMPILER_EXPECT(sliceSteps == 1, 1) ? stepId : DIVUP(stepId, sliceSteps);
+}
+
+// Below we set the proxy descriptor step number to DIVUP(step, args->sliceSteps).
 // The reason is that for some ncclOp (e.g. AllReduce) one network transfer is
 // made of sliceSteps steps rather than one step. In the profiler we are still
 // interested in whole network transfers though, so we account for this when
@@ -1452,13 +1514,13 @@ ncclResult_t ncclProfilerStartProxyOpEvent(int s, struct ncclProxyArgs* args) {
   TIME_START_EVENT(proxyOpStart);
   struct ncclProxySubArgs* sub = &args->subs[s];
   if (sub->eActivationMask & profilerEventGate(ncclProfileProxyOp)) {
-    ncclProfilerEventDescr_t eDescr = {0};
-    eDescr.type = ncclProfileProxyOp;
-    eDescr.rank = sub->rank;
+    ncclProfilerEventDescr_t eDescr;
+    profilerInitDescr(&eDescr, ncclProfileProxyOp, sub->rank);
+    eDescr.proxyOp = {};
     eDescr.proxyOp.pid = sub->pid;
     eDescr.proxyOp.channelId = sub->channelId;
     eDescr.proxyOp.peer = sub->peer;
-    eDescr.proxyOp.nSteps = DIVUP(sub->nsteps, args->sliceSteps);
+    eDescr.proxyOp.nSteps = profilerStepDivup(sub->nsteps, args->sliceSteps);
     eDescr.proxyOp.chunkSize = args->chunkSize * args->sliceSteps;
     eDescr.proxyOp.isSend = args->progress == ncclTransports[TRANSPORT_NET]->send.proxyProgress ? 1 : 0;
     profilerStart(sub->profilerContext, &sub->opEventHandle, &eDescr, &sub->taskEventHandle, nullptr);
@@ -1475,49 +1537,47 @@ ncclResult_t ncclProfilerStopProxyOpEvent(int s, struct ncclProxyArgs* args) {
   return ncclSuccess;
 }
 
-ncclResult_t ncclProfilerStartSendProxyStepEvent(int s, struct ncclProxyArgs* args, int stepId) {
+static __attribute__((noinline)) ncclResult_t profilerStartProxyStepEvent(int s, struct ncclProxyArgs* args,
+                                                                          int stepId) {
   if (COMPILER_EXPECT(ncclProfiler == NULL, 1)) return ncclSuccess;
   TIME_START_EVENT(proxyStepStart);
   struct ncclProxySubArgs* sub = &args->subs[s];
-  int step_ = DIVUP(stepId, args->sliceSteps);
-  sub->pHandles[step_ % NCCL_STEPS].stepEventHandle = {};
-  if (sub->eActivationMask & profilerEventGate(ncclProfileProxyStep)) {
-    ncclProfilerEventDescr_t eDescr = {0};
-    eDescr.type = ncclProfileProxyStep;
-    eDescr.rank = sub->rank;
-    eDescr.proxyStep.step = step_;
-    profilerStart(sub->profilerContext, &sub->pHandles[step_ % NCCL_STEPS].stepEventHandle, &eDescr,
-                  &sub->opEventHandle, nullptr);
+  if (sub->eActivationMask & (ncclProfileProxyStep | ncclProfileNetPlugin)) {
+    int step_ = profilerStepDivup(stepId, args->sliceSteps);
+    struct ncclProxyEventHandle* pHandle = &sub->pHandles[step_ % NCCL_STEPS];
+    if (sub->eActivationMask & ncclProfileProxyStep) {
+      ncclProfilerEventDescr_t eDescr;
+      profilerInitDescr(&eDescr, ncclProfileProxyStep, sub->rank);
+      eDescr.proxyStep = {};
+      eDescr.proxyStep.step = step_;
+      profilerStart(sub->profilerContext, &pHandle->stepEventHandle, &eDescr, &sub->opEventHandle, nullptr);
+    } else {
+      pHandle->stepEventHandle = {};
+    }
+    if (sub->eActivationMask & ncclProfileNetPlugin) {
+      pHandle->subArgPtr = sub;
+    }
   }
-  sub->pHandles[step_ % NCCL_STEPS].subArgPtr = sub;
   TIME_STOP_EVENT(proxyStepStart);
   return ncclSuccess;
 }
 
+ncclResult_t ncclProfilerStartSendProxyStepEvent(int s, struct ncclProxyArgs* args, int stepId) {
+  return profilerStartProxyStepEvent(s, args, stepId);
+}
+
 ncclResult_t ncclProfilerStartRecvProxyStepEvent(int s, struct ncclProxyArgs* args, int stepId) {
-  if (COMPILER_EXPECT(ncclProfiler == NULL, 1)) return ncclSuccess;
-  TIME_START_EVENT(proxyStepStart);
-  struct ncclProxySubArgs* sub = &args->subs[s];
-  int step_ = DIVUP(stepId, args->sliceSteps);
-  sub->pHandles[step_ % NCCL_STEPS].stepEventHandle = {};
-  if (sub->eActivationMask & profilerEventGate(ncclProfileProxyStep)) {
-    ncclProfilerEventDescr_t eDescr = {0};
-    eDescr.type = ncclProfileProxyStep;
-    eDescr.rank = sub->rank;
-    eDescr.proxyStep.step = step_;
-    profilerStart(sub->profilerContext, &sub->pHandles[step_ % NCCL_STEPS].stepEventHandle, &eDescr,
-                  &sub->opEventHandle, nullptr);
-  }
-  sub->pHandles[step_ % NCCL_STEPS].subArgPtr = sub;
-  TIME_STOP_EVENT(proxyStepStart);
-  return ncclSuccess;
+  return profilerStartProxyStepEvent(s, args, stepId);
 }
 
 ncclResult_t ncclProfilerStopProxyStepEvent(int s, struct ncclProxyArgs* args, int stepId) {
   if (COMPILER_EXPECT(ncclProfiler == NULL, 1)) return ncclSuccess;
   TIME_START_EVENT(proxyStepStop);
-  int step_ = DIVUP(stepId, args->sliceSteps);
-  profilerStop(&args->subs[s].pHandles[step_ % NCCL_STEPS].stepEventHandle);
+  struct ncclProxySubArgs* sub = &args->subs[s];
+  if (sub->eActivationMask & ncclProfileProxyStep) {
+    int step_ = profilerStepDivup(stepId, args->sliceSteps);
+    profilerStop(&sub->pHandles[step_ % NCCL_STEPS].stepEventHandle);
+  }
   TIME_STOP_EVENT(proxyStepStop);
   return ncclSuccess;
 }
@@ -1527,8 +1587,8 @@ ncclResult_t ncclProfilerStartProxyCtrlEvent(void* profilerContext, struct ncclP
   TIME_START_EVENT(proxyCtrlStart);
   memset(eHandle, 0, sizeof(*eHandle));
   if (profilerRefreshEventMask() & ncclProfileProxyCtrl) {
-    ncclProfilerEventDescr_t eDescr = {0};
-    eDescr.type = ncclProfileProxyCtrl;
+    ncclProfilerEventDescr_t eDescr;
+    profilerInitDescr(&eDescr, ncclProfileProxyCtrl, 0);
     profilerStart(profilerContext, eHandle, &eDescr, nullptr, nullptr);
   }
   TIME_STOP_EVENT(proxyCtrlStart);
@@ -1545,8 +1605,9 @@ ncclResult_t ncclProfilerStopProxyCtrlEvent(struct ncclProfilerEventRef* eHandle
 
 ncclResult_t ncclProfilerStartKernelChEvent(struct ncclProfilerWorkOp* op, uint64_t start) {
   if (COMPILER_EXPECT(ncclProfiler != NULL, 0) && (op->eActivationMask & ncclProfileKernelCh)) {
-    ncclProfilerEventDescr_t eDescr = {};
-    eDescr.type = ncclProfileKernelCh;
+    ncclProfilerEventDescr_t eDescr;
+    profilerInitDescr(&eDescr, ncclProfileKernelCh, 0);
+    eDescr.kernelCh = {};
     eDescr.kernelCh.channelId = op->channelId;
     eDescr.kernelCh.pTimer = start;
     profilerStartGpu(op->profilerContext, &op->kernelEventHandle, &eDescr, &op->taskEventHandle, nullptr, start);
@@ -1578,10 +1639,13 @@ ncclResult_t ncclProfilerRecordProxyStepEventState(int s, struct ncclProxyArgs* 
                                                    ncclProfilerEventState_t eState) {
   if (COMPILER_EXPECT(ncclProfiler == NULL, 1)) return ncclSuccess;
   TIME_START_EVENT(proxyStepRecord);
-  int step_ = DIVUP(stepId, args->sliceSteps);
-  ncclProfilerEventStateArgs_t a = {};
-  a.proxyStep.transSize = args->subs[s].transSize;
-  profilerRecord(&args->subs[s].pHandles[step_ % NCCL_STEPS].stepEventHandle, eState, &a);
+  struct ncclProxySubArgs* sub = &args->subs[s];
+  if (sub->eActivationMask & ncclProfileProxyStep) {
+    int step_ = profilerStepDivup(stepId, args->sliceSteps);
+    ncclProfilerEventStateArgs_t a = {};
+    a.proxyStep.transSize = sub->transSize;
+    profilerRecord(&sub->pHandles[step_ % NCCL_STEPS].stepEventHandle, eState, &a);
+  }
   TIME_STOP_EVENT(proxyStepRecord);
   return ncclSuccess;
 }
@@ -2104,9 +2168,12 @@ ncclResult_t ncclProfilerPostPlanWork(struct ncclComm* comm, struct ncclKernelPl
       struct ncclTaskP2p* t1 = (pid != 0 && p2pt->next && p2pt->next->p2pPairId == pid) ? p2pt->next : nullptr;
       uint64_t m0 = (t0->eActivationMask & ncclProfileKernelCh) ? t0->channelMask : 0;
       uint64_t m1 = (t1 && (t1->eActivationMask & ncclProfileKernelCh)) ? t1->channelMask : 0;
-      for (int c = 0; c < MAXCHANNELS; c++) {
+      static_assert(MAXCHANNELS == 64, "bit-scan channel loop assumes MAXCHANNELS == 64");
+      // Instead of checking all 64 channels, use ctzll to iterate only over set bits in (m0 | m1)
+      // (0 iterations when KernelCh is off). Reminder: m &= m - 1 clears the lowest set bit in m.
+      for (uint64_t m = m0 | m1; m; m &= m - 1) {
+        int c = __builtin_ctzll(m);
         uint64_t bit = 1ull << c;
-        if (!((m0 | m1) & bit)) continue;
         uint64_t wc = ++comm->profiler.workCounter[c];
         if (m0 & bit) profilerEnqueueOp(thr, comm, c, wc, t0->eActivationMask, t0->eventHandle, /*sym=*/false);
         if (m1 & bit) profilerEnqueueOp(thr, comm, c, wc, t1->eActivationMask, t1->eventHandle, /*sym=*/false);
@@ -2137,11 +2204,11 @@ ncclResult_t ncclProfilerCallback(void** eHandle, int type, void* pHandle, int64
   if (COMPILER_EXPECT(ncclProfiler == NULL, 1)) return ncclSuccess;
   if (type == ncclProfilerNetEventStart) {
     struct ncclProxyEventHandle* proxyEvent = (struct ncclProxyEventHandle*)pHandle;
-    struct ncclProxySubArgs* sub = proxyEvent->subArgPtr;
-    if (sub->eActivationMask & ncclProfileNetPlugin) {
-      ncclProfilerEventDescr_t eDescr = {0};
-      eDescr.type = ncclProfileNetPlugin;
-      eDescr.rank = sub->rank;
+    struct ncclProxySubArgs* sub = proxyEvent ? proxyEvent->subArgPtr : nullptr;
+    if (sub && (sub->eActivationMask & ncclProfileNetPlugin)) {
+      ncclProfilerEventDescr_t eDescr;
+      profilerInitDescr(&eDescr, ncclProfileNetPlugin, sub->rank);
+      eDescr.netPlugin = {};
       eDescr.netPlugin.id = pluginId;
       eDescr.netPlugin.data = extData;
       // NetPlugin parents remain ProxyStep handles; an unavailable parent is NULL.

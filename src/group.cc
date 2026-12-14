@@ -309,7 +309,6 @@ static ncclResult_t ncclMgmtTaskJobFunc(struct ncclAsyncJob* job_) {
   struct ncclAsyncJob* task = nullptr;
   ncclResult_t ret = ncclSuccess;
 
-  CUDACHECK(cudaSetDevice(comm->cudaDev));
   if (!job_->isThreadMain && ncclOsCpuCount(comm->cpuAffinity)) ncclOsSetAffinity(comm->cpuAffinity);
   if (comm->destroyFlag) {
     task = ncclIntruQueueDequeue(&job->comm->mgmtTaskQueue);

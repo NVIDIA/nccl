@@ -9,8 +9,8 @@
 #include "kernel.cuh"
 #include "genk.cuh"
 
-template <ncclFlowProtocol Protocol, bool EnableProfiler, typename FlowOps = ncclGenkFlowOps>
-__device__ __forceinline__ void ncclGenkRun_Broadcast_Ring_Flow(ncclGenkDevWorkArgs const* args) {
+template <unsigned GinMask, ncclFlowProtocol Protocol, bool EnableProfiler, typename FlowOps = ncclGenkFlowOps>
+__device__ __forceinline__ void ncclGenkRun_Broadcast_Ring_Body(ncclGenkDevWorkArgs const* args) {
   using ProtocolTraits = ncclGenkProtocolTraits<Protocol>;
   ncclGenkArgsHandler handler{args};
   ncclDevComm const& comm = handler.comm;
@@ -28,16 +28,9 @@ __device__ __forceinline__ void ncclGenkRun_Broadcast_Ring_Flow(ncclGenkDevWorkA
   constexpr int signalWarpsPerPart = ncclFlowGetSignalWarpsPerPart(Protocol);
   int const nWorkerWarps = blockDim.x / WARP_SIZE - signalWarpsPerPart;
   __shared__ ncclFlowShmem flowShmem;
-#if !defined(NCCL_OS_WINDOWS)
-  ncclFlowConfig<ncclGenkGinBackendMask> const flowConfig =
-    ncclGenkRingGinConfig<Protocol, ncclGenkGinBackendMask>(args->kcomm, channelId);
-  ncclFlowProcessor<ncclGenkGinBackendMask, nSlicesPerChunk, maxPeers, Protocol, FlowOps> flow(
+  auto const flowConfig = ncclGenkRingConfig<Protocol>(args->kcomm, channelId, ncclGenkGinMaskTag<GinMask>{});
+  ncclFlowProcessor<GinMask, nSlicesPerChunk, maxPeers, Protocol, FlowOps> flow(
     FlowOps{}, comm, flowConfig, sendPeers, nPeers, recvPeers, nPeers, channelId, nWorkerWarps, flowShmem);
-#else
-  ncclFlowConfig<0> const flowConfig = ncclGenkRingLsaConfig<Protocol>(args->kcomm);
-  ncclFlowProcessor<0, nSlicesPerChunk, maxPeers, Protocol, FlowOps> flow(
-    FlowOps{}, comm, flowConfig, sendPeers, nPeers, recvPeers, nPeers, channelId, nWorkerWarps, flowShmem);
-#endif
   int const minChunkElts = args->minChunkPayloadBytes;
   constexpr int maxChunkElts = ProtocolTraits::RingChunkPayloadBytes;
   using DirectSend = typename ProtocolTraits::DirectSend;
@@ -98,6 +91,11 @@ __device__ __forceinline__ void ncclGenkRun_Broadcast_Ring_Flow(ncclGenkDevWorkA
   });
 
   flow.close();
+}
+
+template <ncclFlowProtocol Protocol, bool EnableProfiler, typename FlowOps = ncclGenkFlowOps>
+__device__ __forceinline__ void ncclGenkRun_Broadcast_Ring_Flow(ncclGenkDevWorkArgs const* args) {
+  NCCL_GENK_RUN_BODY(ncclGenkRun_Broadcast_Ring_Body, args, Protocol, EnableProfiler, FlowOps);
 }
 
 template <bool EnableProfiler>

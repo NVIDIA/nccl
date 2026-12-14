@@ -132,6 +132,16 @@ def profile_fname(fname):
   return fname[:-len('.cu')] + '_profile.cu'
 
 
+def lsa_fname(fname):
+  assert fname.endswith('.cu')
+  return fname[:-len('.cu')] + '_lsa.cu'
+
+
+# Each kernel is also instantiated without the GIN path, for communicators whose ranks all reach each other with
+# load/store. Windows builds have no GIN path, so there the default instantiation already is that one.
+LSA_VARIANTS = os.name != "nt"
+
+
 def kernel_cname(k):
   if k.coll in reductions:
     return paste("_", "ncclGenkDevKernel", k.coll, k.algo, k.red, k.ty)
@@ -141,7 +151,12 @@ def kernel_cname(k):
 def prototype(k):
   cudart, _ = required_cuda(k)
   out = []
-  for cname in (kernel_cname(k), kernel_cname(k) + "_profile")[:1 + build_profile]:
+  cnames = [kernel_cname(k)]
+  if build_profile:
+    cnames.append(kernel_cname(k) + "_profile")
+  if LSA_VARIANTS:
+    cnames.append(kernel_cname(k) + "_lsa")
+  for cname in cnames:
     form = (
       "#if CUDART_VERSION >= {cudart}\n"
       "  __global__ void {cname}(ncclGenkDevWorkArgs4K const);\n"
@@ -157,10 +172,10 @@ def kernel(**kw):
   return Rec(arch=900, **kw)
 
 
-def instantiate(k, profile):
+def instantiate(k, profile, lsa=False):
   cudart, arch = required_cuda(k)
   id = k.coll + '_' + k.algo
-  cname = kernel_cname(k) + ('_profile' if profile else '')
+  cname = kernel_cname(k) + ('_profile' if profile else '') + ('_lsa' if lsa else '')
   prof = 'true' if profile else 'false'
   if k.coll in reductions:
     targs = '<{prof}, {red}, {ty}>'.format(prof=prof, red=red_to_Func[k.red], ty=ty_to_cxxtype[k.ty])
@@ -235,6 +250,17 @@ def generate(gensrc):
         emitln(f, '#include "general/{fbase}.cuh"'.format(fbase=fbase))
         for k in ks:
           emitln(f, instantiate(k, profile=True))
+    if ks and LSA_VARIANTS:
+      lfname = lsa_fname(fname)
+      files_to_print += lfname + ";"
+      with open(os.path.join(gensrc, lfname), "w") as f:
+        # Selects the body without the GIN path in general/genk.cuh for this translation unit.
+        emitln(f, '#define NCCL_GENK_KERNEL_LSA 1')
+        emitln(f, '#include "sym_kernels.h"')
+        emitln(f, '#include "general/kernel.cuh"')
+        emitln(f, '#include "general/{fbase}.cuh"'.format(fbase=fbase))
+        for k in ks:
+          emitln(f, instantiate(k, profile=False, lsa=True))
 
   with open(os.path.join(gensrc, "gen_kernels_host.cc"), "w") as f:
     emitln(f, '#include "sym_kernels.h"')
@@ -256,6 +282,12 @@ def generate(gensrc):
     emitln(f, 'void* ncclGenkKernelListProfile[] = {')
     for k in kernels:
       emitln(f, '(void*){cname}_profile,'.format(cname=kernel_cname(k)) if build_profile else 'nullptr,')
+    emitln(f, 'nullptr};')
+    emitln(f, '')
+
+    emitln(f, 'void* ncclGenkKernelListLsa[] = {')
+    for k in kernels:
+      emitln(f, '(void*){cname}{suffix},'.format(cname=kernel_cname(k), suffix='_lsa' if LSA_VARIANTS else ''))
     emitln(f, 'nullptr};')
     emitln(f, '')
 
@@ -308,14 +340,22 @@ def generate(gensrc):
   else:
     with open(os.path.join(gensrc, "rules.mk"), "w") as f:
       inst_names = sorted(set(kernel_fname(k) for k in kernels))
-      names = inst_names + [profile_fname(n) for n in inst_names if build_profile] + ["gen_kernels_host.cc"]
+      names = inst_names + [profile_fname(n) for n in inst_names if build_profile]
+      if LSA_VARIANTS:
+        names += [lsa_fname(n) for n in inst_names]
+      names += ["gen_kernels_host.cc"]
       f.write("LIB_OBJS_GENK_GEN = $(patsubst %,$(OBJDIR)/genobj/general/%.o,{names})\n"
               .format(names=" ".join(names)))
       f.write("\n")
 
       inst_names = sorted(set((kernel_fname(k), kernel_fbase(k)) for k in kernels))
       for fname, fbase in inst_names:
-        for src in (fname, profile_fname(fname))[:1 + build_profile]:
+        srcs = [fname]
+        if build_profile:
+          srcs.append(profile_fname(fname))
+        if LSA_VARIANTS:
+          srcs.append(lsa_fname(fname))
+        for src in srcs:
           f.write(
             "$(OBJDIR)/genobj/general/{src}.o: $(OBJDIR)/gensrc/general "
             "$(OBJDIR)/genobj/general/{fbase}.cu.d\n"

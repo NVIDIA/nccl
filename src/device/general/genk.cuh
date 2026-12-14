@@ -93,8 +93,13 @@ struct ncclGenkProtocolTraits<ncclFlowProtocolLL128> {
   }
 };
 
+// Selects the Flow configuration overload for a GIN backend mask; mask 0 is load/store only.
+template <unsigned GinMask>
+struct ncclGenkGinMaskTag {};
+
 template <ncclFlowProtocol Protocol>
-NCCL_DEVICE_INLINE ncclFlowConfig<0> ncclGenkRingLsaConfig(ncclGenkDevComm const& genk) {
+NCCL_DEVICE_INLINE ncclFlowConfig<0> ncclGenkRingConfig(ncclGenkDevComm const& genk, int /*channelId*/,
+                                                        ncclGenkGinMaskTag<0>) {
   using Traits = ncclGenkProtocolTraits<Protocol>;
   return {ncclGetResourceBuffer(genk.devComm, Traits::ringBuffer(genk)),
           ncclGetResourceBuffer(genk.devComm, genk.connState), Traits::RingChannelWireBytes, Traits::RingFifoSlices,
@@ -107,7 +112,8 @@ NCCL_DEVICE_INLINE ncclSymPtr<ncclFlowConnState> ncclGenkTreeConnState(ncclGenkD
 }
 
 template <ncclFlowProtocol Protocol>
-NCCL_DEVICE_INLINE ncclFlowConfig<0> ncclGenkTreeLsaConfig(ncclGenkDevComm const& genk) {
+NCCL_DEVICE_INLINE ncclFlowConfig<0> ncclGenkTreeConfig(ncclGenkDevComm const& genk, int /*channelId*/,
+                                                        ncclGenkGinMaskTag<0>) {
   using Traits = ncclGenkProtocolTraits<Protocol>;
   return {ncclGetResourceBuffer(genk.devComm, Traits::treeBuffer(genk)), ncclGenkTreeConnState(genk),
           Traits::TreePairWireBytes, ncclGenkTreeFifoSlices, ncclGenkTreeConnectionsPerPair};
@@ -115,7 +121,8 @@ NCCL_DEVICE_INLINE ncclFlowConfig<0> ncclGenkTreeLsaConfig(ncclGenkDevComm const
 
 #if !defined(NCCL_OS_WINDOWS)
 template <ncclFlowProtocol Protocol, unsigned GinBackendMask>
-NCCL_DEVICE_INLINE ncclFlowConfig<GinBackendMask> ncclGenkRingGinConfig(ncclGenkDevComm const& genk, int channelId) {
+NCCL_DEVICE_INLINE ncclFlowConfig<GinBackendMask> ncclGenkRingConfig(ncclGenkDevComm const& genk, int channelId,
+                                                                     ncclGenkGinMaskTag<GinBackendMask>) {
   using Traits = ncclGenkProtocolTraits<Protocol>;
   ncclDevComm const& comm = genk.devComm;
   int const contextIndex = channelId / genk.nRingChannels;
@@ -137,7 +144,8 @@ NCCL_DEVICE_INLINE ncclFlowConfig<GinBackendMask> ncclGenkRingGinConfig(ncclGenk
 }
 
 template <ncclFlowProtocol Protocol, unsigned GinBackendMask>
-NCCL_DEVICE_INLINE ncclFlowConfig<GinBackendMask> ncclGenkTreeGinConfig(ncclGenkDevComm const& genk, int channelId) {
+NCCL_DEVICE_INLINE ncclFlowConfig<GinBackendMask> ncclGenkTreeConfig(ncclGenkDevComm const& genk, int channelId,
+                                                                     ncclGenkGinMaskTag<GinBackendMask>) {
   using Traits = ncclGenkProtocolTraits<Protocol>;
   ncclDevComm const& comm = genk.devComm;
   int const contextIndex = channelId / genk.nTreeSearchChannels;
@@ -160,6 +168,15 @@ NCCL_DEVICE_INLINE ncclFlowConfig<GinBackendMask> ncclGenkTreeGinConfig(ncclGenk
           ginBuffer,
           contextIndex};
 }
+#endif
+
+// Runs a kernel body, a function template whose first parameter is its GIN backend mask. generate.py compiles each
+// kernel twice: with the GIN path, and without it (NCCL_GENK_KERNEL_LSA) for communicators whose ranks all reach
+// each other with load/store. The host launches the one that matches the communicator.
+#if defined(NCCL_OS_WINDOWS) || defined(NCCL_GENK_KERNEL_LSA)
+#define NCCL_GENK_RUN_BODY(body, args, ...) body<0, __VA_ARGS__>(args)
+#else
+#define NCCL_GENK_RUN_BODY(body, args, ...) body<ncclGenkGinBackendMask, __VA_ARGS__>(args)
 #endif
 
 namespace {

@@ -568,6 +568,8 @@ int ncclSymkKernelMaxWarps(ncclSymkKernelId kernelId, int /*ncclDevRedOp_t*/ red
 extern int const ncclGenkKernelCount;
 extern void* ncclGenkKernelList[/*ncclGenkKernelCount*/];
 extern void* ncclGenkKernelListProfile[/*ncclGenkKernelCount*/];
+// The same kernels built without the GIN path, for communicators whose ranks all reach each other with load/store.
+extern void* ncclGenkKernelListLsa[/*ncclGenkKernelCount*/];
 extern int ncclGenkKernelRequirements[/*ncclGenkKernelCount*/];
 extern int ncclGenkKernelMaxDynamicSmem[/*ncclGenkKernelCount*/];
 int ncclGenkGetKernelIndex(ncclSymkKernelId kernelId, int /*ncclDevRedOp_t*/ red, ncclDataType_t ty);

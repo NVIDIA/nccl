@@ -9,9 +9,9 @@
 #include "kernel.cuh"
 #include "genk.cuh"
 
-template <ncclFlowProtocol Protocol, bool EnableProfiler, template <typename> typename Red, typename T,
-          typename FlowOps = ncclGenkFlowOps>
-__device__ __forceinline__ void ncclGenkRun_ReduceScatter_Ring_Flow(ncclGenkDevWorkArgs const* args) {
+template <unsigned GinMask, ncclFlowProtocol Protocol, bool EnableProfiler, template <typename> typename Red,
+          typename T, typename FlowOps = ncclGenkFlowOps>
+__device__ __forceinline__ void ncclGenkRun_ReduceScatter_Ring_Body(ncclGenkDevWorkArgs const* args) {
   using ProtocolTraits = ncclGenkProtocolTraits<Protocol>;
   ncclGenkArgsHandler handler{args};
   ncclDevComm const& comm = handler.comm;
@@ -30,16 +30,9 @@ __device__ __forceinline__ void ncclGenkRun_ReduceScatter_Ring_Flow(ncclGenkDevW
   constexpr int signalWarpsPerPart = ncclFlowGetSignalWarpsPerPart(Protocol);
   int const nWorkerWarps = blockDim.x / WARP_SIZE - signalWarpsPerPart;
   __shared__ ncclFlowShmem flowShmem;
-#if !defined(NCCL_OS_WINDOWS)
-  ncclFlowConfig<ncclGenkGinBackendMask> const flowConfig =
-    ncclGenkRingGinConfig<Protocol, ncclGenkGinBackendMask>(args->kcomm, channelId);
-  ncclFlowProcessor<ncclGenkGinBackendMask, nSlicesPerChunk, maxPeers, Protocol, FlowOps> flow(
+  auto const flowConfig = ncclGenkRingConfig<Protocol>(args->kcomm, channelId, ncclGenkGinMaskTag<GinMask>{});
+  ncclFlowProcessor<GinMask, nSlicesPerChunk, maxPeers, Protocol, FlowOps> flow(
     FlowOps{}, comm, flowConfig, sendPeers, nPeers, recvPeers, nPeers, channelId, nWorkerWarps, flowShmem);
-#else
-  ncclFlowConfig<0> const flowConfig = ncclGenkRingLsaConfig<Protocol>(args->kcomm);
-  ncclFlowProcessor<0, nSlicesPerChunk, maxPeers, Protocol, FlowOps> flow(
-    FlowOps{}, comm, flowConfig, sendPeers, nPeers, recvPeers, nPeers, channelId, nWorkerWarps, flowShmem);
-#endif
   int const minChunkElts = args->minChunkPayloadBytes / sizeof(T);
   constexpr int maxChunkElts = ProtocolTraits::RingChunkPayloadBytes / sizeof(T);
 
@@ -98,6 +91,12 @@ __device__ __forceinline__ void ncclGenkRun_ReduceScatter_Ring_Flow(ncclGenkDevW
   });
 
   flow.close();
+}
+
+template <ncclFlowProtocol Protocol, bool EnableProfiler, template <typename> typename Red, typename T,
+          typename FlowOps = ncclGenkFlowOps>
+__device__ __forceinline__ void ncclGenkRun_ReduceScatter_Ring_Flow(ncclGenkDevWorkArgs const* args) {
+  NCCL_GENK_RUN_BODY(ncclGenkRun_ReduceScatter_Ring_Body, args, Protocol, EnableProfiler, Red, T, FlowOps);
 }
 
 template <bool EnableProfiler, template <typename> typename Red, typename T>

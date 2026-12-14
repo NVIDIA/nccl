@@ -351,6 +351,9 @@ static ncclResult_t ncclSymmetricTaskSchedulerImpl(
     return ncclInternalError;
   }
   void** kernelList = Genk ? ncclGenkKernelList : ncclSymkKernelList;
+  // A communicator that is one load/store team has no GIN peer: launch the kernel built without the GIN path.
+  bool const lsaKernel = Genk && ncclDevrIsOneLsaTeam(comm) && ncclGenkKernelListLsa[kernelIndex] != nullptr;
+  if (lsaKernel) kernelList = ncclGenkKernelListLsa;
   void** kernelListProfile = Genk ? ncclGenkKernelListProfile : ncclSymkKernelListProfile;
   int* kernelMaxDynamicSmem = Genk ? ncclGenkKernelMaxDynamicSmem : ncclSymkKernelMaxDynamicSmem;
   // Profiling requested = plugin loaded and mask has ncclProfileKernelCh. Set
@@ -518,9 +521,9 @@ static ncclResult_t ncclSymmetricTaskSchedulerImpl(
     } else {
       cgaCSBuf[0] = '\0';
     }
-    INFO(NCCL_TUNING, "%s [Symmetric]: %ld Bytes -> Kernel %s nchannels %d nthreads %d nWorks %d%s", funcName,
-         logCount * ncclTypeSize(headTask->datatype), kernelName, curChannel, plan->threadPerBlock, workCount,
-         cgaCSBuf);
+    INFO(NCCL_TUNING, "%s [Symmetric]: %ld Bytes -> Kernel %s nchannels %d nthreads %d nWorks %d%s%s", funcName,
+         logCount * ncclTypeSize(headTask->datatype), kernelName, curChannel, plan->threadPerBlock, workCount, cgaCSBuf,
+         lsaKernel && plan->kernelFn == ncclGenkKernelListLsa[kernelIndex] ? " load/store" : "");
   }
 
 exit:

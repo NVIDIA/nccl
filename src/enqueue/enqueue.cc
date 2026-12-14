@@ -57,18 +57,22 @@ ncclResult_t ncclInitKernelsForDevice(int cudaArch, int maxSharedMem, size_t* ma
     kernelSetDev,
     kernelSetSymk,
     kernelSetGenk,
+    kernelSetGenkLsa, // The general kernels built without the GIN path; must follow kernelSetGenk.
     kernelSetCount
   };
-  int const kcounts[kernelSetCount] = {ncclDevKernelCount, ncclSymkKernelCount, ncclGenkKernelCount};
-  void** const kptrsList[kernelSetCount] = {ncclDevKernelList, ncclSymkKernelList, ncclGenkKernelList};
+  int const kcounts[kernelSetCount] = {ncclDevKernelCount, ncclSymkKernelCount, ncclGenkKernelCount,
+                                       ncclGenkKernelCount};
+  void** const kptrsList[kernelSetCount] = {ncclDevKernelList, ncclSymkKernelList, ncclGenkKernelList,
+                                            ncclGenkKernelListLsa};
   // Symk and Genk each have a parallel list of instrumented variants. The
   // default and instrumented variants share requirements/smem.
-  void** const kptrsProfileList[kernelSetCount] = {nullptr, ncclSymkKernelListProfile, ncclGenkKernelListProfile};
+  void** const kptrsProfileList[kernelSetCount] = {nullptr, ncclSymkKernelListProfile, ncclGenkKernelListProfile,
+                                                   nullptr};
   int* const krequiresList[kernelSetCount] = {ncclDevKernelRequirements, ncclSymkKernelRequirements,
-                                              ncclGenkKernelRequirements};
-  int* const kmaxDynamicSmemList[kernelSetCount] = {nullptr, ncclSymkKernelMaxDynamicSmem,
+                                              ncclGenkKernelRequirements, ncclGenkKernelRequirements};
+  int* const kmaxDynamicSmemList[kernelSetCount] = {nullptr, ncclSymkKernelMaxDynamicSmem, ncclGenkKernelMaxDynamicSmem,
                                                     ncclGenkKernelMaxDynamicSmem};
-  const char* const kernelSetNames[kernelSetCount] = {"", "symmetric ", "general "};
+  const char* const kernelSetNames[kernelSetCount] = {"", "symmetric ", "general ", "general load/store "};
 
   for (int set = 0; set < kernelSetCount; set++) {
     int kcount = kcounts[set];
@@ -111,7 +115,10 @@ ncclResult_t ncclInitKernelsForDevice(int cudaArch, int maxSharedMem, size_t* ma
         }
         {
           int dynSmem = maxSharedMem - attr.sharedSizeBytes;
-          if (set != kernelSetDev) {
+          if (set == kernelSetGenkLsa) {
+            // Both instantiations of a general kernel are launched with one dynamic size: keep the smaller.
+            kmaxDynamicSmem[k] = std::min(kmaxDynamicSmem[k], dynSmem);
+          } else if (set != kernelSetDev) {
             if (v == 0) kmaxDynamicSmem[k] = dynSmem;
           } else {
             maxDynamicSmem = std::min(maxDynamicSmem, dynSmem);

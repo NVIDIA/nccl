@@ -82,7 +82,9 @@ ncclResult_t ncclSymkLsaModel(struct ncclTuningInput_t* input, enum ncclSymkKern
     nMinBlocks = pow2Up(nMinBlocks);
     nMaxBlocks = pow2Down(nMaxBlocks);
   }
-  double ctaTolerance = preferPowerOfTwoCtas ? 1.05 : 1.025;
+  bool useRubinTmaCtaPolicy =
+    RUBIN_AND_LATER(comm->minCompCap) && kernelId == ncclSymkKernelId_AllReduce_RSxTmaLD_AGxTmaST;
+  double ctaTolerance = useRubinTmaCtaPolicy ? 1.0036 : (preferPowerOfTwoCtas ? 1.05 : 1.025);
 
   struct ncclSymkLsaEstimate candidates[ncclSymkMaxBlocks + 1];
   bool modeled = false;

@@ -240,7 +240,7 @@ static constexpr struct ncclSymkLsaA2AArchTuningParameters lsaA2AArchTuningParam
       //               CTA cost    base us    rank us    CTA GB/s   2 KiB CTA GB/s  scalar CTA GB/s  LL CTA GB/s  peak GB/s  peak rank eff.  scalar us  packed us  exp at 4 ranks  exp drop / rank doubling  min exp
       lsaA2AParameters(0.0100f,    3.0728,    0.0756,    25.0188,   0,              0,               1.6689,      346.3975),                                                                                              // LL
       lsaA2AParameters(0.0100f,    3.1691,    0.0654,    63.6576,   0,              0,               1.6267,      520.2188,  true),                                                                                       // LLMC
-      lsaA2AParameters(0.0100f,    11.2029,   0.3742,    63.1928,   10.8361,        8.4400,          0,           908.8153),                                                                                              // TmaLD/TmaST
+      lsaA2AParameters(0.0045f,    11.2029,   0.3742,    44.0,      10.8361,        8.4400,          0,           933.0,     false,          0,         0,         5.1),                                                  // TmaLD/TmaST
       lsaA2AParameters(0.0100f,    10.6800,   0.4016,    35.4584,   7.2951,         6.8343,          0,           813.3217),                                                                                              // LD/ST
       lsaA2AParameters(0.0100f,    12.0209,   0,         35.7418,   0,              0,               0,           1900.0000, true,           0,         0,         5.6,            0.6,                      2.0),        // LDMC/STMC
     }

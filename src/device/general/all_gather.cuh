@@ -38,6 +38,8 @@ __device__ __forceinline__ void ncclGenkRun_AllGather_Ring_Body(ncclGenkDevWorkA
   using DirectRecv = typename ProtocolTraits::DirectRecv;
   FuncCopy<uint8_t> copyOp;
 
+  static_assert((uint64_t)ncclSymkMaxBlocks * maxChunkElts <= 0xffffffffull,
+                "ncclGenkDivUpBlocksInLoop divides 32-bit values");
   handler.forEachWork<uint8_t>([&] __device__(int block, int nBlocks, size_t nElts, size_t nAllElts,
                                               ncclSymPtr<uint8_t> input, ncclSymPtr<uint8_t> output,
                                               uint64_t /*redOpArg*/) {
@@ -52,7 +54,7 @@ __device__ __forceinline__ void ncclGenkRun_AllGather_Ring_Body(ncclGenkDevWorkA
       // Rebalance the final revolution across CTAs instead of leaving full
       // chunks followed by partial or empty chunks.
       size_t const remainingElts = nElts - gridOffset;
-      size_t chunkElts = alignUp(divUp(remainingElts, (size_t)nBlocks), 16);
+      size_t chunkElts = alignUp(ncclGenkDivUpBlocksInLoop<Protocol>(remainingElts, nBlocks, maxChunkElts), 16);
       if (chunkElts < minChunkElts) chunkElts = minChunkElts;
       if (chunkElts > maxChunkElts) chunkElts = maxChunkElts;
       size_t const loopOffset = gridOffset + block * chunkElts;

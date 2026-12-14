@@ -28,6 +28,9 @@ struct ncclGenkProtocolTraits<ncclFlowProtocolSimple> {
   using DirectSend = ncclFlowDirectSend;
   using DirectRecv = ncclFlowDirectRecv;
   using FlowTrait = ncclFlowTrait<ncclFlowProtocolSimple>;
+  // The round loop of AllGather and ReduceScatter divides by the block count with a 32-bit division, not with a
+  // shift or a reciprocal.
+  static constexpr bool DividesInRoundLoop = false;
   static constexpr int SlicesPerRingChunk = ncclGenkRingSlicesPerChunk;
   static constexpr int RingFifoSlices = ncclGenkRingSimpleFifoSlices;
   static constexpr size_t RingChannelWireBytes = ncclGenkRingSimpleChannelSize;
@@ -56,6 +59,7 @@ struct ncclGenkProtocolTraits<ncclFlowProtocolLL> {
   using DirectSend = ncclFlowSend;
   using DirectRecv = ncclFlowRecv;
   using FlowTrait = ncclFlowTrait<ncclFlowProtocolLL>;
+  static constexpr bool DividesInRoundLoop = false;
   static constexpr int SlicesPerRingChunk = 1;
   static constexpr int RingFifoSlices = ncclGenkRingLLFifoSlices;
   static constexpr size_t RingChannelWireBytes = ncclGenkRingLLChannelWireBytes;
@@ -81,6 +85,8 @@ struct ncclGenkProtocolTraits<ncclFlowProtocolLL128> {
   using DirectSend = ncclFlowSend;
   using DirectRecv = ncclFlowRecv;
   using FlowTrait = ncclFlowTrait<ncclFlowProtocolLL128>;
+  // The shift and reciprocal grow the stack frame of the LL128 kernels, which costs more than the division.
+  static constexpr bool DividesInRoundLoop = true;
   static constexpr int SlicesPerRingChunk = 1;
   static constexpr int RingFifoSlices = ncclGenkRingLL128FifoSlices;
   static constexpr size_t RingChannelWireBytes = ncclGenkRingLL128ChannelWireBytes;
@@ -196,6 +202,21 @@ NCCL_DEVICE_INLINE uint64_t ncclGenkDivUpUpto64(uint64_t x, int y) {
     return (uint64_t)q + (r != 0);
   }
   return ncclGenkDivUpFast64(x, (uint64_t)y, nccl::utility::idivRcp64_upto64(y));
+}
+
+// ceil(x / nBlocks) in the round loop of AllGather and ReduceScatter, for a caller that limits the result to
+// maxChunkElts. From nBlocks * maxChunkElts on, the result is at least maxChunkElts and is returned as that,
+// without dividing; below it, x fits in 32 bits.
+template <ncclFlowProtocol Protocol>
+NCCL_DEVICE_INLINE size_t ncclGenkDivUpBlocksInLoop(size_t x, int nBlocks, size_t maxChunkElts) {
+  if (x >= (size_t)nBlocks * maxChunkElts) return maxChunkElts;
+  uint32_t const x32 = (uint32_t)x;
+  uint32_t const y = (uint32_t)nBlocks;
+  if NCCL_IF_CONSTEXPR (ncclGenkProtocolTraits<Protocol>::DividesInRoundLoop) return (size_t)(x32 / y) + (x32 % y != 0);
+  if ((y & (y - 1)) == 0) return (x32 >> (31 - __clz((int)y))) + ((x32 & (y - 1)) != 0);
+  uint32_t q, r;
+  nccl::utility::idivmodFast32(&q, &r, x32, y, nccl::utility::idivRcp32_upto64(nBlocks));
+  return (size_t)q + (r != 0);
 }
 
 // ceil(shareElts / nRounds) without dividing, for nRounds = ceil(shareElts / maxChunkElts) >= 2. Up to 64 rounds,

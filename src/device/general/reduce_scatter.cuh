@@ -36,6 +36,8 @@ __device__ __forceinline__ void ncclGenkRun_ReduceScatter_Ring_Body(ncclGenkDevW
   int const minChunkElts = args->minChunkPayloadBytes / sizeof(T);
   constexpr int maxChunkElts = ProtocolTraits::RingChunkPayloadBytes / sizeof(T);
 
+  static_assert((uint64_t)ncclSymkMaxBlocks * maxChunkElts <= 0xffffffffull,
+                "ncclGenkDivUpBlocksInLoop divides 32-bit values");
   handler.forEachWork<T>([&] __device__(int block, int nBlocks, size_t nElts, size_t nAllElts, ncclSymPtr<T> input,
                                         ncclSymPtr<T> output, uint64_t redOpArg) {
     Red<T> red(redOpArg);
@@ -48,7 +50,7 @@ __device__ __forceinline__ void ncclGenkRun_ReduceScatter_Ring_Body(ncclGenkDevW
       // Rebalance the final revolution across CTAs instead of leaving full
       // chunks followed by partial or empty chunks.
       size_t const remainingElts = nElts - gridOffset;
-      size_t chunkElts = alignUp(divUp(remainingElts, (size_t)nBlocks), 16);
+      size_t chunkElts = alignUp(ncclGenkDivUpBlocksInLoop<Protocol>(remainingElts, nBlocks, maxChunkElts), 16);
       if (chunkElts < minChunkElts) chunkElts = minChunkElts;
       if (chunkElts > maxChunkElts) chunkElts = maxChunkElts;
       size_t const loopOffset = gridOffset + block * chunkElts;

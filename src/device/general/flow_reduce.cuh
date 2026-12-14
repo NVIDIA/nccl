@@ -34,10 +34,24 @@ struct ncclGenkFlowOps {
       thread, nThreads, ncclGenkRedOpArg<RedOp>::get(redOp), /*postOp=*/false, nSrcs, srcFn, nDsts, dstFn, nElts);
   }
 
+  template <typename T, typename RedOp, int MinSrcs, int MaxSrcs, int MinDsts, int MaxDsts, typename SrcFn,
+            typename DstFn>
+  NCCL_DEVICE_INLINE void reduceCopyExact(int thread, int nThreads, int nSrcs, SrcFn const& srcFn, int nDsts,
+                                          DstFn const& dstFn, RedOp const& redOp, int nElts) const {
+    ::reduceCopy<ncclCollUnroll(), RedOp, T, /*MultimemSrcs=*/0, MinSrcs, MaxSrcs, /*MultimemDsts=*/0, MinDsts, MaxDsts,
+                 /*PreOpSrcs=*/0>(thread, nThreads, ncclGenkRedOpArg<RedOp>::get(redOp), /*postOp=*/false, nSrcs, srcFn,
+                                  nDsts, dstFn, nElts);
+  }
+
   template <typename RedOp>
   NCCL_DEVICE_INLINE uint64_t reducePacked(RedOp const& redOp, uint64_t a, uint64_t b) const {
     return applyReduce(redOp, a, b);
   }
+};
+
+// The same policy, passing Simple its source and destination counts at compile time.
+struct ncclGenkFlowOpsExact : ncclGenkFlowOps {
+  static constexpr bool SimpleExactCounts = true;
 };
 
 // The same policy for a kernel body that only runs with 16-byte aligned buffers; see ncclGenkLL128Split.

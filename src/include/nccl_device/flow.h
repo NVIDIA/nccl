@@ -153,6 +153,8 @@ struct ncclFlowConnIndex {
 // operation is required.
 // FlowOps may declare `static constexpr bool LL128ExpectAlignedBuffers = true` for a processor that is used with
 // 16-byte aligned buffers. LL128 then leaves out its faster code for misaligned buffers; they remain correct.
+// FlowOps may declare `static constexpr bool SimpleExactCounts = true` and provide
+// ops.reduceCopyExact<T, RedOp, MinSrcs, MaxSrcs, MinDsts, MaxDsts>(...) for compile-time Simple copy counts.
 // The Flow API is experimental. API signatures are not stable and may change.
 template <unsigned GinBackendMask, int SlicesPerChunk, int MaxPeers, ncclFlowProtocol FlowProtocol, typename FlowOps>
 struct ncclFlowProcessor;
@@ -165,6 +167,7 @@ struct ncclFlowProcessor
   using Base = ncclFlowBase<ncclFlowProcessor<GinBackendMask, SlicesPerChunk, MaxPeers, FlowProtocol, FlowOps>,
                             SlicesPerChunk, MaxPeers>;
   static constexpr ncclFlowProtocol Protocol = FlowProtocol;
+  static constexpr bool IsLsaOnly = (GinBackendMask == 0);
 
   // Set up a Flow processor for this CTA to exchange data with the specified peers, using the caller's ops
   // object for reduction and copy. sendPeers and recvPeers contain world ranks, with each count at most MaxPeers.

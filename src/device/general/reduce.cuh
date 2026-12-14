@@ -82,7 +82,7 @@ __device__ __forceinline__ void ncclGenkRun_Reduce_Ring_Flow(ncclGenkDevWorkArgs
 
 template <bool EnableProfiler, template <typename> typename Red, typename T>
 __device__ __forceinline__ void ncclGenkRun_Reduce_Ring_Simple(ncclGenkDevWorkArgs const* args) {
-  ncclGenkRun_Reduce_Ring_Flow<ncclFlowProtocolSimple, EnableProfiler, Red, T>(args);
+  ncclGenkRun_Reduce_Ring_Flow<ncclFlowProtocolSimple, EnableProfiler, Red, T, ncclGenkFlowOpsExact>(args);
 }
 
 template <bool EnableProfiler, template <typename> typename Red, typename T>

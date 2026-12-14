@@ -13,6 +13,24 @@
 #include <cassert>
 
 #ifdef __CUDACC__
+// Calls ops.reduceCopyExact when FlowOps sets SimpleExactCounts; no-op otherwise so the method stays optional.
+template <typename FlowOps, typename = void>
+struct ncclFlowSimpleExactCopy {
+  static constexpr bool enabled = false;
+  template <typename T, typename RedOp, int NSrcs, int NDsts, typename SrcFn, typename DstFn>
+  NCCL_DEVICE_INLINE static void run(FlowOps&, int, int, SrcFn const&, DstFn const&, RedOp const&, int) {}
+};
+template <typename FlowOps>
+struct ncclFlowSimpleExactCopy<FlowOps, typename std::enable_if<FlowOps::SimpleExactCounts>::type> {
+  static constexpr bool enabled = true;
+  template <typename T, typename RedOp, int NSrcs, int NDsts, typename SrcFn, typename DstFn>
+  NCCL_DEVICE_INLINE static void run(FlowOps& ops, int thread, int nThreads, SrcFn const& srcFn, DstFn const& dstFn,
+                                     RedOp const& redOp, int nElts) {
+    ops.template reduceCopyExact<T, RedOp, NSrcs, NSrcs, NDsts, NDsts>(thread, nThreads, NSrcs, srcFn, NDsts, dstFn,
+                                                                       redOp, nElts);
+  }
+};
+
 template <typename Backend, int SlicesPerChunk, int MaxPeers>
 template <bool Send, bool DirectSend, bool Recv, bool DirectRecv, typename T, typename SrcLambda, typename DstLambda,
           typename RedOp>
@@ -80,8 +98,42 @@ NCCL_DEVICE_INLINE void ncclFlowBase<Backend, SlicesPerChunk, MaxPeers>::process
       int const nSliceDsts = nDst + sendFifoPeers;
       assert(nSliceDsts == 0 || nSliceSrcs != 0);
       if (nSliceDsts != 0) {
-        backend.operations.template reduceCopy<T, RedOp, 1 + (Recv ? MaxPeers : 0), 1 + (Send ? MaxPeers : 0)>(
-          workers.thread_rank(), workers.size(), nSliceSrcs, sliceSrc, nSliceDsts, sliceDst, redOp, (int)sliceCount);
+        using ExactCopy = ncclFlowSimpleExactCopy<decltype(backend.operations)>;
+        // Copy with exact source and destination counts. Taken when the FlowOps policy sets SimpleExactCounts, the
+        // kernel has no GIN path, the processor has one peer in each direction (a ring), the step is not direct,
+        // and the caller passes at most one source and one destination of its own. The step then has one or two
+        // sources and one or two destinations, known at each call site, so the compiler keeps one of the four
+        // copies below per site. Every other step takes the general copy in the else branch.
+        if (ExactCopy::enabled && Backend::IsLsaOnly && MaxPeers == 1 && !sendDirect && !recvDirect && nSrc <= 1 &&
+            nDst <= 1) {
+          int const exactSrcs = nSrc + (Recv && chunkRecvPeers > 0);
+          int const exactDsts = nDst + (Send && chunkSendPeers > 0);
+          T* const s0 = nSrc > 0 ? srcLambda(0) + sliceOffset : (T*)shmem.recvBuf[0];
+          T* const s1 = (Recv && exactSrcs == 2) ? (T*)shmem.recvBuf[0] : nullptr;
+          T* const d0 = nDst > 0 ? dstLambda(0) + sliceOffset : (T*)shmem.sendBuf[0];
+          T* const d1 = (Send && exactDsts == 2) ? (T*)shmem.sendBuf[0] : nullptr;
+          auto fastSrc = [=] __device__(int i) -> T* { return i == 0 ? s0 : s1; };
+          auto fastDst = [=] __device__(int i) -> T* { return i == 0 ? d0 : d1; };
+          auto& ops = backend.operations;
+          int const thread = workers.thread_rank(), nThreads = workers.size();
+          if (Recv && exactSrcs == 2) {
+            if (Send && exactDsts == 2)
+              ExactCopy::template run<T, RedOp, /*NSrcs=*/2, /*NDsts=*/2>(ops, thread, nThreads, fastSrc, fastDst,
+                                                                          redOp, (int)sliceCount);
+            else
+              ExactCopy::template run<T, RedOp, /*NSrcs=*/2, /*NDsts=*/1>(ops, thread, nThreads, fastSrc, fastDst,
+                                                                          redOp, (int)sliceCount);
+          } else if (Send && exactDsts == 2) {
+            ExactCopy::template run<T, RedOp, /*NSrcs=*/1, /*NDsts=*/2>(ops, thread, nThreads, fastSrc, fastDst, redOp,
+                                                                        (int)sliceCount);
+          } else {
+            ExactCopy::template run<T, RedOp, /*NSrcs=*/1, /*NDsts=*/1>(ops, thread, nThreads, fastSrc, fastDst, redOp,
+                                                                        (int)sliceCount);
+          }
+        } else {
+          backend.operations.template reduceCopy<T, RedOp, 1 + (Recv ? MaxPeers : 0), 1 + (Send ? MaxPeers : 0)>(
+            workers.thread_rank(), workers.size(), nSliceSrcs, sliceSrc, nSliceDsts, sliceDst, redOp, (int)sliceCount);
+        }
       }
     }
     partThreads.sync();

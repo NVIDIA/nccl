@@ -100,7 +100,7 @@ __device__ __forceinline__ void ncclGenkRun_Broadcast_Ring_Flow(ncclGenkDevWorkA
 
 template <bool EnableProfiler>
 __device__ __forceinline__ void ncclGenkRun_Broadcast_Ring_Simple(ncclGenkDevWorkArgs const* args) {
-  ncclGenkRun_Broadcast_Ring_Flow<ncclFlowProtocolSimple, EnableProfiler>(args);
+  ncclGenkRun_Broadcast_Ring_Flow<ncclFlowProtocolSimple, EnableProfiler, ncclGenkFlowOpsExact>(args);
 }
 
 template <bool EnableProfiler>

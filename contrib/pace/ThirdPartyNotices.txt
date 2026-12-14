@@ -1,0 +1,86 @@
+PACE third-party notices
+========================
+
+PACE itself is licensed under the Apache License, Version 2.0 (see ../../LICENSE.txt).
+This file documents (1) third-party source code vendored in this directory and
+(2) external third-party software linked or imported at build or run time.
+
+------------------------------------------------------------------------------
+1. Vendored third-party source code
+------------------------------------------------------------------------------
+
+DeepJIT (CUDA backend header subset)
+  Project:  https://github.com/deepseek-ai/DeepJIT
+  Revision: c1d103f455beace5b3d79f94581acbd88877f1e7
+  Path:     csrc/third_party/deep_jit/
+  License:  MIT License (also included at csrc/third_party/deep_jit/LICENSE)
+  Use:      Header-only C++20 CUDA JIT compilation, include tracking, on-disk
+            and in-memory CUBIN caching, and CUDA Driver API kernel launch.
+  Local modifications:
+    - Omitted the Ascend backend headers (`backend/ascend/`).
+    - `backend/cuda/stable_torch_utils.h` and `backend/cuda/kernel.hpp`:
+      guarded `<torch/csrc/stable/accelerator.h>` behind
+      `TORCH_TARGET_VERSION` and `__has_include(...)`, falling back to
+      `at::cuda::getCurrentCUDAStream()` / `c10::cuda::CUDAStreamGuard` when
+      unavailable so older PyTorch builds remain supported.
+    - `backend/cuda/backend.hpp`: relaxed the minimum NVCC check from 12.9 to
+      12.4 for concrete SM architectures (`sm_90a`, `sm_100a`, `sm_103a`,
+      `sm_120a`).
+    - `utils/exception.hpp`: guarded `<elfutils/libdwfl.h>` behind
+      `__has_include(<elfutils/libdwfl.h>)` with a no-op fallback so
+      environments without `libdw-dev` still build cleanly.
+
+  MIT License
+
+  Copyright (c) 2026 DeepSeek
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy
+  of this software and associated documentation files (the "Software"), to deal
+  in the Software without restriction, including without limitation the rights
+  to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+  copies of the Software, and to permit persons to whom the Software is
+  furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in all
+  copies or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+  SOFTWARE.
+
+------------------------------------------------------------------------------
+2. Build-time and run-time dependencies (not redistributed)
+------------------------------------------------------------------------------
+
+NCCL (NVIDIA Collective Communications Library)
+  Project: https://github.com/NVIDIA/nccl
+  License: Apache License 2.0 (see ../../LICENSE.txt)
+  Use:     Public headers (`nccl.h`, `nccl_device.h`, `nccl_device/*.h`) and
+           `libnccl_static.a` / `libnccl.so`.
+
+CUDA Toolkit (`cuda.h`, `cuda_runtime.h`, `libcuda`, `libcudart`, `nvcc`)
+  Project: https://developer.nvidia.com/cuda-toolkit
+  License: NVIDIA Software License Agreement (not redistributed)
+  Use:     Host CUDA Driver/Runtime APIs and runtime NVCC CUBIN compilation.
+
+PyTorch (`torch`, `ATen`, `torch.utils.cpp_extension`, `torch.distributed`)
+  Project: https://github.com/pytorch/pytorch
+  License: BSD 3-Clause (not redistributed)
+  Use:     C++ extension build, tensor interop, and distributed bootstrap.
+
+pybind11
+  Project: https://github.com/pybind/pybind11
+  License: BSD 3-Clause (not redistributed)
+  Use:     Python bindings via `torch/python.h` and `pybind11/pybind11.h`.
+
+rdma-core (`libibverbs`, `libmlx5`, `<infiniband/verbs.h>`) — optional
+  Project: https://github.com/linux-rdma/rdma-core
+  License: Dual GPL-2.0 / OpenIB.org BSD (not redistributed)
+  Use:     Optional compile-time header check and runtime `dlopen("libibverbs.so.1")`
+           / `dlopen("libmlx5.so.1")` for the true-0SM host IB Verbs GPUDirect RDMA
+           transport (`csrc/runtime/ib_verbs_transport.cpp`), with automatic fallback
+           to the NCCL GIN coordinator when unavailable.

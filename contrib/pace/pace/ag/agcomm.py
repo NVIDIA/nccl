@@ -3,7 +3,7 @@ import torch.distributed as dist
 from typing import List, Tuple, Union, Optional
 
 import pace_cpp
-from ..utils import EventOverlap, CommConfig, BaseComm
+from ..utils import EventOverlap, CommConfig, BaseComm, resolve_p2p_domain_size
 import copy
 
 class AGComm(BaseComm):
@@ -17,7 +17,10 @@ class AGComm(BaseComm):
                 config: optional CommConfig; if None, a recommended config is chosen.
         """
         if config is None:
-            self.config = self.get_recommended_config(num_local_ranks, group.size())
+            env_p2p = resolve_p2p_domain_size(0)
+            eff_local = env_p2p if (0 < env_p2p <= num_local_ranks and group.size() % env_p2p == 0) else num_local_ranks
+            self.config = self.get_recommended_config(eff_local, group.size())
+            self.config.p2p_domain_size = env_p2p
         else:
             self.config = copy.deepcopy(config)
         super().__init__(group, num_local_ranks)
@@ -31,7 +34,16 @@ class AGComm(BaseComm):
         # mem_layout mismatch. The C++ AGComm ctor also takes max defensively.
         ring = max(c.nvl_ring_size, c.rdma_ring_size)
         z = c.ag_zero_sm
-        return pace_cpp.AGComm(self.rank, self.num_ranks, self.num_local_ranks, c.slot_unroll, ring, ring, c.num_sms, z.use_ring, z.use_graph, z.force_graph_capture, z.min_graph_nodes, topo_key)
+        return pace_cpp.AGComm(
+            self.rank, self.num_ranks, self.num_local_ranks, c.slot_unroll, ring, ring,
+            c.num_sms, z.use_ring, z.use_graph, z.force_graph_capture, z.min_graph_nodes,
+            topo_key, z.d2d_over_p2p, c.kernel_backend_code(),
+            c.resolved_p2p_domain_size(), z.rdma_backend_code(),
+        )
+
+    @property
+    def zero_sm_rdma_backend(self) -> str:
+        return self.runtime.zero_sm_rdma_backend
 
     @staticmethod
     def get_recommended_config(num_local_ranks: int, num_ranks: int, num_sms: int = 0) -> CommConfig:
@@ -46,7 +58,11 @@ class AGComm(BaseComm):
             else:
                 return CommConfig(8192, 2, 0, 0)
         else:
-            return CommConfig(48, 4, 4, num_sms)
+            if num_local_ranks == num_ranks:
+                return CommConfig(64, 4, 4, num_sms)
+            else:
+                unroll = 64 if num_sms <= 16 else 32
+                return CommConfig(unroll, 4, 4, num_sms)
     def all_gather(self, tensor: Union[torch.Tensor, List[torch.Tensor]], out: Optional[Union[torch.Tensor, List[torch.Tensor]]] = None, input_dtype_mapping: Optional[Tuple[torch.dtype, torch.dtype]] = None, previous_event: Optional[EventOverlap] = None, async_finish: bool = False):
         """
         Perform all-gather on tensor(s)

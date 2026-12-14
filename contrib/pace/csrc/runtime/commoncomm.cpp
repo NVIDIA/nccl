@@ -18,6 +18,8 @@
 #include <pybind11/pytypes.h>
 #include <torch/types.h>
 #include "runtime/gincomm.hpp"
+#include "runtime/ib_verbs_transport.hpp"
+#include "runtime/zero_sm_host_cord.hpp"
 #include "util/error.hpp"
 #include "device/sync.cuh"
 #include "device/configs.cuh"
@@ -28,6 +30,9 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <cstring>
+#include <cctype>
+#include <cerrno>
+#include <climits>
 #include <string>
 #include <stdexcept>
 #include <atomic>
@@ -41,6 +46,161 @@ namespace {
 // the same topo_key hash don't collide on the same /pace_ipc_<hash> shm
 // segment.
 std::atomic<uint64_t> g_ipc_seq{0};
+
+int resolve_p2p_domain_size_override(int requested) {
+    if (requested < 0) {
+        throw std::invalid_argument(
+            "Invalid p2p_domain_size=" + std::to_string(requested) +
+            "; expected integer >= 0 (0 = auto-detect)");
+    }
+    if (requested > 0) {
+        return requested;
+    }
+    const char* env = std::getenv("PACE_P2P_DOMAIN_SIZE");
+    if (env == nullptr) {
+        return 0;
+    }
+    std::string raw(env);
+    size_t start = 0;
+    while (start < raw.size() && std::isspace(static_cast<unsigned char>(raw[start]))) {
+        ++start;
+    }
+    size_t end = raw.size();
+    while (end > start && std::isspace(static_cast<unsigned char>(raw[end - 1]))) {
+        --end;
+    }
+    if (start == end) {
+        return 0;
+    }
+    const std::string trimmed = raw.substr(start, end - start);
+    errno = 0;
+    char* endptr = nullptr;
+    const long long val = std::strtoll(trimmed.c_str(), &endptr, 10);
+    if (errno != 0 || endptr != trimmed.c_str() + trimmed.size() || val < 0 || val > INT_MAX) {
+        throw std::invalid_argument(
+            "Invalid PACE_P2P_DOMAIN_SIZE='" + raw +
+            "'; expected integer >= 0 (0 = auto-detect)");
+    }
+    return static_cast<int>(val);
+}
+
+template <typename PropsT, typename ReqsT>
+void configure_gin_connection(
+    const PropsT& props, ReqsT& reqs, int nvl_local_ranks, int nccl_lsa_team_size, bool force_full = false) {
+    if (force_full) {
+#if defined(NCCL_VERSION_CODE) && defined(NCCL_VERSION)
+#if NCCL_VERSION_CODE >= NCCL_VERSION(2, 31, 0)
+        if constexpr (requires { props.ginMinStride; }) {
+            if (props.ginMinStride == 1) {
+                reqs.ginConnectionType = NCCL_GIN_CONNECTION_FULL;
+                return;
+            }
+            throw std::runtime_error(
+                "requested NCCL_GIN_CONNECTION_FULL but nccl ginMinStride=" +
+                std::to_string(props.ginMinStride));
+        } else {
+            reqs.ginConnectionType = NCCL_GIN_CONNECTION_FULL;
+            return;
+        }
+#endif
+#endif
+        throw std::runtime_error("NCCL build lacks NCCL_GIN_CONNECTION_FULL");
+    }
+    if (nvl_local_ranks == nccl_lsa_team_size) {
+        reqs.ginConnectionType = NCCL_GIN_CONNECTION_RAIL;
+        return;
+    }
+#if defined(NCCL_VERSION_CODE) && defined(NCCL_VERSION)
+#if NCCL_VERSION_CODE >= NCCL_VERSION(2, 31, 0)
+    if constexpr (requires { props.ginMinStride; reqs.ginCustomStride; }) {
+        if (props.ginMinStride > 0 &&
+            nvl_local_ranks >= props.ginMinStride &&
+            (nvl_local_ranks % props.ginMinStride == 0)) {
+            reqs.ginConnectionType = NCCL_GIN_CONNECTION_CUSTOM_STRIDE;
+            reqs.ginCustomStride = nvl_local_ranks;
+            return;
+        }
+        throw std::runtime_error(
+            "requested p2p_domain_size=" + std::to_string(nvl_local_ranks) +
+            " < nccl ginMinStride=" + std::to_string(props.ginMinStride) +
+            " (or not a multiple; nccl_lsa_team_size=" + std::to_string(nccl_lsa_team_size) +
+            "); set NCCL_LSA_TEAM_SIZE=" + std::to_string(nvl_local_ranks) +
+            " or NCCL_CROSS_NIC=1, or use 0SM ib_verbs backend");
+    }
+#endif
+#endif
+    (void)props;
+    (void)reqs;
+    throw std::runtime_error(
+        "requested p2p_domain_size=" + std::to_string(nvl_local_ranks) +
+        " < nccl_lsa_team_size=" + std::to_string(nccl_lsa_team_size) +
+        ", but this NCCL build lacks NCCL_GIN_CONNECTION_CUSTOM_STRIDE; "
+        "set NCCL_LSA_TEAM_SIZE=" + std::to_string(nvl_local_ranks) +
+        " or use 0SM ib_verbs backend");
+}
+
+template <typename PropsT>
+bool props_supports_multimem(const PropsT& props) {
+    if constexpr (requires { props.multimemSupport; }) {
+        return props.multimemSupport;
+    }
+    return false;
+}
+
+template <typename ReqsT>
+void reqs_enable_lsa_multimem(ReqsT& reqs) {
+    if constexpr (requires { reqs.lsaMultimem; }) {
+        reqs.lsaMultimem = true;
+    }
+}
+
+template <typename WinT>
+ncclResult_t try_get_lsa_multimem_ptr(WinT win, size_t offset, void** out_ptr) {
+    *out_ptr = nullptr;
+    if constexpr (requires { ncclGetLsaMultimemDevicePointer(win, offset, out_ptr); }) {
+        return ncclGetLsaMultimemDevicePointer(win, offset, out_ptr);
+    }
+    return ncclSuccess;
+}
+
+bool multimem_disabled_by_env() {
+    const char* env = std::getenv("PACE_DISABLE_MULTIMEM");
+    return env != nullptr && (std::strcmp(env, "1") == 0 || std::strcmp(env, "true") == 0 || std::strcmp(env, "TRUE") == 0);
+}
+
+bool nccl_nvls_disabled_by_env() {
+    const char* env = std::getenv("NCCL_NVLS_ENABLE");
+    return env != nullptr && std::strcmp(env, "0") == 0;
+}
+
+bool single_node_policy_wants_multimem(const char* env_name, int num_ranks) {
+    const char* env = (env_name != nullptr) ? std::getenv(env_name) : nullptr;
+    if (env == nullptr || env[0] == '\0' || std::strcmp(env, "auto") == 0 || std::strcmp(env, "AUTO") == 0) {
+        return num_ranks >= 8;
+    }
+    if (std::strcmp(env, "1") == 0 || std::strcmp(env, "true") == 0 || std::strcmp(env, "TRUE") == 0 ||
+        std::strcmp(env, "on") == 0 || std::strcmp(env, "ON") == 0) {
+        return true;
+    }
+    return false;
+}
+
+bool device_supports_multicast(int cuda_device_id) {
+#if defined(CUDA_VERSION) && CUDA_VERSION >= 12010
+    CUdevice cu_dev = 0;
+    if (cuDeviceGet(&cu_dev, cuda_device_id) != CUDA_SUCCESS) {
+        return false;
+    }
+    int supported = 0;
+    if (cuDeviceGetAttribute(&supported, CU_DEVICE_ATTRIBUTE_MULTICAST_SUPPORTED, cu_dev) != CUDA_SUCCESS) {
+        return false;
+    }
+    return supported != 0;
+#else
+    (void)cuda_device_id;
+    return false;
+#endif
+}
 
 // The LSA team scope at construction time. NCCL is the source of truth for
 // the natural scope (queried via ncclCommQueryProperties().nLsaTeams in
@@ -71,7 +231,54 @@ void ipc_shm_barrier(void* shm_ptr, int num_ranks, size_t barrier_offset) {
     }
 }
 
+bool comm_debug_enabled() {
+    const char* v = std::getenv("PACE_DEBUG");
+    return v != nullptr && v[0] != '\0' && v[0] != '0';
+}
+
+ZeroSmRdmaBackend resolve_zero_sm_rdma_backend(ZeroSmRdmaBackend req) {
+    const char* env = std::getenv("PACE_ZERO_SM_RDMA_BACKEND");
+    if (env != nullptr && env[0] != '\0') {
+        if (std::strcmp(env, "auto") == 0) return ZeroSmRdmaBackend::Auto;
+        if (std::strcmp(env, "ib_verbs") == 0) return ZeroSmRdmaBackend::IbVerbs;
+        if (std::strcmp(env, "gin_cord") == 0) return ZeroSmRdmaBackend::GinCord;
+        throw std::invalid_argument(
+            std::string("Invalid PACE_ZERO_SM_RDMA_BACKEND='") + env +
+            "'; expected 'auto', 'ib_verbs', or 'gin_cord'");
+    }
+    return req;
+}
+
+bool comm_allreduce_min_int(ncclComm_t nccl_comm, cudaStream_t stream, int local_val, int* out_val) {
+    int* d_buf = nullptr;
+    if (cudaMalloc(&d_buf, 2 * sizeof(int)) != cudaSuccess) return false;
+    bool ok = (cudaMemcpyAsync(d_buf, &local_val, sizeof(int), cudaMemcpyHostToDevice, stream) == cudaSuccess) &&
+              (ncclAllReduce(d_buf, d_buf + 1, 1, ncclInt, ncclMin, nccl_comm, stream) == ncclSuccess) &&
+              (cudaMemcpyAsync(out_val, d_buf + 1, sizeof(int), cudaMemcpyDeviceToHost, stream) == cudaSuccess) &&
+              (cudaStreamSynchronize(stream) == cudaSuccess);
+    cudaFree(d_buf);
+    return ok;
+}
+
+void destroy_aux_streams(LaunchContext& launch) {
+    if (launch.host_sync_stream != nullptr) {
+        cudaStreamDestroy(launch.host_sync_stream);
+        launch.host_sync_stream = nullptr;
+    }
+    if (launch.ack_relay_stream != nullptr) {
+        cudaStreamDestroy(launch.ack_relay_stream);
+        launch.ack_relay_stream = nullptr;
+    }
+    if (launch.c2_ack_relay_stream != nullptr) {
+        cudaStreamDestroy(launch.c2_ack_relay_stream);
+        launch.c2_ack_relay_stream = nullptr;
+    }
+}
+
 } // anonymous namespace
+
+Transport::Transport() = default;
+Transport::~Transport() = default;
 
 LaunchContext::LaunchContext()
     : kstream(at::cuda::getStreamFromPool(true)),
@@ -79,7 +286,7 @@ LaunchContext::LaunchContext()
       c2_stream(at::cuda::getStreamFromPool(true)),
       c3_stream(at::cuda::getStreamFromPool(true)) {}
 
-Comm::Comm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl_ring, int rdma_ring, int num_sms, std::vector<int> topo_key, bool marshals_args) {
+Comm::Comm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl_ring, int rdma_ring, int num_sms, std::vector<int> topo_key, bool marshals_args, int kernel_backend, int p2p_domain_size) {
     // Topology / launch scalars (the remaining fields keep their in-struct
     // defaults: round_n=0, active=false, use_ipc_path=false,
     // buffer_bytes/gin_sigs/gin_qps/send_slots=0 — the latter
@@ -87,9 +294,18 @@ Comm::Comm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl_rin
     topo.rank = rank;
     topo.num_ranks = num_ranks;
     topo.num_local_ranks = num_local_ranks;
-    // nvl_local_ranks at ctor time = num_local_ranks (conservative; Connect()
-    // overwrites with NCCL's authoritative value via ncclCommQueryProperties).
-    topo.nvl_local_ranks = num_local_ranks;
+    topo.p2p_domain_size_override = resolve_p2p_domain_size_override(p2p_domain_size);
+    if (topo.p2p_domain_size_override > 0 && (num_ranks % topo.p2p_domain_size_override != 0)) {
+        throw std::invalid_argument(
+            "Invalid p2p_domain_size=" + std::to_string(topo.p2p_domain_size_override) +
+            ": must evenly divide num_ranks=" + std::to_string(num_ranks));
+    }
+    // nvl_local_ranks at ctor time = override (if set) else num_local_ranks
+    // (conservative; Connect() overwrites with NCCL's authoritative value or
+    // validates the override against nccl_lsa_team_size).
+    topo.nvl_local_ranks = (topo.p2p_domain_size_override > 0)
+        ? topo.p2p_domain_size_override
+        : num_local_ranks;
     HOST_ASSERT(topo.nvl_local_ranks > 0);
     topo.topo_key = std::move(topo_key);
     launch.unroll = unroll;
@@ -97,6 +313,7 @@ Comm::Comm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl_rin
     launch.rdma_ring = rdma_ring;
     launch.num_sms = num_sms;
     launch.marshals_args = marshals_args;
+    launch.kernel_backend = kernel_backend;
     CUDACHECK(cudaGetDevice(&topo.cuda_device_id));
     if (!marshals_args) {
         // EP drives kernels directly; no batched-memop arg marshaling.
@@ -106,9 +323,8 @@ Comm::Comm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl_rin
         // num_sms==0 path (scattergatherfunc) builds batches of
         // num_nodes * num_local_ranks entries (pre_c1/post_c1); num_local_ranks
         // alone overflows on multi-node (num_nodes>1), corrupting the heap.
-        // num_nodes * num_local_ranks == num_ranks, so num_ranks covers it (and
-        // equals num_local_ranks in the single-node case).
-        launch.mparam = (CUstreamBatchMemOpParams*)malloc(sizeof(CUstreamBatchMemOpParams) * num_ranks);
+        // num_nodes * num_local_ranks == num_ranks, so max(num_ranks, 4) covers it.
+        launch.mparam = (CUstreamBatchMemOpParams*)malloc(sizeof(CUstreamBatchMemOpParams) * std::max(num_ranks, 4));
     } else {
         launch.mparam = (CUstreamBatchMemOpParams*)malloc(sizeof(CUstreamBatchMemOpParams) * kMaxArgs * 8);
     }
@@ -135,25 +351,38 @@ int Comm::Connect(pybind11::bytearray head_info) {
     const int local_rank = topo.rank % topo.num_local_ranks;
     constexpr size_t signal_bytes = SIGNAL_BYTES;
 
-    buffer.use_ipc_path = (num_nodes == 1);
-    // Rationale: the IPC path uses cudaMalloc + cudaIpcMemHandle (no ncclComm),
-    // so gdaki/ncclDevComm can't be set up. On a single physical box the whole
-    // group is intranode — take the cheap IPC path. Any multi-node (GIN) case
-    // takes the ncclComm + gdaki path below.
+    // Buffer allocation policy: use the cheap cudaMalloc + cudaIpc path ONLY on
+    // a single physical node with no sub-node p2p_domain_size override AND when
+    // NVLS multicast is not wanted/available for this Comm. Otherwise use the
+    // VMM (ncclMemAlloc + ncclCommWindowRegister) path so NVLS multicast can be
+    // bound; at collective launch time, any Comm with multimem_ptr == nullptr
+    // automatically falls back to Direct-Push TMA / Ring TMA / ThreadCopy.
+    const bool single_node_no_override = (num_nodes == 1 &&
+        (topo.p2p_domain_size_override == 0 || topo.p2p_domain_size_override == topo.num_ranks));
+    const bool single_node_wants_nvls =
+        single_node_no_override &&
+        transport.request_multimem &&
+        (topo.num_ranks >= 2) &&
+        !multimem_disabled_by_env() &&
+        !nccl_nvls_disabled_by_env() &&
+        single_node_policy_wants_multimem(transport.multimem_env_name, topo.num_ranks) &&
+        device_supports_multicast(topo.cuda_device_id);
+    buffer.use_ipc_path = single_node_no_override && !single_node_wants_nvls;
 
     if (buffer.use_ipc_path) {
         // Pure intranode without multicast: use cudaMalloc + cudaIpc, no ncclComm needed.
         transport.global_comm = nullptr;
         buffer.gin_win = nullptr;
 
-        // IPC path = single physical box, default (no override). Conservative
-        // topo.nvl_local_ranks (= num_local_ranks = num_ranks for single box)
-        // is the authoritative value here — no NCCL query needed. Run
-        // post_connect_fn to size buffer_bytes + gin_sigs accordingly.
-        // (gin_sigs will be 0 since num_nodes==1 — no gdaki needed.)
+        // IPC path = single physical box, default (no smaller override).
+        // Authoritative LSA team size and effective P2P domain size both equal
+        // num_ranks with a single domain.
+        topo.nccl_lsa_team_size = topo.num_ranks;
+        topo.nvl_local_ranks = topo.num_ranks;
+        topo.n_lsa_teams = 1;
         if (post_connect_fn) post_connect_fn();
 
-        CUDACHECK(cudaMalloc(&buffer.data_buffer, buffer.buffer_bytes + signal_bytes));
+        CUDACHECK(cudaMalloc(&buffer.data_buffer, GetSharedMemoryBytes()));
         buffer.signal_buffer = reinterpret_cast<void*>(reinterpret_cast<uint8_t*>(buffer.data_buffer) + buffer.buffer_bytes);
         if (topo.rank == 0) {
             printf("[rank %d]: Pace Communicator (IPC path) allocates %lu bytes at %p\n", topo.rank, buffer.buffer_bytes, buffer.data_buffer);
@@ -248,76 +477,287 @@ int Comm::Connect(pybind11::bytearray head_info) {
         const int nccl_lsa_team_size = topo.num_ranks / props.nLsaTeams;
         HOST_ASSERT(nccl_lsa_team_size > 0);
         HOST_ASSERT(topo.num_ranks % nccl_lsa_team_size == 0);
-        HOST_ASSERT(nccl_lsa_team_size % topo.num_local_ranks == 0);
-        // Accept NCCL's natural LSA team scope (hypernode auto-detect — e.g.
-        // NVL72 spanning multiple physical boxes). The conservative
-        // num_local_ranks placeholder set in Comm::Comm is overwritten here,
-        // BEFORE post_connect_fn sizes the buffer.
-        topo.nvl_local_ranks = nccl_lsa_team_size;
-        HOST_ASSERT(topo.nvl_local_ranks % topo.num_local_ranks == 0);
+        topo.nccl_lsa_team_size = nccl_lsa_team_size;
+
+        if (topo.p2p_domain_size_override == 0) {
+            // Accept NCCL's natural LSA team scope (hypernode auto-detect — e.g.
+            // NVL72 spanning multiple physical boxes).
+            topo.nvl_local_ranks = nccl_lsa_team_size;
+        } else {
+            const int ov = topo.p2p_domain_size_override;
+            if (ov < 1 || ov > nccl_lsa_team_size ||
+                (topo.num_ranks % ov != 0) ||
+                (nccl_lsa_team_size % ov != 0)) {
+                NcclCommRegistry::instance().release(topo.topo_key);
+                transport.global_comm = nullptr;
+                throw std::invalid_argument(
+                    "Invalid p2p_domain_size=" + std::to_string(ov) +
+                    " for num_ranks=" + std::to_string(topo.num_ranks) +
+                    ", nccl_lsa_team_size=" + std::to_string(nccl_lsa_team_size) +
+                    ": must satisfy 1 <= p2p_domain_size <= nccl_lsa_team_size, "
+                    "num_ranks % p2p_domain_size == 0, and "
+                    "nccl_lsa_team_size % p2p_domain_size == 0");
+            }
+            topo.nvl_local_ranks = ov;
+        }
         HOST_ASSERT(topo.num_ranks % topo.nvl_local_ranks == 0);
-        // Effective n_lsa_teams: num_ranks / nvl_local_ranks — equals
-        // props.nLsaTeams (NCCL's natural scope). Gates the gdaki setup below.
+        // Effective number of logical P2P domains ("nodes"): num_ranks / nvl_local_ranks.
+        // Gates the GIN / ncclDevComm setup below.
         topo.n_lsa_teams = topo.num_ranks / topo.nvl_local_ranks;
+
         // Run post_connect_fn now that topo.nvl_local_ranks + n_lsa_teams
-        // are authoritative. Sizes buffer_bytes + gin_sigs based on the real
-        // values. (The child *Comm ctor body ran BEFORE Connect and so couldn't
-        // size buffers correctly for the hypernode case — this deferral fixes
-        // the buffer-vs-kernel-view mismatch.)
+        // are authoritative. Sizes buffer_bytes + gin_sigs + host_cord_mode
+        // based on the real values.
         if (post_connect_fn) post_connect_fn();
-        NCCLCHECK(ncclMemAlloc(&buffer.data_buffer, buffer.buffer_bytes + signal_bytes));
+
+        const ZeroSmRdmaBackend eff_backend =
+            resolve_zero_sm_rdma_backend(transport.zero_sm_rdma_backend_req);
+        const bool try_ib_verbs =
+            (topo.n_lsa_teams > 1) &&
+            (launch.num_sms == 0) &&
+            (transport.host_cord_mode != ZeroSmHostCordMode::None) &&
+            (eff_backend == ZeroSmRdmaBackend::Auto || eff_backend == ZeroSmRdmaBackend::IbVerbs);
+        bool wants_gin =
+            (topo.n_lsa_teams > 1) &&
+            (transport.gin_sigs > 0 || transport.gin_qps > 0);
+        const bool wants_multimem =
+            transport.request_multimem &&
+            props_supports_multimem(props) &&
+            (topo.nvl_local_ranks == topo.nccl_lsa_team_size) &&
+            (topo.nvl_local_ranks >= 2) &&
+            !multimem_disabled_by_env();
+
+        // Pre-validate GIN stride compatibility before allocating / registering
+        // memory when GIN is definitely going to be used (not skipped by
+        // ib_verbs or gin-less comms).
+        if (wants_gin && !try_ib_verbs) {
+            ncclDevCommRequirements gin_reqs_probe = NCCL_DEV_COMM_REQUIREMENTS_INITIALIZER;
+            try {
+                configure_gin_connection(
+                    props, gin_reqs_probe, topo.nvl_local_ranks, topo.nccl_lsa_team_size,
+                    transport.gin_connection_full);
+            } catch (...) {
+                if (transport.gin_optional) {
+                    wants_gin = false;
+                } else {
+                    NcclCommRegistry::instance().release(topo.topo_key);
+                    transport.global_comm = nullptr;
+                    throw;
+                }
+            }
+        }
+        NCCLCHECK(ncclMemAlloc(&buffer.data_buffer, GetSharedMemoryBytes()));
         buffer.signal_buffer = reinterpret_cast<void*>(reinterpret_cast<uint8_t*>(buffer.data_buffer) + buffer.buffer_bytes);
         if (topo.rank == 0) {
-            printf("[rank %d]: Pace Communicator allocates %lu bytes at %p (nvl_local_ranks=%d, n_lsa_teams=%d, nccl_n_lsa_teams=%d)\n",
-                   topo.rank, buffer.buffer_bytes, buffer.data_buffer, topo.nvl_local_ranks, topo.n_lsa_teams, props.nLsaTeams);
+            printf("[rank %d]: Pace Communicator allocates %lu bytes at %p (nvl_local_ranks=%d, n_lsa_teams=%d, nccl_lsa_team_size=%d, nccl_n_lsa_teams=%d)\n",
+                   topo.rank, buffer.buffer_bytes, buffer.data_buffer, topo.nvl_local_ranks, topo.n_lsa_teams, topo.nccl_lsa_team_size, props.nLsaTeams);
         }
-        NCCLCHECK(ncclCommWindowRegister(transport.global_comm, buffer.data_buffer, buffer.buffer_bytes + signal_bytes, &buffer.gin_win, NCCL_WIN_COLL_SYMMETRIC));
+        NCCLCHECK(ncclCommWindowRegister(transport.global_comm, buffer.data_buffer, GetSharedMemoryBytes(), &buffer.gin_win, NCCL_WIN_COLL_SYMMETRIC));
 
-        // Per-peer pointers within this rank's effective NVL group
-        // [(rank / nvl_local_ranks) * nvl_local_ranks, ...]. The downstream
-        // kernels index p2p_ptrs[peer % nvl_local_ranks], so p2p_ptrs[i] must
-        // point to the i-th peer in THIS rank's effective group, not LSA-local
-        // rank i globally.
+        // Per-peer pointers within this rank's effective P2P domain
+        // [(rank / nvl_local_ranks) * nvl_local_ranks, ...]. When
+        // nvl_local_ranks < nccl_lsa_team_size, this rank's P2P domain starts
+        // at lsa_group_base = my_lsa_rank - effective_local_rank inside the
+        // hardware NCCL LSA team, so ncclGetLsaDevicePointer must be indexed
+        // by (lsa_group_base + i), not bare i.
         buffer.p2p_ptrs = (void**)malloc(sizeof(void*) * topo.nvl_local_ranks);
-        const int effective_group_base = (topo.rank / topo.nvl_local_ranks) * topo.nvl_local_ranks;
-        const int effective_local_rank = topo.rank - effective_group_base;
+        const int my_lsa_rank = topo.rank % topo.nccl_lsa_team_size;
+        const int effective_local_rank = topo.rank % topo.nvl_local_ranks;
+        const int lsa_group_base = my_lsa_rank - effective_local_rank;
         for (int i = 0; i < topo.nvl_local_ranks; ++i) {
             if (i == effective_local_rank) {
                 buffer.p2p_ptrs[i] = buffer.data_buffer;
                 continue;
             }
-            NCCLCHECK(ncclGetLsaDevicePointer(buffer.gin_win, 0, effective_group_base + i, buffer.p2p_ptrs + i));
+            // The API takes an LSA-team rank, not the global rank of this peer.
+            NCCLCHECK(ncclGetLsaDevicePointer(buffer.gin_win, 0, lsa_group_base + i, buffer.p2p_ptrs + i));
         }
 
         if (topo.n_lsa_teams > 1) {
-            HOST_ASSERT(transport.gin_sigs > 0);
-            const size_t signal_count = transport.gin_sigs;
-            const int gin_context_count = std::max(int(transport.gin_qps), GIN_QPS);
+            if (try_ib_verbs) {
+                auto ib = std::make_shared<IbVerbsTransport>();
+                std::string ib_fail_reason;
+                const int cord_ring = std::max(1, std::max(launch.nvl_ring, launch.rdma_ring));
+                const size_t num_ib_signals =
+                    ZeroSmHostCord::required_signals(topo.n_lsa_teams, cord_ring);
+                bool local_init_ok = ib->init_device(topo.cuda_device_id);
+                if (local_init_ok) {
+                    local_init_ok = ib->register_gpu_mr(buffer.data_buffer, buffer.buffer_bytes);
+                }
+                if (local_init_ok) {
+                    local_init_ok = ib->allocate_signal_buffer(num_ib_signals);
+                }
+                if (!local_init_ok) {
+                    ib_fail_reason = ib->last_error();
+                }
+
+                int global_init_ok = 0;
+                if (!comm_allreduce_min_int(transport.global_comm, launch.kstream, local_init_ok ? 1 : 0, &global_init_ok)) {
+                    global_init_ok = 0;
+                    if (ib_fail_reason.empty()) ib_fail_reason = "Collective consensus failed during IB Verbs init";
+                }
+
+                if (global_init_ok == 1) {
+                    bool conn_ok = ib->connect_rail_peers(
+                        transport.global_comm, launch.kstream,
+                        topo.rank, topo.num_ranks, topo.nvl_local_ranks);
+                    if (!conn_ok) {
+                        ib_fail_reason = ib->last_error();
+                    }
+                    if (conn_ok) {
+                        CUDACHECK(cudaStreamCreateWithFlags(&launch.host_sync_stream, cudaStreamNonBlocking));
+                        CUDACHECK(cudaStreamCreateWithFlags(&launch.ack_relay_stream, cudaStreamNonBlocking));
+                        CUDACHECK(cudaStreamCreateWithFlags(&launch.c2_ack_relay_stream, cudaStreamNonBlocking));
+
+                        ZeroSmHostCordConfig cord_cfg;
+                        cord_cfg.mode = transport.host_cord_mode;
+                        cord_cfg.rank = topo.rank;
+                        cord_cfg.num_local_ranks = topo.nvl_local_ranks;
+                        cord_cfg.num_ranks = topo.num_ranks;
+                        cord_cfg.ring = cord_ring;
+                        cord_cfg.slot_bytes = transport.host_cord_slot_bytes;
+                        cord_cfg.ag_use_ring = transport.host_cord_ag_use_ring;
+
+                        auto cord = std::make_unique<ZeroSmHostCord>(cord_cfg, ib);
+                        bool local_cord_ok = cord->start();
+                        if (!local_cord_ok) {
+                            ib_fail_reason = cord->error_message();
+                        }
+                        int global_cord_ok = 0;
+                        if (!comm_allreduce_min_int(transport.global_comm, launch.kstream, local_cord_ok ? 1 : 0, &global_cord_ok)) {
+                            global_cord_ok = 0;
+                        }
+                        if (global_cord_ok == 1) {
+                            transport.ib_transport = std::move(ib);
+                            transport.host_cord = std::move(cord);
+                            transport.zero_sm_uses_ib_verbs = true;
+                            if (topo.rank == 0 && comm_debug_enabled()) {
+                                printf("[rank %d]: PACE 0SM using true-0SM ib_verbs backend (HCA=%s:%d, dmabuf=%d, data_direct=%d, gdr_flush=%d)\n",
+                                       topo.rank,
+                                       transport.ib_transport->hca_name().c_str(),
+                                       transport.ib_transport->port_num(),
+                                       transport.ib_transport->used_dmabuf() ? 1 : 0,
+                                       transport.ib_transport->used_data_direct() ? 1 : 0,
+                                       transport.ib_transport->gdr_flush_enabled() ? 1 : 0);
+                            }
+                        } else {
+                            cord->stop();
+                            destroy_aux_streams(launch);
+                            if (ib_fail_reason.empty()) {
+                                ib_fail_reason = "ZeroSmHostCord start failed on one or more ranks";
+                            }
+                        }
+                    }
+                }
+
+                if (!transport.zero_sm_uses_ib_verbs) {
+                    ib->shutdown();
+                    if (ib_fail_reason.empty()) {
+                        ib_fail_reason = "IB Verbs GPUDirect RDMA unavailable on one or more ranks";
+                    }
+                    if (eff_backend == ZeroSmRdmaBackend::IbVerbs) {
+                        free(buffer.p2p_ptrs);
+                        buffer.p2p_ptrs = nullptr;
+                        ncclCommWindowDeregister(transport.global_comm, buffer.gin_win);
+                        buffer.gin_win = nullptr;
+                        ncclMemFree(buffer.data_buffer);
+                        buffer.data_buffer = nullptr;
+                        NcclCommRegistry::instance().release(topo.topo_key);
+                        transport.global_comm = nullptr;
+                        throw std::runtime_error(
+                            "[PACE] rdma_backend='ib_verbs' explicitly requested, but initialization failed: " +
+                            ib_fail_reason);
+                    }
+                    if (topo.rank == 0 && comm_debug_enabled()) {
+                        printf("[rank %d]: PACE 0SM ib_verbs unavailable (%s); falling back to gin_cord\n",
+                               topo.rank, ib_fail_reason.c_str());
+                    }
+                }
+            }
+
+            // Optional GIN creation handled below together with LSA multimem so both
+            // share a single ncclDevCommCreate when both are requested.
+        }
+
+        const bool create_gin = (topo.n_lsa_teams > 1) && !transport.zero_sm_uses_ib_verbs && wants_gin;
+        if (create_gin || wants_multimem) {
             ncclDevCommRequirements reqs = NCCL_DEV_COMM_REQUIREMENTS_INITIALIZER;
-            reqs.ginSignalCount = signal_count;
-            reqs.ginContextCount = gin_context_count;
-            reqs.ginExclusiveContexts = true;
-            reqs.ginQueueDepth = 1024;
-            reqs.ginConnectionType = NCCL_GIN_CONNECTION_RAIL;
-            NCCLCHECK(ncclDevCommCreate(transport.global_comm, &reqs, &transport.dev_comm));
-            if (transport.dev_comm.ginSignalCount < signal_count) {
-                printf("[rank %d]: ginSignalCount %d is less than signal_count %lu\n", topo.rank, transport.dev_comm.ginSignalCount, signal_count);
-                HOST_ASSERT(transport.dev_comm.ginSignalCount >= signal_count);
+            if (wants_multimem) {
+                reqs_enable_lsa_multimem(reqs);
             }
-            if (transport.dev_comm.ginContextCount < gin_context_count) {
-                printf("[rank %d]: ginContextCount %u is less than requested %d (per-SM exclusive QP may not be honored)\n",
-                    topo.rank, transport.dev_comm.ginContextCount, gin_context_count);
-                HOST_ASSERT(transport.dev_comm.ginContextCount >= gin_context_count);
+            size_t signal_count = 0;
+            int gin_context_count = 0;
+            if (create_gin) {
+                HOST_ASSERT(transport.gin_sigs > 0);
+                signal_count = transport.gin_sigs;
+                gin_context_count = std::max(int(transport.gin_qps), GIN_QPS);
+                reqs.ginSignalCount = signal_count;
+                reqs.ginContextCount = gin_context_count;
+                reqs.ginExclusiveContexts = true;
+                reqs.ginQueueDepth = 1024;
+                try {
+                    configure_gin_connection(
+                        props, reqs, topo.nvl_local_ranks, topo.nccl_lsa_team_size,
+                        transport.gin_connection_full);
+                } catch (...) {
+                    free(buffer.p2p_ptrs);
+                    buffer.p2p_ptrs = nullptr;
+                    ncclCommWindowDeregister(transport.global_comm, buffer.gin_win);
+                    buffer.gin_win = nullptr;
+                    ncclMemFree(buffer.data_buffer);
+                    buffer.data_buffer = nullptr;
+                    NcclCommRegistry::instance().release(topo.topo_key);
+                    transport.global_comm = nullptr;
+                    throw;
+                }
             }
-            first_sync_func(signal_count, static_cast<uint32_t>(transport.dev_comm.ginContextCount), transport.dev_comm, launch.kstream);
+            const ncclResult_t dev_res = ncclDevCommCreate(transport.global_comm, &reqs, &transport.dev_comm);
+            if (dev_res != ncclSuccess && create_gin && transport.gin_optional && !wants_multimem) {
+                if (topo.rank == 0 && comm_debug_enabled()) {
+                    printf("[rank %d]: PACE optional GIN DevCommCreate returned %d; falling back\n",
+                           topo.rank, static_cast<int>(dev_res));
+                }
+                transport.gin_active = false;
+                transport.dev_comm_active = false;
+            } else {
+                NCCLCHECK(dev_res);
+                transport.dev_comm_active = true;
+                if (wants_multimem) {
+                    void* mm_ptr = nullptr;
+                    const ncclResult_t mm_res = try_get_lsa_multimem_ptr(buffer.gin_win, 0, &mm_ptr);
+                    if (mm_res == ncclSuccess && mm_ptr != nullptr) {
+                        buffer.multimem_ptr = mm_ptr;
+                    }
+                    if (topo.rank == 0 && comm_debug_enabled()) {
+                        printf("[rank %d]: PACE LSA multimem ptr=%p (res=%d, nvl_local_ranks=%d)\n",
+                               topo.rank, buffer.multimem_ptr, static_cast<int>(mm_res), topo.nvl_local_ranks);
+                    }
+                }
+                if (create_gin) {
+                    transport.gin_active = true;
+                    if (transport.dev_comm.ginSignalCount < signal_count) {
+                        printf("[rank %d]: ginSignalCount %d is less than signal_count %lu\n", topo.rank, transport.dev_comm.ginSignalCount, signal_count);
+                        HOST_ASSERT(transport.dev_comm.ginSignalCount >= signal_count);
+                    }
+                    if (transport.dev_comm.ginContextCount < gin_context_count) {
+                        printf("[rank %d]: ginContextCount %u is less than requested %d (per-SM exclusive QP may not be honored)\n",
+                            topo.rank, transport.dev_comm.ginContextCount, gin_context_count);
+                        HOST_ASSERT(transport.dev_comm.ginContextCount >= gin_context_count);
+                    }
+                    first_sync_func(signal_count, static_cast<uint32_t>(transport.dev_comm.ginContextCount), transport.dev_comm, launch.kstream);
+                }
+            }
         }
     }
 
     // cudaMemsetAsync (not the synchronous cudaMemset) so the zeroing is
     // ordered on launch.kstream ahead of the p2p_ptrs memcpy below — both ops
-    // target the same signal_buffer and must not race.
+    // target the same signal_buffer and must not race. Synchronize launch.kstream
+    // before Connect() returns so an immediate synchronous collective launched on
+    // compute_stream never races against signal_buffer / p2p_ptrs initialization.
     CUDACHECK(cudaMemsetAsync(buffer.signal_buffer, 0, signal_bytes, launch.kstream));
     CUDACHECK(cudaMemcpyAsync(buffer.signal_buffer, buffer.p2p_ptrs, topo.nvl_local_ranks * sizeof(void*), cudaMemcpyHostToDevice, launch.kstream));
+    CUDACHECK(cudaStreamSynchronize(launch.kstream));
 
     // Kernel-arg marshaling buffers (skipped for comms that drive kernels
     // directly, e.g. EP — see LaunchContext::marshals_args).
@@ -337,6 +777,16 @@ int Comm::Connect(pybind11::bytearray head_info) {
     }
     transport.active = true;
     return 0;
+}
+
+std::string Comm::ZeroSmRdmaBackendName() const {
+    if (buffer.use_ipc_path || topo.n_lsa_teams <= 1) {
+        return "local";
+    }
+    if (transport.zero_sm_uses_ib_verbs) {
+        return "ib_verbs";
+    }
+    return "gin_cord";
 }
 
 void Comm::FillArgs(const int& u64s) {
@@ -366,19 +816,42 @@ void Comm::Destroy() {
         }
         CUDACHECK(cudaFree(buffer.data_buffer));
     } else {
+        // Ensure any prior synchronous launch on compute_stream (last_launch_stream)
+        // completes before tearing down VMM / multicast windows.
+        SerializeCrossStream(launch.kstream);
+        if (transport.zero_sm_uses_ib_verbs) {
+            CUDACHECK(cudaStreamSynchronize(launch.kstream));
+            CUDACHECK(cudaStreamSynchronize(launch.c1_stream));
+            CUDACHECK(cudaStreamSynchronize(launch.c2_stream));
+            CUDACHECK(cudaStreamSynchronize(launch.c3_stream));
+            if (launch.host_sync_stream) CUDACHECK(cudaStreamSynchronize(launch.host_sync_stream));
+            if (launch.ack_relay_stream) CUDACHECK(cudaStreamSynchronize(launch.ack_relay_stream));
+            if (launch.c2_ack_relay_stream) CUDACHECK(cudaStreamSynchronize(launch.c2_ack_relay_stream));
+            if (transport.host_cord) {
+                transport.host_cord->drain();
+            }
+        }
+
         // Barrier all ranks on this (possibly shared) ncclComm so the collective
         // teardown happens in lock-step across ranks.
         NCCLCHECK(ncclAllReduce(nullptr, nullptr, 0, ncclFloat, ncclSum, transport.global_comm, launch.kstream));
         CUDACHECK(cudaStreamSynchronize(launch.kstream));
 
-        // Destroy this Comm's GIN device-comm (created per-Comm only for the
-        // inter-LSA-team path in Connect); the shared ncclComm is released below.
-        // Gate on topo.n_lsa_teams (set in Connect from ncclCommQueryProperties)
-        // — not num_nodes — so hypernode-intranode (single LSA team spanning
-        // multiple physical boxes) skips the destroy since no gdaki was set up.
-        if (topo.n_lsa_teams > 1) {
-            NCCLCHECK(ncclDevCommDestroy(transport.global_comm, &transport.dev_comm));
+        if (transport.zero_sm_uses_ib_verbs) {
+            transport.host_cord.reset();
+            if (transport.ib_transport) {
+                transport.ib_transport->shutdown();
+                transport.ib_transport.reset();
+            }
+            destroy_aux_streams(launch);
+            transport.zero_sm_uses_ib_verbs = false;
         }
+        if (transport.dev_comm_active) {
+            NCCLCHECK(ncclDevCommDestroy(transport.global_comm, &transport.dev_comm));
+            transport.dev_comm_active = false;
+            transport.gin_active = false;
+        }
+        buffer.multimem_ptr = nullptr;
 
         NCCLCHECK(ncclCommWindowDeregister(transport.global_comm, buffer.gin_win));
 
@@ -394,6 +867,8 @@ void Comm::Destroy() {
     // them frees handles that the pool keeps handing out, so after 8 comms
     // (8 * 4 streams) the next comm reuses a dangling stream and crashes
     // (e.g. cudaMemsetAsync). torch owns the pool streams; leave them alone.
+    launch.last_launch_event.reset();
+    launch.last_launch_stream = nullptr;
     free(launch.mparam);
     free(buffer.p2p_ptrs);
     free(launch.args_host_buffer);

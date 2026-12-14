@@ -221,9 +221,8 @@ NCCL_DEVICE_INLINE size_t ncclGenkDivUpRounds(size_t shareElts, size_t nRounds, 
   return lo;
 }
 
-// channelId % nRingChannels, without dividing unless the channel wraps.
-NCCL_DEVICE_INLINE int ncclGenkRingIndex(int channelId, int nRingChannels) {
-  return channelId < nRingChannels ? channelId : channelId % nRingChannels;
+NCCL_DEVICE_INLINE int ncclGenkRingIndex(ncclGenkDevComm const& genk, int channelId) {
+  return (int)nccl::utility::imodFast32((uint32_t)channelId, (uint32_t)genk.nRingChannels, genk.nRingChannels_rcp32);
 }
 
 // Runs a kernel body, a function template whose first parameter is its GIN backend mask. generate.py compiles each

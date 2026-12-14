@@ -18,7 +18,7 @@ __device__ __forceinline__ void ncclGenkRun_ReduceScatter_Ring_Body(ncclGenkDevW
   ncclTeam const world = ncclTeamWorld(comm);
   int const nRanks = world.nRanks;
   int const channelId = blockIdx.x;
-  ncclGenkRing const& ring = args->kcomm.rings[ncclGenkRingIndex(channelId, args->kcomm.nRingChannels)];
+  ncclGenkRing const& ring = args->kcomm.rings[ncclGenkRingIndex(args->kcomm, channelId)];
   int const* ringRanks = ring.userRanks;
   assert(ringRanks != nullptr && ringRanks[0] == world.rank);
 

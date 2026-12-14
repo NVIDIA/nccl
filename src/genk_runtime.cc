@@ -10,6 +10,7 @@
 #include "comm.h"
 #include "device.h"
 #include "nccl_device/core.h"
+#include "nccl_device/utility.h"
 #include <algorithm>
 
 static ncclResult_t ncclGenkInitRingTopology(struct ncclComm* comm) {
@@ -276,6 +277,11 @@ ncclResult_t ncclGenkInitEnd(struct ncclComm* comm) {
     genk->workStarted = comm->profiler.symWorkStarted;
     genk->workCompleted = comm->profiler.symWorkCompleted;
     genk->workPhases = comm->profiler.symWorkPhases;
+
+    genk->nRingChannels_rcp32 = genk->nRingChannels > 0 ? nccl::utility::idivRcp32((uint32_t)genk->nRingChannels) : 0;
+    genk->nTreeChannels_rcp32 = genk->nTreeChannels > 0 ? nccl::utility::idivRcp32((uint32_t)genk->nTreeChannels) : 0;
+    genk->nTreeSearchChannels_rcp32 =
+      genk->nTreeSearchChannels > 0 ? nccl::utility::idivRcp32((uint32_t)genk->nTreeSearchChannels) : 0;
 
     NCCLCHECK(ncclGenkInitRingTopology(comm));
     NCCLCHECK(ncclGenkInitTreeTopology(comm));

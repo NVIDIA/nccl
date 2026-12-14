@@ -20,7 +20,7 @@ __device__ __forceinline__ void ncclGenkRun_AllReduce_Ring_Body(ncclGenkDevWorkA
   ncclTeam const world = ncclTeamWorld(comm);
   int const nRanks = world.nRanks;
   int const channelId = blockIdx.x;
-  ncclGenkRing const& ring = args->kcomm.rings[ncclGenkRingIndex(channelId, args->kcomm.nRingChannels)];
+  ncclGenkRing const& ring = args->kcomm.rings[ncclGenkRingIndex(args->kcomm, channelId)];
   int const sendWorld = ring.next;
   int const recvWorld = ring.prev;
   constexpr int maxPeers = 1;
@@ -178,11 +178,17 @@ __device__ __forceinline__ void ncclGenkRun_AllReduce_Tree_Body(ncclGenkDevWorkA
   ncclGenkArgsHandler handler{args};
   ncclDevComm const& comm = handler.comm;
   int const channelId = blockIdx.x;
-  int const treeIndex = channelId % args->kcomm.nTreeChannels;
+  uint32_t treeGroup, treeIndexU;
+  nccl::utility::idivmodFast32(&treeGroup, &treeIndexU, (uint32_t)channelId, (uint32_t)args->kcomm.nTreeChannels,
+                               args->kcomm.nTreeChannels_rcp32);
+  uint32_t dbTreeSideU, searchChannelU;
+  nccl::utility::idivmodFast32(&dbTreeSideU, &searchChannelU, treeIndexU, (uint32_t)args->kcomm.nTreeSearchChannels,
+                               args->kcomm.nTreeSearchChannels_rcp32);
+  int const treeIndex = (int)treeIndexU;
   ncclGenkTree const& tree = args->kcomm.trees[treeIndex];
-  int const dbTreeSide = treeIndex / args->kcomm.nTreeSearchChannels;
-  int const pairChannelId =
-    ncclGenkTreePairChannel(channelId, args->kcomm.nTreeChannels, args->kcomm.nTreeSearchChannels);
+  int const dbTreeSide = (int)dbTreeSideU;
+  // As ncclGenkTreePairChannel().
+  int const pairChannelId = (int)(treeGroup * (uint32_t)args->kcomm.nTreeSearchChannels + searchChannelU);
   // Pair layout: [child0, child1, parent0, parent1, intra0, intra1].
   int const parentIndex = 2 + dbTreeSide;
   int const intraIndex = 4 + dbTreeSide;

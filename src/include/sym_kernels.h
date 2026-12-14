@@ -395,6 +395,9 @@ struct ncclGenkDevComm {
   int nRingChannels; // Distinct ring topologies before copyChannels expansion.
   int nTreeChannels; // Distinct tree topologies before copyChannels expansion.
   int nTreeSearchChannels; // Tree channels before double-tree expansion.
+  uint32_t nRingChannels_rcp32;
+  uint32_t nTreeChannels_rcp32;
+  uint32_t nTreeSearchChannels_rcp32;
   struct ncclGenkRing* rings;
   struct ncclGenkTree* trees;
 };

@@ -32,7 +32,8 @@
 
 namespace pace {
 
-AGComm::AGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl_ring, int rdma_ring, int num_sms, bool use_ring, bool use_graph, bool force_graph_capture, int min_graph_nodes, std::vector<int> topo_key): comm(rank, num_ranks, num_local_ranks, unroll, nvl_ring, rdma_ring, num_sms, std::move(topo_key)), use_ring(use_ring), use_graph(use_graph), force_graph_capture(force_graph_capture), min_graph_nodes(min_graph_nodes) {
+AGComm::AGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl_ring, int rdma_ring, int num_sms, bool use_ring, bool use_graph, bool force_graph_capture, int min_graph_nodes, std::vector<int> topo_key, bool d2d_over_p2p, int kernel_backend, int p2p_domain_size, int zero_sm_rdma_backend): comm(rank, num_ranks, num_local_ranks, unroll, nvl_ring, rdma_ring, num_sms, std::move(topo_key), true, kernel_backend, p2p_domain_size), use_ring(use_ring), use_graph(use_graph), force_graph_capture(force_graph_capture), min_graph_nodes(min_graph_nodes) {
+    comm.transport.zero_sm_rdma_backend_req = static_cast<ZeroSmRdmaBackend>(zero_sm_rdma_backend);
     // The 0SM mem_layout aliases the local send buffer onto recv_area[node_id]
     // using a single ring-depth dimension R. The Python AGComm wrapper already
     // equalizes nvl_ring_size / rdma_ring_size to their max before constructing
@@ -40,12 +41,16 @@ AGComm::AGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl
     // see a consistent layout. nvl_ring/rdma_ring are public members of
     // Comm, so updating them here propagates to every downstream
     // function that reads them.
-    const int R = std::max(nvl_ring, rdma_ring);
+    const int R = (num_sms > 0)
+        ? std::max(2, std::max(nvl_ring, rdma_ring))
+        : std::max(1, std::max(nvl_ring, rdma_ring));
     comm.launch.nvl_ring = R;
     comm.launch.rdma_ring = R;
     nvl_ring = R;
     rdma_ring = R;
     comm.transport.gin_qps = std::max(GIN_QPS, num_sms);
+    comm.transport.request_multimem = (num_sms > 0);
+    comm.transport.multimem_env_name = "PACE_AG_MULTIMEM";
 
     // Defer buffer/gin_sigs sizing to post_connect_fn — runs in Connect()
     // AFTER the NCCL query sets the authoritative topo.nvl_local_ranks (which
@@ -56,33 +61,53 @@ AGComm::AGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl
     // the authoritative value post-Connect) — would set gin_sigs non-zero
     // (conservative num_nodes>1) for a hypernode where gdaki isn't set up.
     const int eng = std::max(1, num_sms);
-    comm.post_connect_fn = [this, unroll, num_sms, eng, R]() {
+    comm.post_connect_fn = [this, unroll, num_sms, eng, R, d2d_over_p2p]() {
         const int num_nodes = comm.topo.num_ranks / comm.topo.nvl_local_ranks;
         const size_t slot_bytes = sizeof(int4) * GIN_CTA_THREADS * unroll;
-        // Buffer layout: num_sms==0 → cord path (single R×num_nodes data block,
-        // send slot aliases recv_area[node_id]); num_sms>0 → ring kernel
-        // (separate send + recv regions, recv = R per rail, replicated per engine).
+        // Buffer layout:
+        //   num_sms == 0 -> cord path (single R x num_nodes data block,
+        //                   send slot aliases recv_area[node_id]).
+        //   num_sms >  0 -> hierarchical rail-aligned ring per SM:
+        //                   [ nvl_recv (R slots if single-node or N_l > 1)
+        //                   | rdma_send (R slots if multi-node)
+        //                   | rdma_recv (R slots if multi-node) ].
         if (num_sms == 0) {
             const size_t per_node = slot_bytes * static_cast<size_t>(R);
             comm.buffer.buffer_bytes = per_node * static_cast<size_t>(num_nodes);
+            comm.transport.host_cord_mode = ZeroSmHostCordMode::AG;
+            comm.transport.host_cord_slot_bytes = slot_bytes;
+            comm.transport.host_cord_ag_use_ring = this->use_ring && (num_nodes > 1);
+            if (d2d_over_p2p) {
+                if (comm.topo.nvl_local_ranks > 1) {
+                    // Exclusively used by our predecessor's serial copy stream.
+                    comm.buffer.scratch_bytes = slot_bytes;
+                } else if (comm.topo.rank == 0) {
+                    printf("[rank %d]: AGComm disabling d2d_over_p2p because effective p2p_domain_size=%d (no local P2P peer)\n",
+                           comm.topo.rank, comm.topo.nvl_local_ranks);
+                }
+            }
         } else {
-            const size_t send_area = slot_bytes * static_cast<size_t>(R);
-            const size_t recv_area = (num_nodes == 1)
+            const size_t nvl_recv_area = (num_nodes == 1 || comm.topo.nvl_local_ranks > 1)
+                ? slot_bytes * static_cast<size_t>(R)
+                : 0;
+            const size_t rdma_send_area = (num_nodes == 1)
                 ? 0
                 : slot_bytes * static_cast<size_t>(R);
-            comm.buffer.buffer_bytes = (send_area + recv_area) * static_cast<size_t>(eng);
+            const size_t rdma_recv_area = (num_nodes == 1)
+                ? 0
+                : slot_bytes * static_cast<size_t>(R);
+            comm.buffer.buffer_bytes = (nvl_recv_area + rdma_send_area + rdma_recv_area)
+                * static_cast<size_t>(eng);
         }
-        // GIN signals: ring kernel (num_sms>0) uses 2 per engine (data + ack);
-        // cord path (num_sms==0) uses 2 per source-node (the cord kernel's
-        // broadcast/ring wait-loops both index by source).
+        // GIN signals: ring kernel (num_sms>0) uses 2 per (SM, WG) up to
+        // AG_RING_MAX_WG WGs per SM (data + ack); cord path (num_sms==0) uses
+        // 2 per source-node (broadcast/ring wait-loops both index by source).
         comm.transport.gin_sigs = (num_nodes == 1)
             ? 0u
-            : static_cast<uint32_t>((num_sms == 0) ? (2 * num_nodes) : (2 * eng));
-#ifdef PACE_TIMEOUT_DEBUG
+            : static_cast<uint32_t>((num_sms == 0) ? (2 * num_nodes) : (AG_RING_GIN_SIGS_PER_ENGINE * eng));
+#ifdef PACE_ARRIVAL_DEBUG
         // Reserve num_ranks GIN sig slots for the kernel-entry arrival debug. Only
-        // meaningful in the multi-node case (single-node has no inter-rank gin
-        // signaling needed for arrival), but allocate unconditionally for layout
-        // simplicity. Base index = end of regular sigs.
+        // enabled when explicitly opted in via PACE_ARRIVAL_DEBUG=1.
         if (comm.transport.gin_sigs > 0) {
             comm.launch.arrival_sig_base = static_cast<int>(comm.transport.gin_sigs);
             comm.transport.gin_sigs += static_cast<uint32_t>(comm.topo.num_ranks);
@@ -135,6 +160,7 @@ std::tuple<std::optional<torch::Tensor>, std::optional<EventHandle>> AGComm::All
             stream_wait(launch_stream, compute_stream);
         }
     }
+    comm.SerializeCrossStream(launch_stream);
 
     // Handle output tensors: use provided tensors or allocate new ones
     // Output pointers are stored in args_cpu[4*i+2]
@@ -168,9 +194,10 @@ std::tuple<std::optional<torch::Tensor>, std::optional<EventHandle>> AGComm::All
                 result = torch::empty({total_out_numel}, dtype(torch::kBFloat16).device(torch::kCUDA));
             }
             int64_t offset = 0;
+            const int64_t out_elem_size = static_cast<int64_t>(result.value().element_size());
             for (int i = 0; i < num_tensors; ++i) {
                 int64_t tensor_out_numel = src[i].numel() * comm.topo.num_ranks;
-                void* out_ptr = reinterpret_cast<void*>(reinterpret_cast<uint8_t*>(result.value().data_ptr()) + offset * src[0].element_size());
+                void* out_ptr = reinterpret_cast<void*>(reinterpret_cast<uint8_t*>(result.value().data_ptr()) + offset * out_elem_size);
                 args_data[4 * i + 2] = reinterpret_cast<uint64_t>(out_ptr);
                 offset += tensor_out_numel;
             }
@@ -205,25 +232,34 @@ std::tuple<std::optional<torch::Tensor>, std::optional<EventHandle>> AGComm::All
     //   num_sms > 0 → allgather_ring_func (SM-resident ring kernel).
     if (comm.launch.num_sms == 0) {
         const bool eff_use_ring = use_ring && (comm.topo.nvl_local_ranks != comm.topo.num_ranks);
+        void* peer_scratch = nullptr;
+        if (comm.buffer.scratch_bytes != 0 && comm.topo.nvl_local_ranks > 1) {
+            const int next = (comm.topo.rank + 1) % comm.topo.nvl_local_ranks;
+            peer_scratch = static_cast<uint8_t*>(comm.buffer.p2p_ptrs[next])
+                         + comm.buffer.buffer_bytes + SIGNAL_BYTES;
+        }
         allgather_zero_sm_func(args_data, num_tensors, comm.buffer.gin_win, comm.buffer.data_buffer,
                       comm.buffer.signal_buffer, comm.buffer.p2p_ptrs, comm.launch.unroll, comm.launch.nvl_ring, comm.launch.rdma_ring,
                       comm.buffer.send_slots, capture_round_n,
                       comm.topo.rank, comm.topo.nvl_local_ranks, comm.topo.num_ranks, comm.launch.mparam, comm.transport.dev_comm,
                       launch_stream, comm.launch.c1_stream,
-                      eff_use_ring, use_graph, force_graph_capture, min_graph_nodes);
+                      eff_use_ring, use_graph, force_graph_capture, min_graph_nodes, peer_scratch,
+                      comm.transport.zero_sm_uses_ib_verbs ? comm.transport.host_cord.get() : nullptr,
+                      comm.launch.host_sync_stream, comm.launch.ack_relay_stream, comm.launch.c2_ack_relay_stream);
     } else {
-        if (comm.topo.nvl_local_ranks != comm.topo.num_ranks) stream_wait(comm.launch.c2_stream, launch_stream);
         allgather_ring_func(args_data, comm.launch.args_gpu, num_tensors, comm.buffer.gin_win, comm.buffer.data_buffer,
                             comm.buffer.signal_buffer, comm.launch.unroll, comm.launch.nvl_ring, comm.launch.rdma_ring,
                             comm.buffer.send_slots, capture_round_n, input_dtype_mapping,
                             comm.topo.rank, comm.topo.nvl_local_ranks, comm.topo.num_ranks, comm.transport.dev_comm,
                             comm.launch.num_sms, launch_stream,
-                            comm.launch.arrival_sig_base, comm.topo.cuda_device_id);
-        if (comm.topo.nvl_local_ranks != comm.topo.num_ranks) stream_wait(launch_stream, comm.launch.c2_stream);
+                            comm.launch.arrival_sig_base, comm.topo.cuda_device_id,
+                            comm.launch.kernel_backend,
+                            comm.buffer.multimem_ptr, comm.buffer.buffer_bytes);
     }
     if (comm.launch.num_sms == 0) {
         stream_wait(launch_stream, comm.launch.c1_stream);
     }
+    comm.RecordLaunchStream(launch_stream);
     if (async) {
         event = EventHandle(launch_stream);
     } else if (launch_stream != compute_stream) {

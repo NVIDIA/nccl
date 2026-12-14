@@ -86,23 +86,30 @@ def _run_strided_validator_checks():
     assert t.is_contiguous()
     v._validate_sg_input(t, 0)
 
-    # valid strided QKV Q passes (fp32 + bf16); strides (G*H*D, D, 1)
+    # valid strided-S, strided-H, and transposed (H, S, D) views pass (fp32 + bf16)
     for S, G, H, D, dtype in [(8, 3, 16, 32, torch.float32), (8, 3, 16, 16, torch.bfloat16)]:
-        q = torch.empty((S, G, H, D), dtype=dtype)[:, 0, :, :]
-        assert not q.is_contiguous()
-        assert q.stride() == (G * H * D, D, 1)
-        v._validate_sg_input(q, 0)
+        q_s = torch.empty((S, G, H, D), dtype=dtype)[:, 0, :, :]
+        assert not q_s.is_contiguous() and q_s.stride() == (G * H * D, D, 1)
+        v._validate_sg_input(q_s, 0)
+
+        q_h = torch.empty((S, H, G, D), dtype=dtype)[:, :, 0, :]
+        assert not q_h.is_contiguous() and q_h.stride() == (H * G * D, G * D, 1)
+        v._validate_sg_input(q_h, 0)
+
+        q_t = torch.empty((H, S, D), dtype=dtype).transpose(0, 1)
+        assert not q_t.is_contiguous() and q_t.stride() == (D, S * D, 1)
+        v._validate_sg_input(q_t, 0)
 
     base = torch.zeros((8, 16, 32), dtype=torch.float32)
     # stride(2) != 1 rejected
     _expect_strided_error(v, base[:, :, ::2], 0, 'stride.2.')
-    # stride(1) != D rejected
-    _expect_strided_error(v, base[:, ::2, :], 0, 'stride.1.')
-    # stride(0) < H*D rejected
+    # stride(1) <= 0 when H > 1 rejected, and unaligned stride(1)*esize rejected
     H, D = 16, 32
     storage = torch.empty((8, 16, 32), dtype=torch.float32)
-    _expect_strided_error(v, torch.as_strided(storage, (4, H, D), (H * D - 1, D, 1)), 0, 'stride.0.')
-    # stride(0)*esize not 16-byte aligned rejected
+    _expect_strided_error(v, torch.as_strided(storage, (4, H, D), (H * D, 0, 1)), 0, 'stride.1.')
+    _expect_strided_error(v, torch.as_strided(storage, (4, H, D), (H * D, D + 1, 1)), 0, 'stride.1..element_size')
+    # stride(0) <= 0 when S > 1 rejected, and unaligned stride(0)*esize rejected
+    _expect_strided_error(v, torch.as_strided(storage, (4, H, D), (0, D, 1)), 0, 'stride.0.')
     _expect_strided_error(v, torch.as_strided(storage, (2, H, D), (H * D + 1, D, 1)), 0, 'stride.0..element_size')
     # size(2)*esize not 16-byte aligned rejected (isolated from the other terms)
     H, D = 16, 6

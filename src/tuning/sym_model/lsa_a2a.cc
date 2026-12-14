@@ -339,7 +339,6 @@ static double lsaA2AAllGatherCtaScale(const struct ncclSymkLsaA2AKernelTuningPar
 
 static const struct ncclSymkLsaA2AKernelTuningParameters* lsaA2AParametersForKernel(
   const struct ncclTuningInput_t* input, enum ncclSymkKernelId kernelId) {
-  if (input->comm->nRanks < 2 || input->nWorks != 1) return nullptr;
   const struct ncclSymkLsaA2AArchTuningParameters* archTuning = lsaA2AArchTuningForComm(input->comm);
   if (archTuning == nullptr) return nullptr;
   int arIndex = lsaA2AAllReduceKernelIndex(kernelId);
@@ -382,10 +381,12 @@ ncclResult_t ncclSymkLsaA2AModel(const struct ncclTuningInput_t* input, enum ncc
                                  int requestedCtas, float* timeUs, bool* modeled, float* selectionCostPercent) {
   *modeled = false;
   *timeUs = 0.0f;
-  if (requestedCtas < 1) return ncclSuccess;
+  int nRanks = input->comm->nRanks;
+  if (input->nWorks < 1) return ncclSuccess;
   int typeSize = ncclTypeSize(input->datatype);
   if (typeSize <= 0 || input->count > std::numeric_limits<size_t>::max() / typeSize) return ncclSuccess;
-  size_t logicalBytes = input->count * typeSize;
+  // Legacy grouped tuning carries the aggregate bytes separately from the first work's count.
+  size_t logicalBytes = input->nWorks > 1 ? input->nBytes : input->count * typeSize;
   if (logicalBytes == 0) return ncclSuccess;
   const struct ncclSymkLsaA2AKernelTuningParameters* tuning = lsaA2AParametersForKernel(input, kernelId);
   if (tuning == nullptr) return ncclSuccess;
@@ -401,7 +402,6 @@ ncclResult_t ncclSymkLsaA2AModel(const struct ncclTuningInput_t* input, enum ncc
     kernelId == ncclSymkKernelId_AllGather_TmaSTMC || kernelId == ncclSymkKernelId_AllGather_STMC ||
     kernelId == ncclSymkKernelId_ReduceScatter_LDMC || kernelId == ncclSymkKernelId_AllReduce_RSxLDMC_AGxSTMC;
   bool isAllReduceLoadStore = isAllReduceUnicast || (isLoadStoreMulticast && input->func == ncclFuncAllReduce);
-  int nRanks = input->comm->nRanks;
   double rankLatencyUs = (nRanks - 1) * tuning->rankLatencyUs;
   double rankEfficiency = tuning->peakRankEfficiency ? (double)(nRanks - 1) / nRanks : 1.0;
   // AR counts reduction loads and distribution stores; multicast splits CTA work across ranks.
@@ -440,7 +440,8 @@ ncclResult_t ncclSymkLsaA2AModel(const struct ncclTuningInput_t* input, enum ncc
     ctaComputeTimeUs = logicalBytes / (scaledCtas * tuning->llCtaBw * bytesPerUsPerGbps);
   }
   // AR's fabric traffic excludes the local share; multicast uses the shared rank-efficiency flag.
-  double peakTransferTimeUs = peakCopies * logicalBytes / (peakBandwidthGbps * rankEfficiency * bytesPerUsPerGbps);
+  double peakTransferTimeUs =
+    peakCopies == 0.0 ? 0.0 : peakCopies * logicalBytes / (peakBandwidthGbps * rankEfficiency * bytesPerUsPerGbps);
   double bandwidthBoundTimeUs = exposeCtaComputeTime ?
                                   ctaComputeTimeUs + std::max(ctaTransferTimeUs, peakTransferTimeUs) :
                                   std::max(ctaComputeTimeUs + ctaTransferTimeUs, peakTransferTimeUs);

@@ -333,13 +333,12 @@ void rasDiagnosticsCancelTarget(void* target) {
 
 // RAS_COLL_DIAG init hook: runs on every peer handling the request. Builds this peer's diagnostics payload,
 // scoped by the filter carried in the request.
-ncclResult_t rasCollDiagInit(struct rasCollRequest** pReq, size_t* pReqLen, char** pData, int* pNData) {
+ncclResult_t rasCollDiagInit(const struct rasCollRequest* req, char** pData, int* pNData) {
   struct rasDiagnosticsContext ctx = {};
 
-  ctx.hasCommFilter = (*pReq)->diag.hasCommFilter;
-  if (ctx.hasCommFilter) ctx.commFilter = (*pReq)->diag.commFilter;
+  ctx.hasCommFilter = req->diag.hasCommFilter;
+  if (ctx.hasCommFilter) ctx.commFilter = req->diag.commFilter;
 
-  *pReqLen = rasCollDataLength(RAS_COLL_DIAG);
   NCCLCHECK(rasDiagnosticsCollectLocalPeerPayload(&ctx, pData, pNData));
   return ncclSuccess;
 }

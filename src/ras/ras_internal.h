@@ -562,6 +562,7 @@ ncclResult_t rasMsgAlloc(struct rasMsg** msg, size_t msgLen);
 void rasMsgFree(struct rasMsg* msg);
 void rasConnEnqueueMsg(struct rasConnection* conn, struct rasMsg* msg, size_t msgLen, bool front = false);
 ncclResult_t rasConnSendMsg(struct rasConnection* conn, bool* closed, bool* allSent);
+void rasConnFlush(struct rasConnection* conn);
 ncclResult_t rasMsgRecv(struct rasSocket* sock, struct rasMsg** msg, bool* closed);
 ncclResult_t rasMsgHandle(struct rasMsg* msg, struct rasSocket* sock);
 void rasMsgHandleBCDeadPeer(struct rasCollRequest** pReq, size_t* pReqLen, bool* pDone);

@@ -134,7 +134,7 @@ void rasDiagnosticsClientCleanup(struct rasClient* client);
 
 // RAS_COLL_DIAG collective hooks (variable-size gather to the requester). Implemented in diagnostics.cc and dispatched
 // from collectives.cc, following the RAS_COLL_COMMS *Init/*Merge pattern.
-ncclResult_t rasCollDiagInit(struct rasCollRequest** pReq, size_t* pReqLen, char** pData, int* pNData);
+ncclResult_t rasCollDiagInit(const struct rasCollRequest* req, char** pData, int* pNData);
 ncclResult_t rasCollDiagMerge(struct rasCollective* coll, struct rasMsg* msg);
 // Locally-initiated completion: summarizes the gathered peer payloads owned by the client.
 ncclResult_t rasDiagnosticsResume(struct rasClient* client);

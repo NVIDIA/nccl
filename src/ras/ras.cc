@@ -362,6 +362,17 @@ void rasConnEnqueueMsg(struct rasConnection* conn, struct rasMsg* msg, size_t ms
   }
 }
 
+// Sends what is queued on a connection now instead of at the next poll.  Leftovers and errors are left to the main
+// loop's POLLOUT handling.
+void rasConnFlush(struct rasConnection* conn) {
+  bool closed = false;
+  bool allSent = false;
+  if (conn == nullptr || conn->sock == nullptr || conn->sock->status != RAS_SOCK_READY) return;
+  if (rasConnSendMsg(conn, &closed, &allSent) != ncclSuccess || closed || !allSent) return;
+  conn->sock->lastSendTime = clockNano();
+  rasPfds[conn->sock->pfd].events &= ~POLLOUT;
+}
+
 // Attempts to send the queued RAS messages to another RAS thread.
 ncclResult_t rasConnSendMsg(struct rasConnection* conn, bool* closed, bool* allSent) {
   struct rasMsgMeta* meta;

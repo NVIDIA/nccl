@@ -136,12 +136,8 @@ ncclResult_t rasNetSendCollReq(const struct rasCollRequest* req, bool* pAllDone,
     // peers do not have to wait for a timeout.
     if (req->type == RAS_COLL_CONNS) (void)rasCollConnsInit(&reqMod, &reqLen, &coll->data, &coll->nData);
     else if (req->type == RAS_COLL_COMMS) (void)rasCollCommsInit(&reqMod, &reqLen, &coll->data, &coll->nData);
-    else if (req->type == RAS_COLL_DIAG) {
-      ncclResult_t ret = rasCollDiagInit(&reqMod, &reqLen, &coll->data, &coll->nData);
-      if (ret != ncclSuccess) {
-        WARN("RAS diagnostics collective initialization failed (%d); continuing with empty local response", ret);
-      }
-    }
+    // RAS_COLL_DIAG collects its local payload after forwarding the request.
+    else if (req->type == RAS_COLL_DIAG) reqLen = rasCollDataLength(RAS_COLL_DIAG);
   } else {
     // req->type < RAS_COLL_CONNS
     // Add the info to the collective message history.
@@ -163,6 +159,15 @@ ncclResult_t rasNetSendCollReq(const struct rasCollRequest* req, bool* pAllDone,
 
   (void)rasLinkSendCollReq(&rasNextLink, coll, reqMod, reqLen, fromConn);
   (void)rasLinkSendCollReq(&rasPrevLink, coll, reqMod, reqLen, fromConn);
+
+  if (coll && coll->type == RAS_COLL_DIAG) {
+    // Gathering the local payload is slow; doing it before forwarding would add it up at every hop of the RAS network.
+    for (int i = 0; i < coll->nFwdSent; i++) rasConnFlush(coll->fwdConns[i]);
+    ncclResult_t ret = rasCollDiagInit(req, &coll->data, &coll->nData);
+    if (ret != ncclSuccess) {
+      WARN("RAS diagnostics collective initialization failed (%d); continuing with empty local response", ret);
+    }
+  }
 
   if (coll && pAllDone) *pAllDone = (coll->nFwdSent == coll->nFwdRecv);
 exit:

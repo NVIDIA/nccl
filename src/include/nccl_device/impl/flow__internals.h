@@ -53,6 +53,12 @@ struct ncclFlowBase {
                                   ncclSymPtr<T> input, ncclSymPtr<T> output, SrcLambda srcLambda, int nSrc,
                                   DstLambda dstLambda, int nDst, RedOp const& redOp, size_t nElts);
 
+  // Simple splits only chunks of at least this many bytes; the default splits every chunk. Every rank must pass
+  // the same value.
+  NCCL_DEVICE_INLINE void setSimpleTwoSliceMinBytes(size_t bytes) {
+    simpleTwoSliceMinBytes = bytes;
+  }
+
 protected:
   enum {
     RoleWorker,
@@ -76,6 +82,9 @@ protected:
   ncclCoopWarpSpan workers;
   ncclCoopWarpSpan partThreads;
   bool hasSyncedPart; // The part has taken a barrier; LL takes none at construction.
+  // True on an all-LSA communicator. Decided per communicator so that both ends of a connection slice alike.
+  bool simpleTwoSlice;
+  size_t simpleTwoSliceMinBytes;
 
   NCCL_DEVICE_INLINE void initShmem();
   NCCL_DEVICE_INLINE static int threadRole(int nWorkerWarps, int nSendPeers, int nRecvPeers, int nParts, int part,

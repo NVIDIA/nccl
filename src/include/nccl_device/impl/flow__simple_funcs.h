@@ -42,8 +42,20 @@ NCCL_DEVICE_INLINE void ncclFlowBase<Backend, SlicesPerChunk, MaxPeers>::process
   ncclFlowPartShmem& shmem = *partShmem;
   int const sliceSteps = ncclFlowFifoSlots / nSlices;
   assert((stepSize * sliceSteps) % sizeof(T) == 0);
-  size_t const sliceElts = stepSize * sliceSteps / sizeof(T);
-  int const nChunkSlices = (int)nccl::utility::divUp(nElts, sliceElts);
+  size_t const nominalSliceElts = stepSize * sliceSteps / sizeof(T);
+  size_t sliceElts = nominalSliceElts;
+  // Two half-slices let consecutive hops overlap. A caller may keep chunks below a minimum whole.
+  if (SlicesPerChunk > 1 && simpleTwoSlice && nElts * sizeof(T) >= simpleTwoSliceMinBytes) {
+    // Sized as the legacy kernels size a slice (ncclSimpleSliceSize): a multiple of 16 elements, and at least 1/32
+    // of the nominal slice.
+    size_t const alignedSliceElts = nccl::utility::divUp(nElts, 16 * SlicesPerChunk) * 16;
+    sliceElts = alignedSliceElts > nominalSliceElts / 32 ? alignedSliceElts : nominalSliceElts / 32;
+    if (sliceElts > nominalSliceElts) sliceElts = nominalSliceElts;
+  }
+  int const nChunkSlices = SlicesPerChunk == 1 ? 1 :
+                           SlicesPerChunk == 2 ? (nElts > sliceElts ? 2 : 1) :
+                                                 (int)nccl::utility::divUp(nElts, sliceElts);
+  assert(nElts <= nChunkSlices * sliceElts);
   assert(nChunkSlices <= SlicesPerChunk);
   bool const isWorker = role == RoleWorker || role == RoleSendWait || role == RoleRecvWait;
   int const chunkSendPeers = Send ? nSendPeers : 0;

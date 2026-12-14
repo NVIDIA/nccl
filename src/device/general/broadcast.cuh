@@ -31,6 +31,7 @@ __device__ __forceinline__ void ncclGenkRun_Broadcast_Ring_Body(ncclGenkDevWorkA
   auto const flowConfig = ncclGenkRingConfig<Protocol>(args->kcomm, channelId, ncclGenkGinMaskTag<GinMask>{});
   ncclFlowProcessor<GinMask, nSlicesPerChunk, maxPeers, Protocol, FlowOps> flow(
     FlowOps{}, comm, flowConfig, sendPeers, nPeers, recvPeers, nPeers, channelId, nWorkerWarps, flowShmem);
+  flow.setSimpleTwoSliceMinBytes(ncclGenkRingChainTwoSliceMinBytes);
   int const minChunkElts = args->minChunkPayloadBytes;
   constexpr int maxChunkElts = ProtocolTraits::RingChunkPayloadBytes;
   using DirectSend = typename ProtocolTraits::DirectSend;

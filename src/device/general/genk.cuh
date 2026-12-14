@@ -15,6 +15,10 @@
 #include "../common_kernel.h"
 #include <type_traits>
 
+// Ring Broadcast and Reduce keep a Simple chunk below this size in one slice. They pass a chunk down the whole
+// ring, and below this size the barrier of a second slice costs more than the overlap of the hops gains.
+constexpr size_t ncclGenkRingChainTwoSliceMinBytes = 768 << 10;
+
 template <ncclFlowProtocol Protocol>
 struct ncclGenkProtocolTraits;
 

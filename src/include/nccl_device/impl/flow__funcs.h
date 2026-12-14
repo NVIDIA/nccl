@@ -319,6 +319,8 @@ NCCL_DEVICE_INLINE ncclFlowProcessor<GinBackendMask, SlicesPerChunk, MaxPeers, P
          ncclFlowThreadPart(nWorkerWarps, nParts, partWorkerWarps, ncclFlowGetSignalWarpsPerPart(Protocol)),
          sendIndices, recvIndices, shmem, partWorkerWarps),
     conn(), operations(ops) {
+  this->simpleTwoSlice = (comm.ginContextCount == 0 || comm.lsaSize == comm.nRanks);
+  this->simpleTwoSliceMinBytes = 0;
   assert(0 < config.nSlices);
   assert(SlicesPerChunk <= config.nSlices);
   assert(0 < nParts && nParts <= NCCL_FLOW_MAX_PARTS);

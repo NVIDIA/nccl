@@ -31,6 +31,7 @@ ncclResult_t ncclSymkLsaBaseModel(struct ncclTuningInput_t* input, enum ncclSymk
                                   int nBlocks, struct ncclSymkLsaEstimate* estimate, bool* modeled);
 
 ncclResult_t ncclSymkLsaA2AModel(const struct ncclTuningInput_t* input, enum ncclSymkKernelId kernelId,
-                                 int requestedCtas, float* timeUs, bool* modeled);
+                                 int requestedCtas, float* timeUs, bool* modeled,
+                                 float* selectionCostPercent = nullptr);
 
 #endif // NCCL_INT_SYM_MODEL_MODEL_H_

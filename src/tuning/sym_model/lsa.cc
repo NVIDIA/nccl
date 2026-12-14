@@ -17,12 +17,9 @@
 static ncclResult_t evaluateLsaEstimate(struct ncclTuningInput_t* input, enum ncclSymkKernelId kernelId, size_t nBytes,
                                         int nBlocks, struct ncclSymkLsaEstimate* estimate, bool* modeled) {
   float selectionCostPercent = 0.0250f;
-  NCCLCHECK(ncclSymkLsaA2AModel(input, kernelId, nBlocks, &estimate->timeUs, modeled));
+  NCCLCHECK(ncclSymkLsaA2AModel(input, kernelId, nBlocks, &estimate->timeUs, modeled, &selectionCostPercent));
   if (*modeled) {
     estimate->ctaSelectionTimeUs = estimate->timeUs;
-    bool lowerCtaPenalty = input->func == ncclFuncAllReduce ||
-                           (RUBIN_AND_LATER(input->comm->minCompCap) && input->func == ncclFuncReduceScatter);
-    selectionCostPercent = lowerCtaPenalty ? 0.0100f : 0.0200f;
   } else {
     NCCLCHECK(ncclSymkLsaBaseModel(input, kernelId, nBytes, nBlocks, estimate, modeled));
     if (!*modeled) return ncclSuccess;

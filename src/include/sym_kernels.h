@@ -398,6 +398,7 @@ struct ncclGenkDevComm {
   uint32_t nRingChannels_rcp32;
   uint32_t nTreeChannels_rcp32;
   uint32_t nTreeSearchChannels_rcp32;
+  uint64_t nRanks_rcp64;
   struct ncclGenkRing* rings;
   struct ncclGenkTree* trees;
 };

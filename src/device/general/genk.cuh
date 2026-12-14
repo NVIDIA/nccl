@@ -185,6 +185,7 @@ NCCL_DEVICE_INLINE ncclFlowConfig<GinBackendMask> ncclGenkTreeConfig(ncclGenkDev
 
 static_assert(ncclSymkMaxBlocks <= 64, "nccl::utility::idivRcp64_upto64 requires nBlocks <= 64");
 static_assert(ncclGenkRingSimpleChannelSize < (1ULL << 26), "64 * maxChunkElts must fit in uint32_t");
+static_assert(ncclGenkTreeSimpleSliceBytes < (1ULL << 26), "64 * maxChunkElts must fit in uint32_t");
 
 // ceil(x / y) with yrcp = idivRcp64(y). Unlike idivFast64, it keeps a 64-bit quotient.
 NCCL_DEVICE_INLINE uint64_t ncclGenkDivUpFast64(uint64_t x, uint64_t y, uint64_t yrcp) {

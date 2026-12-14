@@ -282,6 +282,7 @@ ncclResult_t ncclGenkInitEnd(struct ncclComm* comm) {
     genk->nTreeChannels_rcp32 = genk->nTreeChannels > 0 ? nccl::utility::idivRcp32((uint32_t)genk->nTreeChannels) : 0;
     genk->nTreeSearchChannels_rcp32 =
       genk->nTreeSearchChannels > 0 ? nccl::utility::idivRcp32((uint32_t)genk->nTreeSearchChannels) : 0;
+    genk->nRanks_rcp64 = genk->devComm.nRanks > 0 ? nccl::utility::idivRcp64((uint64_t)genk->devComm.nRanks) : 0;
 
     NCCLCHECK(ncclGenkInitRingTopology(comm));
     NCCLCHECK(ncclGenkInitTreeTopology(comm));

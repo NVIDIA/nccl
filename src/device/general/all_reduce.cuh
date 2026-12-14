@@ -50,10 +50,15 @@ __device__ __forceinline__ void ncclGenkRun_AllReduce_Ring_Body(ncclGenkDevWorkA
     bool const sendLsa = ncclDevCommCanGetPeerPointer(comm, sendWorld);
     // Balance all required revolutions across CTAs and ranks instead of
     // filling the first revolutions and leaving a lightly populated tail.
-    size_t const chunksPerRevolution = (size_t)nBlocks * nRanks;
-    size_t const maxRevolutionElts = chunksPerRevolution * maxChunkElts;
-    size_t const nRevolutions = divUp(nElts, maxRevolutionElts);
-    size_t chunkElts = alignUp(divUp(nElts, chunksPerRevolution * nRevolutions), 16);
+    // ceil(a / (b * c)) == ceil(ceil(a / b) / c): divide by nBlocks, nRanks and nRevolutions in turn.
+    size_t const shareElts =
+      ncclGenkDivUpFast64(ncclGenkDivUpUpto64(nElts, nBlocks), (size_t)nRanks, args->kcomm.nRanks_rcp64);
+    size_t rawChunkElts = shareElts;
+    if (shareElts > (size_t)maxChunkElts) {
+      size_t const nRevolutions = divUp(shareElts, (size_t)maxChunkElts);
+      rawChunkElts = ncclGenkDivUpRounds(shareElts, nRevolutions, (size_t)maxChunkElts);
+    }
+    size_t chunkElts = alignUp(rawChunkElts, 16);
     if (chunkElts < minChunkElts) chunkElts = minChunkElts;
     if (chunkElts > maxChunkElts) chunkElts = maxChunkElts;
     size_t gridOffset = 0;
@@ -256,10 +261,14 @@ __device__ __forceinline__ void ncclGenkRun_AllReduce_Tree_Body(ncclGenkDevWorkA
     bool const directDownLsa = direct && tree.downLsa != -1;
     // Avoid a lightly populated final round when one chunk cannot cover this
     // CTA's entire share of the operation.
-    size_t const chunksPerRound = (size_t)nBlocks;
-    size_t const maxRoundElts = chunksPerRound * maxChunkElts;
-    size_t const nRounds = divUp(nElts, maxRoundElts);
-    size_t chunkElts = alignUp(divUp(nElts, chunksPerRound * nRounds), 16);
+    // ceil(a / (b * c)) == ceil(ceil(a / b) / c): divide by nBlocks and nRounds in turn.
+    size_t const shareElts = ncclGenkDivUpUpto64(nElts, nBlocks);
+    size_t rawChunkElts = shareElts;
+    if (shareElts > (size_t)maxChunkElts) {
+      size_t const nRounds = divUp(shareElts, (size_t)maxChunkElts);
+      rawChunkElts = ncclGenkDivUpRounds(shareElts, nRounds, (size_t)maxChunkElts);
+    }
+    size_t chunkElts = alignUp(rawChunkElts, 16);
     if (chunkElts < minChunkElts) chunkElts = minChunkElts;
     if (chunkElts > maxChunkElts) chunkElts = maxChunkElts;
 

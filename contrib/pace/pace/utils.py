@@ -1,3 +1,4 @@
+import os
 import torch
 import torch.distributed as dist
 from typing import Any, Optional, Tuple, Union
@@ -134,6 +135,31 @@ class EventOverlap:
             self.event.current_stream_wait()
         self.extra_tensors = None
 
+_ZERO_SM_RDMA_BACKEND_CODES = {
+    "auto": 0,
+    "ib_verbs": 1,
+    "gin_cord": 2,
+}
+
+
+def resolve_zero_sm_rdma_backend_code(rdma_backend: str) -> int:
+    """Validate and resolve 0SM RDMA backend code, honoring PACE_ZERO_SM_RDMA_BACKEND."""
+    if rdma_backend not in _ZERO_SM_RDMA_BACKEND_CODES:
+        raise ValueError(
+            f"Invalid rdma_backend={rdma_backend!r}; "
+            f"expected one of {tuple(_ZERO_SM_RDMA_BACKEND_CODES)}"
+        )
+    env_val = os.environ.get("PACE_ZERO_SM_RDMA_BACKEND", "").strip()
+    if env_val:
+        if env_val not in _ZERO_SM_RDMA_BACKEND_CODES:
+            raise ValueError(
+                f"Invalid PACE_ZERO_SM_RDMA_BACKEND={env_val!r}; "
+                f"expected one of {tuple(_ZERO_SM_RDMA_BACKEND_CODES)}"
+            )
+        return _ZERO_SM_RDMA_BACKEND_CODES[env_val]
+    return _ZERO_SM_RDMA_BACKEND_CODES[rdma_backend]
+
+
 @dataclass
 class AGZeroSMConfig:
     """Knobs for the 0-SM (``num_sms == 0``) All-Gather cord path.
@@ -158,15 +184,92 @@ class AGZeroSMConfig:
     # (few memcpys) pay the capture+instantiate tax without recouping it from
     # cached launches, so they fall back to direct submission.
     min_graph_nodes: int = 32
+    # Stage local copies through the next NVLink peer instead of doing D2D.
+    # Collective setting; ignored when there is no peer in the local LSA team.
+    d2d_over_p2p: bool = False
+    # Multi-node 0-SM RDMA transport backend: "auto", "ib_verbs", or "gin_cord".
+    # Overridable at runtime via PACE_ZERO_SM_RDMA_BACKEND.
+    rdma_backend: str = "auto"
+
+    def __post_init__(self) -> None:
+        if self.rdma_backend not in _ZERO_SM_RDMA_BACKEND_CODES:
+            raise ValueError(
+                f"Invalid rdma_backend={self.rdma_backend!r}; "
+                f"expected one of {tuple(_ZERO_SM_RDMA_BACKEND_CODES)}"
+            )
+
+    def rdma_backend_code(self) -> int:
+        return resolve_zero_sm_rdma_backend_code(self.rdma_backend)
+
+
+@dataclass
+class SGZeroSMConfig:
+    """Knobs for the 0-SM (``num_sms == 0``) Scatter-Gather path."""
+
+    use_graph: bool = False
+    force_graph_capture: bool = False
+    min_graph_nodes: int = 32
+    d2d_over_p2p: bool = False
+    # Multi-node 0-SM RDMA transport backend: "auto", "ib_verbs", or "gin_cord".
+    # Overridable at runtime via PACE_ZERO_SM_RDMA_BACKEND.
+    rdma_backend: str = "auto"
+
+    def __post_init__(self) -> None:
+        if self.rdma_backend not in _ZERO_SM_RDMA_BACKEND_CODES:
+            raise ValueError(
+                f"Invalid rdma_backend={self.rdma_backend!r}; "
+                f"expected one of {tuple(_ZERO_SM_RDMA_BACKEND_CODES)}"
+            )
+
+    def rdma_backend_code(self) -> int:
+        return resolve_zero_sm_rdma_backend_code(self.rdma_backend)
+
+
+_KERNEL_BACKEND_CODES = {
+    "auto": 0,
+    "tma": 1,
+    "thread": 2,
+}
+
+
+def resolve_p2p_domain_size(p2p_domain_size: int = 0) -> int:
+    """Resolve effective P2P domain size override (0 = auto-detect from NCCL LSA team).
+
+    When ``p2p_domain_size == 0``, falls back to env var ``PACE_P2P_DOMAIN_SIZE``
+    if set. Raises ``ValueError`` for negative or non-integer values.
+    """
+    if isinstance(p2p_domain_size, bool) or not isinstance(p2p_domain_size, int) or p2p_domain_size < 0:
+        raise ValueError(
+            f"Invalid p2p_domain_size={p2p_domain_size!r}; expected integer >= 0 (0 = auto-detect)"
+        )
+    if p2p_domain_size > 0:
+        return p2p_domain_size
+    raw = os.environ.get("PACE_P2P_DOMAIN_SIZE")
+    if raw is None:
+        return 0
+    trimmed = raw.strip()
+    if not trimmed:
+        return 0
+    try:
+        val = int(trimmed, 10)
+    except ValueError as exc:
+        raise ValueError(
+            f"Invalid PACE_P2P_DOMAIN_SIZE={raw!r}; expected integer >= 0 (0 = auto-detect)"
+        ) from exc
+    if val < 0:
+        raise ValueError(
+            f"Invalid PACE_P2P_DOMAIN_SIZE={raw!r}; expected integer >= 0 (0 = auto-detect)"
+        )
+    return val
 
 
 @dataclass
 class CommConfig:
-    """Tuning knobs shared by all four collectives (one dataclass, no subclasses).
+    """Tuning knobs shared by all three collectives (one dataclass, no subclasses).
 
     Fields not relevant to a given collective are ignored by it (e.g.
-    ``ag_zero_sm`` is AG-only, ``use_wg`` is RS-only). SG always uses the
-    data-ring."""
+    ``ag_zero_sm`` is AG-only, ``sg_zero_sm`` is SG-only, ``use_wg`` is
+    RS-only). SG always uses the data-ring."""
 
     slot_unroll: int = 16
     nvl_ring_size: int = 4
@@ -177,6 +280,36 @@ class CommConfig:
     # Hint for reduce-scatter to use warp-group primitives, which can be more
     # efficient for small messages.
     use_wg: bool = False
+    # SG-only: 0-SM (num_sms == 0) knobs (CUDA-graph mode, d2d_over_p2p).
+    sg_zero_sm: SGZeroSMConfig = field(default_factory=SGZeroSMConfig)
+    # Kernel data-movement backend: "auto", "tma", or "thread".
+    kernel_backend: str = "auto"
+    # Optional P2P domain size override (0 = auto-detect from NCCL LSA team size;
+    # falls back to env var PACE_P2P_DOMAIN_SIZE when 0).
+    p2p_domain_size: int = 0
+
+    def __post_init__(self) -> None:
+        if self.kernel_backend not in _KERNEL_BACKEND_CODES:
+            raise ValueError(
+                f"Invalid kernel_backend={self.kernel_backend!r}; "
+                f"expected one of {tuple(_KERNEL_BACKEND_CODES)}"
+            )
+        if isinstance(self.p2p_domain_size, bool) or not isinstance(self.p2p_domain_size, int) or self.p2p_domain_size < 0:
+            raise ValueError(
+                f"Invalid p2p_domain_size={self.p2p_domain_size!r}; "
+                f"expected integer >= 0 (0 = auto-detect)"
+            )
+
+    def kernel_backend_code(self) -> int:
+        if self.kernel_backend not in _KERNEL_BACKEND_CODES:
+            raise ValueError(
+                f"Invalid kernel_backend={self.kernel_backend!r}; "
+                f"expected one of {tuple(_KERNEL_BACKEND_CODES)}"
+            )
+        return _KERNEL_BACKEND_CODES[self.kernel_backend]
+
+    def resolved_p2p_domain_size(self) -> int:
+        return resolve_p2p_domain_size(self.p2p_domain_size)
 
 
 class BaseComm:
@@ -223,3 +356,18 @@ class BaseComm:
         """Return the comm's internal stream as a torch.cuda.Stream."""
         stream_id, device_index, device_type = self.runtime.get_stream()
         return torch.cuda.Stream(stream_id=stream_id, device_index=device_index, device_type=device_type)
+
+    @property
+    def p2p_domain_size(self) -> int:
+        """Effective P2P domain size (topo.nvl_local_ranks)."""
+        return self.runtime.p2p_domain_size
+
+    @property
+    def num_p2p_domains(self) -> int:
+        """Effective number of logical P2P domains (topo.n_lsa_teams)."""
+        return self.runtime.num_p2p_domains
+
+    @property
+    def nccl_lsa_team_size(self) -> int:
+        """Hardware/NCCL LSA team size before any p2p_domain_size override."""
+        return self.runtime.nccl_lsa_team_size

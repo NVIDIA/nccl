@@ -1,6 +1,8 @@
 #ifndef PACE_KERNELS_INCLUDE_AG_RING_CUH
 #define PACE_KERNELS_INCLUDE_AG_RING_CUH
 
+#include <cuda.h>
+#include <cuda_runtime.h>
 #include "device/common.cuh"
 #include "collective/ag/ag_zero_sm.cuh"  // for AGCOMM_INPUT_DTYPE_MAPPING_{NONE,FP32_TO_BF16}
 
@@ -72,19 +74,23 @@ void allgather_ring_func(
     ncclDevComm dev_comm,
     int num_sms,
     cudaStream_t stream,
-    int arrival_sig_base = 0, int cuda_device_id = 0);
+    int arrival_sig_base = 0, int cuda_device_id = 0,
+    int kernel_backend = 0,
+    void* multimem_ptr = nullptr, size_t buffer_bytes = 0);
 
 // 0SM Multi-node Ring AllGather: handled by `allgather_zero_sm_func` with
 // `use_ring=true`. The cord kernel's send/forward shape switches from
 // broadcast to a per-rail ring; buffers and signals stay non-ring.
 
-// Per-SM GIN signal count (2: rdma_data, rdma_ack).
-constexpr int AG_RING_GIN_SIGS_PER_ENGINE = 2;
-inline __host__ __device__ uint32_t ag_ring_rdma_data_sig(uint32_t sm_id) {
-    return sm_id * AG_RING_GIN_SIGS_PER_ENGINE + 0;
+// Per-SM GIN signal count: 2 (rdma_data, rdma_ack) per WG, up to AG_RING_MAX_WG WGs.
+constexpr int AG_RING_MAX_WG = 4;
+constexpr int AG_RING_GIN_SIGS_PER_WG = 2;
+constexpr int AG_RING_GIN_SIGS_PER_ENGINE = AG_RING_GIN_SIGS_PER_WG * AG_RING_MAX_WG;
+inline __host__ __device__ uint32_t ag_ring_rdma_data_sig(uint32_t sm_id, uint32_t wg = 0) {
+    return (sm_id * AG_RING_MAX_WG + wg) * AG_RING_GIN_SIGS_PER_WG + 0;
 }
-inline __host__ __device__ uint32_t ag_ring_rdma_ack_sig(uint32_t sm_id) {
-    return sm_id * AG_RING_GIN_SIGS_PER_ENGINE + 1;
+inline __host__ __device__ uint32_t ag_ring_rdma_ack_sig(uint32_t sm_id, uint32_t wg = 0) {
+    return (sm_id * AG_RING_MAX_WG + wg) * AG_RING_GIN_SIGS_PER_WG + 1;
 }
 
 }  // namespace pace

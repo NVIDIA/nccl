@@ -3,7 +3,7 @@ import torch.distributed as dist
 from typing import List, Tuple, Union, Optional
 
 import pace_cpp
-from ..utils import EventOverlap, CommConfig, BaseComm
+from ..utils import EventOverlap, CommConfig, BaseComm, resolve_p2p_domain_size
 import copy
 
 class RSComm(BaseComm):
@@ -16,32 +16,47 @@ class RSComm(BaseComm):
                 num_local_ranks: the number of local ranks in a node.
         """
         if config is None:
-            self.config = self.get_recommended_config(num_local_ranks, group.size())
+            env_p2p = resolve_p2p_domain_size(0)
+            eff_local = env_p2p if (0 < env_p2p <= num_local_ranks and group.size() % env_p2p == 0) else num_local_ranks
+            self.config = self.get_recommended_config(eff_local, group.size())
+            self.config.p2p_domain_size = env_p2p
         else:
             self.config = copy.deepcopy(config)
         super().__init__(group, num_local_ranks)
 
     def _build_runtime(self, topo_key):
         c = self.config
-        return pace_cpp.RSComm(self.rank, self.num_ranks, self.num_local_ranks, c.slot_unroll, c.nvl_ring_size, c.rdma_ring_size, c.num_sms, c.use_wg, topo_key)
+        return pace_cpp.RSComm(
+            self.rank, self.num_ranks, self.num_local_ranks, c.slot_unroll,
+            c.nvl_ring_size, c.rdma_ring_size, c.num_sms, c.use_wg, topo_key,
+            c.kernel_backend_code(), c.resolved_p2p_domain_size(),
+        )
 
     @staticmethod
-    def get_recommended_config(num_local_ranks: int, num_ranks: int) -> CommConfig:
+    def get_recommended_config(num_local_ranks: int, num_ranks: int, num_sms: Optional[int] = None) -> CommConfig:
         """
         Get recommended RSComm config.
         """
+        def _default_sms() -> int:
+            # Align with NCCL's 32-SM intranode/MNNVL budget on Hopper/Blackwell
+            # (NCCL uses 32 SMs for Ring/SendRecv and 24 SMs for NVLS).
+            return 32
+
         if num_local_ranks == 1:
             if num_local_ranks != num_ranks:
-                return CommConfig(64, 2, 2, 8)
+                sms = 16 if num_sms is None else num_sms
+                return CommConfig(slot_unroll=16, nvl_ring_size=0, rdma_ring_size=8, num_sms=sms, use_wg=True)
             else:
-                return CommConfig(64, 4, 0, 32)
+                sms = _default_sms() if num_sms is None else num_sms
+                return CommConfig(slot_unroll=32, nvl_ring_size=4, rdma_ring_size=0, num_sms=sms, use_wg=True)
         else:
+            sms = _default_sms() if num_sms is None else num_sms
             if num_local_ranks != num_ranks:
-                # Multi-node: keep prior tuning for the legacy path; ring path
-                # has not been multi-node-tuned yet.
-                return CommConfig(24, 2, 2, 32)
+                unroll = 16 if (num_local_ranks >= 8 or sms < 64) else 8
+                return CommConfig(slot_unroll=unroll, nvl_ring_size=4, rdma_ring_size=4, num_sms=sms, use_wg=True)
             else:
-                return CommConfig(slot_unroll=128, nvl_ring_size=4, rdma_ring_size=0, num_sms=32)
+                unroll = 32 if (num_local_ranks >= 8 or sms < 64) else 16
+                return CommConfig(slot_unroll=unroll, nvl_ring_size=4, rdma_ring_size=0, num_sms=sms, use_wg=True)
 
     def out_numel_alignment(self) -> int:
         return self.runtime.out_numel_alignment()

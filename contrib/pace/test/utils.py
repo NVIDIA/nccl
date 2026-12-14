@@ -23,14 +23,14 @@ def init_dist(local_rank: int, num_local_ranks: int, backend : str = 'nccl'):
         'world_size': num_nodes * num_local_ranks,
         'rank': node_rank * num_local_ranks + local_rank,
     }
-    # `device_id` is OFF by default: on some torch builds (e.g. 2.7.0a0) it
-    # breaks dist.broadcast_object_list ("EOFError: Ran out of input") and can
-    # leave a pending GPU op that makes torch.cuda.synchronize() hang during
-    # PACE's connect. Set PACE_USE_DEVICE_ID=1 to opt back in on torch builds
-    # where it is known-good.
-    if os.getenv('PACE_USE_DEVICE_ID', '0') == '1' and 'device_id' in sig.parameters:
+    # Pass `device_id` by default on PyTorch >= 2.10 (required by ProcessGroupNCCL2
+    # when spawning multiple local ranks). Set PACE_USE_DEVICE_ID=0 to opt out on
+    # older builds (e.g. 2.7.0a0) if needed.
+    if os.getenv('PACE_USE_DEVICE_ID', '1') == '1' and 'device_id' in sig.parameters:
         # noinspection PyTypeChecker
         params['device_id'] = torch.device(f'cuda:{local_rank}')
+    if backend == 'nccl' and torch.cuda.is_available():
+        torch.cuda.set_device(local_rank)
     dist.init_process_group(**params)
     torch.set_default_dtype(torch.bfloat16)
     torch.set_default_device('cuda')

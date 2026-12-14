@@ -1,6 +1,7 @@
 #ifndef PACE_KERNELS_INCLUDE_SYNC_CUH
 #define PACE_KERNELS_INCLUDE_SYNC_CUH
 
+#include <cuda_runtime.h>
 #include "device/common.cuh"
 
 namespace pace {

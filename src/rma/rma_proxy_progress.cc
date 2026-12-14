@@ -165,6 +165,9 @@ static ncclResult_t ncclRmaProxyFlushNicGpuPath(ncclRma_t* ncclRma, struct ncclR
                           ctx->flushBufMhandle, targetPeer, /*optFlags*/ 0, &request));
   int done = 0;
   while (!done) {
+    if (ncclRma->rmaProgress) {
+      NCCLCHECK(ncclRma->rmaProgress(ctx->rmaCtx));
+    }
     NCCLCHECK(ncclRma->test(ctx->rmaCollComm, request, &done));
   }
   return ncclSuccess;

@@ -21,8 +21,8 @@
 
 // Return this thread's part before constructing a processor, for algorithms that select different work or peers
 // for each part. Use the same warp counts as the processor: partWorkerWarps may split the workers unevenly;
-// nullptr divides them evenly. Pass ncclFlowGetSignalWarpsPerPart(Protocol) for protocols whose signaling-warp
-// count differs from the default.
+// nullptr divides them evenly. Pass ncclFlowGetSignalWarpsPerPart(Protocol, nParts) for protocols whose
+// signaling-warp count differs from the default.
 NCCL_DEVICE_INLINE int ncclFlowThreadPart(int nWorkerWarps, int nParts, int const* partWorkerWarps = nullptr,
                                           int signalWarpsPerPart = NCCL_FLOW_SIGNAL_WARPS_PER_PART) {
   int const warp = (int)threadIdx.x / 32;
@@ -180,7 +180,7 @@ struct ncclFlowProcessor
   // map each peer to its local and remote connection indices; otherwise entry i uses index i at both ends.
   // Threads in a part use the same peers and index maps. partWorkerWarps optionally divides nWorkerWarps among
   // parts. Launch
-  // 32 * (nWorkerWarps + nParts * ncclFlowGetSignalWarpsPerPart(Protocol))
+  // 32 * (nWorkerWarps + nParts * ncclFlowGetSignalWarpsPerPart(Protocol, nParts))
   // threads, with at least 2 * nParts worker warps.
   NCCL_DEVICE_INLINE ncclFlowProcessor(
     FlowOps const& ops, ncclDevComm const& comm, ncclFlowConfig<GinBackendMask> const& config, int const* sendPeers,

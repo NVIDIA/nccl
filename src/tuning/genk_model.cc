@@ -23,7 +23,9 @@ static constexpr int genkMinBytesPerThread[NCCL_NUM_PROTOCOLS] = {8, 15, 16};
 static ncclResult_t ncclTuningGenkGetChannels(struct ncclTuningInput_t* const input,
                                               struct ncclTuningResult_t* const result) {
   int nc = input->comm->nChannels;
-  int nt = ncclSymkMaxThreads;
+  int nt = (result->algo == NCCL_ALGO_TREE && result->proto == NCCL_PROTO_LL) ?
+             (NCCL_MAX_NTHREADS - ncclGenkTreeParts * WARP_SIZE) :
+             ncclSymkMaxThreads;
   result->minChunkPayloadBytes = genkMinChunkPayloadBytes[result->algo][result->proto];
 
   // Ring AllReduce divides each CTA's work into one chunk per rank. Other
@@ -47,7 +49,16 @@ static ncclResult_t ncclTuningGenkGetChannels(struct ncclTuningInput_t* const in
 
   // Once channel parallelism is exhausted, reduce workers for small chunks.
   size_t const bytesPerThread = (size_t)genkMinBytesPerThread[result->proto] * chunkMultiplicity;
-  while (nt > 2 * WARP_SIZE && input->nBytes <= (size_t)(nt - WARP_SIZE) * bytesPerThread * nc) nt -= WARP_SIZE;
+  if (result->algo == NCCL_ALGO_TREE && result->proto == NCCL_PROTO_LL) {
+    // Size by the broadcast part, which gets the fewest workers (see treeReduceWorkerWarps).
+    while (nt > 2 * ncclGenkTreeParts * WARP_SIZE) {
+      int const nextWarps = (nt - WARP_SIZE) / WARP_SIZE;
+      int const bcastWarps = nextWarps - std::max(2, std::min(nextWarps * 7 / 10, nextWarps - 2));
+      if (input->nBytes > (size_t)bcastWarps * WARP_SIZE * bytesPerThread * nc) break;
+      nt -= WARP_SIZE;
+    }
+  } else
+    while (nt > 2 * WARP_SIZE && input->nBytes <= (size_t)(nt - WARP_SIZE) * bytesPerThread * nc) nt -= WARP_SIZE;
 
   result->nChannels = nc;
   result->nWarps = nt / WARP_SIZE;
@@ -154,11 +165,15 @@ ncclResult_t ncclTuningGenkModelSim(struct ncclTuningInput_t* const inputs, stru
   tuning->minChunkPayloadBytes = generalTuning.minChunkPayloadBytes;
   int const nParts = algorithm == NCCL_ALGO_TREE ? ncclGenkTreeParts : 1;
   int const signalWarpsPerPart =
-    protocol == NCCL_PROTO_LL128 ? NCCL_FLOW_LL128_SIGNAL_WARPS_PER_PART : NCCL_FLOW_SIGNAL_WARPS_PER_PART;
+    (protocol == NCCL_PROTO_LL128 || (protocol == NCCL_PROTO_LL && algorithm == NCCL_ALGO_TREE)) ?
+      NCCL_FLOW_LL128_SIGNAL_WARPS_PER_PART :
+      NCCL_FLOW_SIGNAL_WARPS_PER_PART;
   int maxWorkerWarps = algorithm == NCCL_ALGO_TREE ? ncclGenkTreeMaxWorkerWarps : ncclGenkRingMaxWorkerWarps;
   // Fit LL128's workers and signaling warps within its 640-thread limit.
   if (protocol == NCCL_PROTO_LL128) {
     maxWorkerWarps = NCCL_LL128_MAX_NTHREADS / WARP_SIZE - nParts * signalWarpsPerPart;
+  } else if (protocol == NCCL_PROTO_LL && algorithm == NCCL_ALGO_TREE) {
+    maxWorkerWarps = NCCL_MAX_NTHREADS / WARP_SIZE - nParts * signalWarpsPerPart;
   }
   int nWorkerWarps = generalTuning.nWarps;
   if (algorithm == NCCL_ALGO_TREE) {

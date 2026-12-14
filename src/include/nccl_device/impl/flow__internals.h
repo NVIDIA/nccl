@@ -32,7 +32,8 @@ struct ncclFlowProtocolTag {};
 // part. An optional partWorkerWarps array gives the number of contiguous worker warps assigned to each part and must
 // sum to nWorkerWarps; the default divides workers evenly. Within each part, the first worker warp waits for send
 // buffers and the second waits for receive buffers. Separate signaling warps normally publish sends and receives;
-// LL128 uses the lower and upper halves of one warp. Each part uses independent shared state and named barriers.
+// LL128 and LL with several parts use the lower and upper halves of one warp. Each part uses independent shared
+// state and named barriers.
 template <typename Backend, int SlicesPerChunk, int MaxPeers>
 struct ncclFlowBase {
   static_assert(0 < SlicesPerChunk, "ncclFlowProcessor must process at least one slice");

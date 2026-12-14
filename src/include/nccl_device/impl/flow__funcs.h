@@ -22,7 +22,7 @@ template <typename Backend, int SlicesPerChunk, int MaxPeers>
 NCCL_DEVICE_INLINE int ncclFlowBase<Backend, SlicesPerChunk, MaxPeers>::threadRole(
   int nWorkerWarps, int nSendPeers, int nRecvPeers, int nParts, int part, int const* partWorkerWarps, int* rolePeer) {
   constexpr int warpSize = 32;
-  constexpr int signalWarpsPerPart = ncclFlowGetSignalWarpsPerPart(Backend::Protocol);
+  int const signalWarpsPerPart = ncclFlowGetSignalWarpsPerPart(Backend::Protocol, nParts);
   int const t = (int)threadIdx.x;
   int const workerWarp0 = ncclFlowPartWorkerWarp0(nWorkerWarps, nParts, part, partWorkerWarps, signalWarpsPerPart);
   int const workerWarps = ncclFlowPartWorkerWarps(nWorkerWarps, nParts, part, partWorkerWarps);
@@ -68,13 +68,13 @@ NCCL_DEVICE_INLINE ncclFlowBase<Backend, SlicesPerChunk, MaxPeers>::ncclFlowBase
     nRecvPeers(nRecvPeers_), abortFlag(abortFlag_), stepSize(stepSize_), nSlices(nSlices_),
     partShmem(&shmem.parts[part_]),
     workers(/*warp0=*/ncclFlowPartWorkerWarp0(nWorkerWarps_, nParts_, part_, partWorkerWarps,
-                                              ncclFlowGetSignalWarpsPerPart(Backend::Protocol)),
+                                              ncclFlowGetSignalWarpsPerPart(Backend::Protocol, nParts_)),
             /*nWarps=*/ncclFlowPartWorkerWarps(nWorkerWarps_, nParts_, part_, partWorkerWarps),
             /*id=*/part_),
     partThreads(/*warp0=*/ncclFlowPartWorkerWarp0(nWorkerWarps_, nParts_, part_, partWorkerWarps,
-                                                  ncclFlowGetSignalWarpsPerPart(Backend::Protocol)),
+                                                  ncclFlowGetSignalWarpsPerPart(Backend::Protocol, nParts_)),
                 /*nWarps=*/ncclFlowPartWorkerWarps(nWorkerWarps_, nParts_, part_, partWorkerWarps) +
-                  ncclFlowGetSignalWarpsPerPart(Backend::Protocol),
+                  ncclFlowGetSignalWarpsPerPart(Backend::Protocol, nParts_),
                 /*id=*/nParts_ + part_),
     hasSyncedPart(false) {
   assert(0 < nWorkerWarps_);
@@ -83,9 +83,9 @@ NCCL_DEVICE_INLINE ncclFlowBase<Backend, SlicesPerChunk, MaxPeers>::ncclFlowBase
   assert(0 < nParts_ && nParts_ <= NCCL_FLOW_MAX_PARTS);
   assert(0 <= part_ && part_ < nParts_);
   assert(2 * nParts_ <= nWorkerWarps_);
-  assert((int)blockDim.x == 32 * (nWorkerWarps_ + nParts_ * ncclFlowGetSignalWarpsPerPart(Backend::Protocol)));
-  assert(part_ ==
-         ncclFlowThreadPart(nWorkerWarps_, nParts_, partWorkerWarps, ncclFlowGetSignalWarpsPerPart(Backend::Protocol)));
+  assert((int)blockDim.x == 32 * (nWorkerWarps_ + nParts_ * ncclFlowGetSignalWarpsPerPart(Backend::Protocol, nParts_)));
+  assert(part_ == ncclFlowThreadPart(nWorkerWarps_, nParts_, partWorkerWarps,
+                                     ncclFlowGetSignalWarpsPerPart(Backend::Protocol, nParts_)));
   assert(0 <= nSendPeers && nSendPeers <= MaxPeers);
   assert(0 <= nRecvPeers && nRecvPeers <= MaxPeers);
   assert(0 < stepSize);
@@ -316,7 +316,7 @@ NCCL_DEVICE_INLINE ncclFlowProcessor<GinBackendMask, SlicesPerChunk, MaxPeers, P
   int nParts, ncclFlowConnIndex const* sendIndices, ncclFlowConnIndex const* recvIndices, int const* partWorkerWarps)
   : Base(comm.abortFlag, config.channelSize / ((size_t)ncclFlowFifoSlots * nParts * MaxPeers), config.nSlices,
          nWorkerWarps, nSendPeers, nRecvPeers, nParts,
-         ncclFlowThreadPart(nWorkerWarps, nParts, partWorkerWarps, ncclFlowGetSignalWarpsPerPart(Protocol)),
+         ncclFlowThreadPart(nWorkerWarps, nParts, partWorkerWarps, ncclFlowGetSignalWarpsPerPart(Protocol, nParts)),
          sendIndices, recvIndices, shmem, partWorkerWarps),
     conn(), operations(ops) {
   this->simpleTwoSlice = (comm.ginContextCount == 0 || comm.lsaSize == comm.nRanks);

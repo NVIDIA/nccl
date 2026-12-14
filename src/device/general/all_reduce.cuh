@@ -191,7 +191,7 @@ __device__ __forceinline__ void ncclGenkRun_AllReduce_Tree_Body(ncclGenkDevWorkA
   [[maybe_unused]] constexpr int bcastPart = 1;  // referenced by the assert below only
   constexpr int nParts = ncclGenkTreeParts;
   constexpr int maxPeers = ncclGenkTreeConnectionsPerPart;
-  constexpr int signalWarpsPerPart = ncclFlowGetSignalWarpsPerPart(Protocol);
+  constexpr int signalWarpsPerPart = ncclFlowGetSignalWarpsPerPart(Protocol, nParts);
   int const nWorkerWarps = blockDim.x / WARP_SIZE - nParts * signalWarpsPerPart;
   int const reduceWorkerWarps = ProtocolTraits::treeReduceWorkerWarps(nWorkerWarps);
   int const partWorkerWarps[nParts] = {isRoot ? nWorkerWarps : reduceWorkerWarps,

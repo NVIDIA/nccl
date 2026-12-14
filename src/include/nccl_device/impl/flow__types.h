@@ -16,7 +16,7 @@
 #define NCCL_FLOW_MAX_PEERS 4
 // Maximum number of independently synchronized parts in one Flow processor.
 #define NCCL_FLOW_MAX_PARTS 4
-// Most protocols use separate send and receive signaling warps. LL128 shares
+// Most protocols use separate send and receive signaling warps. LL128, and LL with several parts, share
 // one warp between the two directions to leave more threads for processing.
 #define NCCL_FLOW_SIGNAL_WARPS_PER_PART 2
 #define NCCL_FLOW_LL128_SIGNAL_WARPS_PER_PART 1
@@ -75,8 +75,16 @@ struct ncclFlowTrait<ncclFlowProtocolLL128> {
   static constexpr bool InitShmem = true;
 };
 
-constexpr NCCL_DEVICE_INLINE int ncclFlowGetSignalWarpsPerPart(ncclFlowProtocol protocol) {
-  return protocol == ncclFlowProtocolLL128 ? NCCL_FLOW_LL128_SIGNAL_WARPS_PER_PART : NCCL_FLOW_SIGNAL_WARPS_PER_PART;
+constexpr NCCL_DEVICE_INLINE int ncclFlowGetSignalWarpsPerPart(ncclFlowProtocol protocol, int nParts = 1) {
+  switch (protocol) {
+  case ncclFlowProtocolLL128:
+    return NCCL_FLOW_LL128_SIGNAL_WARPS_PER_PART;
+  case ncclFlowProtocolLL:
+    return nParts > 1 ? NCCL_FLOW_LL128_SIGNAL_WARPS_PER_PART : NCCL_FLOW_SIGNAL_WARPS_PER_PART;
+  case ncclFlowProtocolSimple:
+  default:
+    return NCCL_FLOW_SIGNAL_WARPS_PER_PART;
+  }
 }
 
 NCCL_DEVICE_INLINE int ncclFlowPartWorkerWarps(int nWorkerWarps, int nParts, int part, int const* partWorkerWarps) {

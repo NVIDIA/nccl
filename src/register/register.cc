@@ -70,7 +70,8 @@ ncclResult_t ncclRegLocalIsValid(struct ncclReg* reg, bool* isValid) {
   return ncclSuccess;
 }
 
-ncclResult_t ncclRegister(struct ncclComm* comm, void* data, size_t size, bool isGraph, void** handle) {
+ncclResult_t ncclRegister(struct ncclComm* comm, void* data, size_t size, bool isGraph, void** handle,
+                          bool allowMultiSegment) {
   NCCLCHECK(CommCheck(comm, "ncclCommRegister", "comm"));
   if (data == nullptr || size == 0 || handle == nullptr) {
     WARN("invalid internal registration: data %p size %zu handle %p", data, size, handle);
@@ -95,25 +96,19 @@ ncclResult_t ncclRegister(struct ncclComm* comm, void* data, size_t size, bool i
   }
 
   bool hasSysmemSegment = false;
-  if (ncclCuMemEnable()) {
-    CUdeviceptr base;
-    size_t baseSize;
-    int numSegments;
-    int legacyIpcCap;
-    CUCHECK(cuMemGetAddressRange(&base, &baseSize, (CUdeviceptr)data));
-    CUmemorytype memType;
-    CUCHECK(cuPointerGetAttribute(&memType, CU_POINTER_ATTRIBUTE_MEMORY_TYPE, (CUdeviceptr)data));
-    if (memType == CU_MEMORYTYPE_HOST) {
-      hasSysmemSegment = true;
-    } else {
-      // Check for a Sysmem segment is only valid with cuMem based allocators, so a IS_LEGACY_CUDA_IPC check is
-      // required to ensure that we're calling ncclCuMemGetAddressRange only when necessary.
-      CUCHECK(cuPointerGetAttribute((void*)&legacyIpcCap, CU_POINTER_ATTRIBUTE_IS_LEGACY_CUDA_IPC_CAPABLE,
-                                    (CUdeviceptr)base));
-      if (!legacyIpcCap) {
-        NCCLCHECK(ncclCuMemGetAddressRange((CUdeviceptr)data, size, (CUdeviceptr*)&base, &baseSize, &numSegments,
-                                           &hasSysmemSegment));
-      }
+  int numSegments = 1;
+  CUmemorytype memType;
+  CUCHECK(cuPointerGetAttribute(&memType, CU_POINTER_ATTRIBUTE_MEMORY_TYPE, (CUdeviceptr)data));
+  if (memType == CU_MEMORYTYPE_HOST) {
+    hasSysmemSegment = true;
+  } else {
+    // Segment and sysmem checks only apply to cuMem (VMM) allocations.
+    CUmemGenericAllocationHandle handle;
+    if (CUPFN(cuMemRetainAllocationHandle(&handle, data)) == CUDA_SUCCESS) {
+      CUdeviceptr base;
+      size_t baseSize;
+      CUCHECK(cuMemRelease(handle));
+      NCCLCHECK(ncclCuMemGetAddressRange((CUdeviceptr)data, size, &base, &baseSize, &numSegments, &hasSysmemSegment));
     }
   }
   if (hasSysmemSegment) {
@@ -126,6 +121,7 @@ ncclResult_t ncclRegister(struct ncclComm* comm, void* data, size_t size, bool i
 
   for (int slot = 0; /*true*/; slot++) {
     if ((slot == cache->population) || (begAddr < cache->slots[slot]->begAddr)) {
+      if (!allowMultiSegment && numSegments > 1) goto exit;
       if (cache->population == cache->capacity) {
         // must grow cache
         cache->capacity = cache->capacity < 32 ? 32 : 2 * cache->capacity;
@@ -136,12 +132,15 @@ ncclResult_t ncclRegister(struct ncclComm* comm, void* data, size_t size, bool i
       struct ncclReg* regSlot = cache->slots[slot];
       regSlot->begAddr = begAddr;
       regSlot->endAddr = endAddr;
+      regSlot->numSegments = numSegments;
       if (isGraph) regSlot->graphRefs = 1;
       else regSlot->localRefs = 1;
       cache->population += 1;
       *handle = regSlot;
       goto exit;
     } else if ((cache->slots[slot]->begAddr <= begAddr) && (cache->slots[slot]->endAddr >= endAddr)) {
+      // A single-segment request can hit a wider multi-segment record.
+      if (!allowMultiSegment && cache->slots[slot]->numSegments > 1) goto exit;
       if (isGraph) cache->slots[slot]->graphRefs++;
       else cache->slots[slot]->localRefs++;
       *handle = cache->slots[slot];
@@ -243,12 +242,13 @@ ncclResult_t ncclCommRegister(const ncclComm_t comm, void* buff, size_t size, vo
     INFO(NCCL_REG, "Skipping registration for buffer %p size %zi (LocalRegister=%ld, P2pUsesMemcpy=%d)", buff, size,
          ncclParamLocalRegister(), ncclP2pUsesMemcpy());
   } else {
-    NCCLCHECK(ncclRegister(comm, buff, size, false, handle));
+    NCCLCHECK(ncclRegister(comm, buff, size, false, handle, /*allowMultiSegment=*/true));
   }
   return ncclSuccess;
 }
 
-ncclResult_t ncclCommGraphRegister(const ncclComm_t comm, void* buff, size_t size, void** handle) {
+ncclResult_t ncclCommGraphRegister(const ncclComm_t comm, void* buff, size_t size, void** handle,
+                                   bool allowMultiSegment) {
   NCCLCHECK(PtrCheck(handle, "ncclCommGraphRegister", "handle"));
 
   if (ncclP2pUsesMemcpy()) {
@@ -256,7 +256,7 @@ ncclResult_t ncclCommGraphRegister(const ncclComm_t comm, void* buff, size_t siz
     INFO(NCCL_REG, "Skipping graph registration for buffer %p size %zi (P2pUsesMemcpy=%d)", buff, size,
          ncclP2pUsesMemcpy());
   } else {
-    NCCLCHECK(ncclRegister(comm, buff, size, true, handle));
+    NCCLCHECK(ncclRegister(comm, buff, size, true, handle, /*allowMultiSegment=*/allowMultiSegment));
   }
   return ncclSuccess;
 }

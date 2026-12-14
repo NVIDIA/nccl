@@ -41,6 +41,7 @@ struct ncclRegNetHandles {
 struct ncclReg {
   // common attributes
   uintptr_t begAddr, endAddr; // page aligned
+  int numSegments;            // VMM segments spanning [begAddr, endAddr), 1 if not VMM-backed
   int localRefs;
   int graphRefs;
   uint32_t state;
@@ -71,7 +72,8 @@ struct ncclRegCache {
 ncclResult_t ncclRegFinalize(struct ncclComm* comm);
 // Free remaining registration records after their window owners are destroyed.
 ncclResult_t ncclRegCleanup(struct ncclComm* comm);
-ncclResult_t ncclCommGraphRegister(const ncclComm_t comm, void* buff, size_t size, void** handle);
+ncclResult_t ncclCommGraphRegister(const ncclComm_t comm, void* buff, size_t size, void** handle,
+                                   bool allowMultiSegment = true);
 ncclResult_t ncclCommGraphDeregister(const ncclComm_t comm, struct ncclReg* handle);
 ncclResult_t ncclRegLocalIsValid(struct ncclReg* reg, bool* isValid);
 ncclResult_t ncclRegBufferIsLocalized(struct ncclComm* comm, const void* ptr, size_t size, bool* isLocalized);

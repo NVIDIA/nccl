@@ -1838,7 +1838,7 @@ ncclResult_t ncclNetDeregBuffer(struct ncclComm* comm, struct ncclProxyConnector
 
 static ncclResult_t netRegisterBuffer(ncclComm* comm, const void* userbuff, size_t buffSize,
                                       struct ncclConnector** peerConns, int nPeers, struct ncclReg* regRecord,
-                                      int* outRegBufFlag, void** outHandle, int numSegments) {
+                                      int* outRegBufFlag, void** outHandle) {
   ncclResult_t ret = ncclSuccess;
   int gdrFlag = 1;
 
@@ -1864,7 +1864,7 @@ static ncclResult_t netRegisterBuffer(ncclComm* comm, const void* userbuff, size
         INFO(NCCL_REG, "rank %d - NET reuse buffer %p size %ld (baseAddr %p size %ld) handle %p", comm->rank, userbuff,
              buffSize, (void*)regRecord->begAddr, regRecord->endAddr - regRecord->begAddr, netHandle->handle);
       } else {
-        struct netRegInfo info = {regRecord->begAddr, regRecord->endAddr - regRecord->begAddr, numSegments};
+        struct netRegInfo info = {regRecord->begAddr, regRecord->endAddr - regRecord->begAddr, regRecord->numSegments};
         void* handle = NULL;
 
         if (peerConn->conn.flags & NCCL_DIRECT_NIC) {
@@ -1909,20 +1909,15 @@ ncclResult_t ncclNetLocalRegisterBuffer(ncclComm* comm, const void* userbuff, si
   ncclResult_t ret = ncclSuccess;
   struct ncclReg* regRecord = NULL;
   bool isValid = false;
-  void* base = NULL;
-  size_t baseSize = 0;
 
   *outRegBufFlag = 0;
   if (comm && userbuff && buffSize > 0 && nPeers > 0) {
     NCCLCHECKGOTO(ncclRegFind(comm, userbuff, buffSize, &regRecord), ret, fail);
     NCCLCHECKGOTO(ncclRegLocalIsValid(regRecord, &isValid), ret, fail);
     if (isValid) {
-      int numSegments = 0;
-      NCCLCHECK(ncclCuMemGetAddressRange((CUdeviceptr)userbuff, buffSize, (CUdeviceptr*)&base, &baseSize,
-                                         &numSegments));
-      if (numSegments > 1 && !ncclParamMultiSegmentRegister()) goto exit;
-      NCCLCHECKGOTO(netRegisterBuffer(comm, userbuff, buffSize, peerConns, nPeers, regRecord, outRegBufFlag, outHandle,
-                                      numSegments),
+      // Segment count is tracked on the record, which is what gets registered, not on (userbuff, buffSize).
+      if (regRecord->numSegments > 1 && !ncclParamMultiSegmentRegister()) goto exit;
+      NCCLCHECKGOTO(netRegisterBuffer(comm, userbuff, buffSize, peerConns, nPeers, regRecord, outRegBufFlag, outHandle),
                     ret, fail);
     }
   }
@@ -1959,12 +1954,12 @@ ncclResult_t ncclNetGraphRegisterBuffer(
 
   *outRegBufFlag = 0;
   if (comm && userbuff && buffSize > 0 && nPeers > 0) {
-    int numSegments = 0;
-    NCCLCHECK(ncclCuMemGetAddressRange((CUdeviceptr)userbuff, buffSize, (CUdeviceptr*)&base, &baseSize, &numSegments));
-    if (numSegments > 1 && !ncclParamMultiSegmentRegister()) goto exit;
-    NCCLCHECKGOTO(ncclCommGraphRegister(comm, base, baseSize, (void**)&regRecord), ret, fail);
-    NCCLCHECKGOTO(netRegisterBuffer(comm, userbuff, buffSize, peerConns, nPeers, regRecord, outRegBufFlag, outHandle,
-                                    numSegments),
+    NCCLCHECK(ncclCuMemGetAddressRange((CUdeviceptr)userbuff, buffSize, (CUdeviceptr*)&base, &baseSize, NULL));
+    NCCLCHECKGOTO(ncclCommGraphRegister(comm, base, baseSize, (void**)&regRecord,
+                                        /*allowMultiSegment=*/ncclParamMultiSegmentRegister()),
+                  ret, fail);
+    if (regRecord == NULL) goto exit;
+    NCCLCHECKGOTO(netRegisterBuffer(comm, userbuff, buffSize, peerConns, nPeers, regRecord, outRegBufFlag, outHandle),
                   ret, fail);
     if (*outRegBufFlag) {
       NCCLCHECKGOTO(ncclCalloc(&record, 1), ret, fail);

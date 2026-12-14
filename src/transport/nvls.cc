@@ -758,17 +758,12 @@ ncclResult_t ncclNvlsFree(struct ncclComm* comm) {
 static ncclResult_t nvlsFindLocalReg(struct ncclComm* comm, const void* buff, size_t size, struct ncclReg** outReg) {
   struct ncclReg* reg = NULL;
   bool isValid = false;
-  void* base = NULL;
-  size_t baseSize = 0;
-  int numSegments = 0;
 
   NCCLCHECK(ncclRegFind(comm, buff, size, &reg));
   if (reg == NULL) return ncclSuccess;
   NCCLCHECK(ncclRegLocalIsValid(reg, &isValid));
   if (!isValid || !ncclNvlsUbEligible(comm, buff, reg)) return ncclSuccess;
-  NCCLCHECK(ncclCuMemGetAddressRange((CUdeviceptr)reg->begAddr, reg->endAddr - reg->begAddr, (CUdeviceptr*)&base,
-                                     &baseSize, &numSegments));
-  if (numSegments > 1 && !ncclParamMultiSegmentRegister()) return ncclSuccess;
+  if (reg->numSegments > 1 && !ncclParamMultiSegmentRegister()) return ncclSuccess;
   *outReg = reg;
   return ncclSuccess;
 }
@@ -826,11 +821,11 @@ static ncclResult_t nvlsGraphReg(struct ncclComm* comm, const void* buff, size_t
 
   void* base = NULL;
   size_t baseSize = 0;
-  int numSegments = 0;
-  NCCLCHECK(ncclCuMemGetAddressRange((CUdeviceptr)buff, size, (CUdeviceptr*)&base, &baseSize, &numSegments));
-  if (numSegments > 1 && !ncclParamMultiSegmentRegister()) return ret;
+  NCCLCHECK(ncclCuMemGetAddressRange((CUdeviceptr)buff, size, (CUdeviceptr*)&base, &baseSize, NULL));
 
-  NCCLCHECKGOTO(ncclCommGraphRegister(comm, base, baseSize, (void**)&reg), ret, done);
+  NCCLCHECKGOTO(ncclCommGraphRegister(comm, base, baseSize, (void**)&reg,
+                                      /*allowMultiSegment=*/ncclParamMultiSegmentRegister()),
+                ret, done);
   if (reg == NULL) goto done;
   if (!ncclNvlsUbEligible(comm, buff, reg)) goto fail;
 

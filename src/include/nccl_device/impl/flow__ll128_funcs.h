@@ -36,11 +36,8 @@ NCCL_DEVICE_INLINE uint64_t ncclFlowLL128LoadDataWord(T* src, int nElts, int mis
     if (nElts * sizeof(T) > 4) word |= (uint64_t)ncclFlowLLLoadData((uint32_t*)src + 1) << 32;
     return word;
   }
-  // The loader is told to assume misalignment instead of being passed misalign4. With both of its arms compiled
-  // in, ptxas keeps a 16-bit copy of every data register for the element-wise store of ncclFlowLL128StoreData and
-  // computes the copies on the aligned path as well, which slows AllGather_Ring_LL128 down on aligned buffers.
   ncclFlowLLDataLoader<T> loader;
-  loader.begin(src, nElts < EltPerWord ? nElts : EltPerWord, /*misalign4=*/(sizeof(T) < 4) ? 1 : 0);
+  loader.begin(src, nElts < EltPerWord ? nElts : EltPerWord, misalign4);
   return loader.finish();
 }
 

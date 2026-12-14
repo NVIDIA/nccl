@@ -58,25 +58,40 @@ NCCL_DEVICE_INLINE T ncclFlowLLLoadData(T* src) {
   return value.elt;
 }
 
+template <typename T, bool SmallType = (sizeof(T) < 4)>
+struct ncclFlowLLDataLoader;
+
 template <typename T>
-struct ncclFlowLLDataLoader {
+struct ncclFlowLLDataLoader<T, /*SmallType=*/true> {
+  uint32_t u4[3];
+  int shift;
+
+  NCCL_DEVICE_INLINE void begin(T* src, int nElts, int misalign4) {
+    shift = 8 * misalign4;
+    // Every word loaded holds a source byte, so reading outside the source cannot fault.
+    uint32_t* p = reinterpret_cast<uint32_t*>(reinterpret_cast<uintptr_t>(src) & ~uintptr_t(3));
+    int const totalBytes = misalign4 + nElts * (int)sizeof(T);
+    u4[0] = ncclFlowLLLoadData(p + 0);
+    u4[1] = totalBytes > 4 ? ncclFlowLLLoadData(p + 1) : 0;
+    u4[2] = totalBytes > 8 ? ncclFlowLLLoadData(p + 2) : 0;
+  }
+
+  NCCL_DEVICE_INLINE uint64_t finish() {
+    uint32_t const lo = __funnelshift_r(u4[0], u4[1], shift);
+    uint32_t const hi = __funnelshift_r(u4[1], u4[2], shift);
+    return (uint64_t)lo | ((uint64_t)hi << 32);
+  }
+};
+
+template <typename T>
+struct ncclFlowLLDataLoader<T, /*SmallType=*/false> {
   static constexpr int EltPerLine = sizeof(uint64_t) / sizeof(T);
   union {
-    uint32_t u4[2];
     uint64_t u8;
     T elt[EltPerLine];
   };
 
-  NCCL_DEVICE_INLINE void begin(T* src, int nElts, int misalign4) {
-    if NCCL_IF_CONSTEXPR (sizeof(T) < 4) {
-      if (misalign4 == 0) {
-        // This may over-read at the end of the source buffer, but we don't cross the alignment boundary, hence we also
-        // stay within the same page -- no fault possible.
-        u4[0] = ncclFlowLLLoadData((uint32_t*)src);
-        if (nElts * sizeof(T) > 4) u4[1] = ncclFlowLLLoadData((uint32_t*)src + 1);
-        return;
-      }
-    }
+  NCCL_DEVICE_INLINE void begin(T* src, int nElts, int /*misalign4*/) {
     NVCC_PRAGMA_UNROLL_AUTO
     for (int i = 0; i < EltPerLine; i++) {
       if (i == 0 || i < nElts) elt[i] = ncclFlowLLLoadData(src + i);

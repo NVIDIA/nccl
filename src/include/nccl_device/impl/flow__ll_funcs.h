@@ -219,6 +219,7 @@ NCCL_DEVICE_INLINE void ncclFlowBase<Backend, SlicesPerChunk, MaxPeers>::process
     backend.advanceStep();
   }
   partThreads.sync();
+  hasSyncedPart = true;
   if (isPostSend) {
     size_t const sendBytes = ncclFlowLLNeedsCleanup((uint32_t)backend.stepFlag(), nSlices) ?
                                stepSize * sliceSteps :

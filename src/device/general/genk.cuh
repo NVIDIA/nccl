@@ -23,6 +23,7 @@ struct ncclGenkProtocolTraits<ncclFlowProtocolSimple> {
   static constexpr bool SupportsDirect = false; // Temporarily disabled until the synchronization is sorted out.
   using DirectSend = ncclFlowDirectSend;
   using DirectRecv = ncclFlowDirectRecv;
+  using FlowTrait = ncclFlowTrait<ncclFlowProtocolSimple>;
   static constexpr int SlicesPerRingChunk = ncclGenkRingSlicesPerChunk;
   static constexpr int RingFifoSlices = ncclGenkRingSimpleFifoSlices;
   static constexpr size_t RingChannelWireBytes = ncclGenkRingSimpleChannelSize;
@@ -50,6 +51,7 @@ struct ncclGenkProtocolTraits<ncclFlowProtocolLL> {
   static constexpr bool SupportsDirect = false;
   using DirectSend = ncclFlowSend;
   using DirectRecv = ncclFlowRecv;
+  using FlowTrait = ncclFlowTrait<ncclFlowProtocolLL>;
   static constexpr int SlicesPerRingChunk = 1;
   static constexpr int RingFifoSlices = ncclGenkRingLLFifoSlices;
   static constexpr size_t RingChannelWireBytes = ncclGenkRingLLChannelWireBytes;
@@ -74,6 +76,7 @@ struct ncclGenkProtocolTraits<ncclFlowProtocolLL128> {
   static constexpr bool SupportsDirect = false;
   using DirectSend = ncclFlowSend;
   using DirectRecv = ncclFlowRecv;
+  using FlowTrait = ncclFlowTrait<ncclFlowProtocolLL128>;
   static constexpr int SlicesPerRingChunk = 1;
   static constexpr int RingFifoSlices = ncclGenkRingLL128FifoSlices;
   static constexpr size_t RingChannelWireBytes = ncclGenkRingLL128ChannelWireBytes;

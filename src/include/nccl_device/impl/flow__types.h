@@ -54,6 +54,27 @@ enum ncclFlowProtocol {
   ncclFlowProtocolCount
 };
 
+// Properties of a protocol that the shared processor code and its callers read instead of testing for the protocol.
+template <ncclFlowProtocol Protocol>
+struct ncclFlowTrait;
+
+template <>
+struct ncclFlowTrait<ncclFlowProtocolSimple> {
+  // The processor clears the part's shared memory and takes a barrier before the first process() call.
+  static constexpr bool InitShmem = true;
+};
+
+template <>
+struct ncclFlowTrait<ncclFlowProtocolLL> {
+  // LL writes its shared-memory slots before it reads them.
+  static constexpr bool InitShmem = false;
+};
+
+template <>
+struct ncclFlowTrait<ncclFlowProtocolLL128> {
+  static constexpr bool InitShmem = true;
+};
+
 constexpr NCCL_DEVICE_INLINE int ncclFlowGetSignalWarpsPerPart(ncclFlowProtocol protocol) {
   return protocol == ncclFlowProtocolLL128 ? NCCL_FLOW_LL128_SIGNAL_WARPS_PER_PART : NCCL_FLOW_SIGNAL_WARPS_PER_PART;
 }

@@ -75,6 +75,7 @@ protected:
   ncclFlowPartShmem* const partShmem;
   ncclCoopWarpSpan workers;
   ncclCoopWarpSpan partThreads;
+  bool hasSyncedPart; // The part has taken a barrier; LL takes none at construction.
 
   NCCL_DEVICE_INLINE void initShmem();
   NCCL_DEVICE_INLINE static int threadRole(int nWorkerWarps, int nSendPeers, int nRecvPeers, int nParts, int part,

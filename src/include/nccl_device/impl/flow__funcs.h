@@ -75,7 +75,8 @@ NCCL_DEVICE_INLINE ncclFlowBase<Backend, SlicesPerChunk, MaxPeers>::ncclFlowBase
                                                   ncclFlowGetSignalWarpsPerPart(Backend::Protocol)),
                 /*nWarps=*/ncclFlowPartWorkerWarps(nWorkerWarps_, nParts_, part_, partWorkerWarps) +
                   ncclFlowGetSignalWarpsPerPart(Backend::Protocol),
-                /*id=*/nParts_ + part_) {
+                /*id=*/nParts_ + part_),
+    hasSyncedPart(false) {
   assert(0 < nWorkerWarps_);
   assert(0 < nSlices);
   assert(ncclFlowFifoSlots % nSlices == 0);
@@ -114,10 +115,14 @@ NCCL_DEVICE_INLINE void ncclFlowBase<Backend, SlicesPerChunk, MaxPeers>::initShm
     }
   }
   partThreads.sync();
+  hasSyncedPart = true;
 }
 
 template <typename Backend, int SlicesPerChunk, int MaxPeers>
 NCCL_DEVICE_INLINE void ncclFlowBase<Backend, SlicesPerChunk, MaxPeers>::close() {
+  if NCCL_IF_CONSTEXPR (!ncclFlowTrait<Backend::Protocol>::InitShmem) {
+    if (!hasSyncedPart) partThreads.sync();
+  }
   if (role != RoleSendPost && role != RoleRecvPost) return;
   static_cast<Backend*>(this)->closeBackend();
 }
@@ -328,7 +333,7 @@ NCCL_DEVICE_INLINE ncclFlowProcessor<GinBackendMask, SlicesPerChunk, MaxPeers, P
     conn.construct(comm, config, peer, this->roleLocalIndex, this->rolePeerIndex, MaxPeers, channelId, nParts, type,
                    waitRole, this->role == Base::RoleRecvPost);
   }
-  this->initShmem();
+  if NCCL_IF_CONSTEXPR (ncclFlowTrait<Protocol>::InitShmem) this->initShmem();
 }
 
 template <unsigned GinBackendMask, int SlicesPerChunk, int MaxPeers, ncclFlowProtocol Protocol, typename FlowOps>

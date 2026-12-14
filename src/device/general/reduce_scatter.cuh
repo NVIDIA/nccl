@@ -18,7 +18,7 @@ __device__ __forceinline__ void ncclGenkRun_ReduceScatter_Ring_Body(ncclGenkDevW
   ncclTeam const world = ncclTeamWorld(comm);
   int const nRanks = world.nRanks;
   int const channelId = blockIdx.x;
-  ncclGenkRing const& ring = args->kcomm.rings[channelId % args->kcomm.nRingChannels];
+  ncclGenkRing const& ring = args->kcomm.rings[ncclGenkRingIndex(channelId, args->kcomm.nRingChannels)];
   int const* ringRanks = ring.userRanks;
   assert(ringRanks != nullptr && ringRanks[0] == world.rank);
 
@@ -39,6 +39,7 @@ __device__ __forceinline__ void ncclGenkRun_ReduceScatter_Ring_Body(ncclGenkDevW
   handler.forEachWork<T>([&] __device__(int block, int nBlocks, size_t nElts, size_t nAllElts, ncclSymPtr<T> input,
                                         ncclSymPtr<T> output, uint64_t redOpArg) {
     Red<T> red(redOpArg);
+    T* const localIn = input.localPtr();
     T* const localOut = output.localPtr();
     ncclFlowNullPtrFn<T> nullPtr;
     size_t gridOffset = 0;
@@ -53,8 +54,9 @@ __device__ __forceinline__ void ncclGenkRun_ReduceScatter_Ring_Body(ncclGenkDevW
       size_t const loopOffset = gridOffset + block * chunkElts;
       if (loopOffset >= nElts) return;
       size_t const elts = min(chunkElts, nElts - loopOffset);
-      ncclSymPtr<T> sourceInput = input + (size_t)ringRanks[nRanks - 1] * nAllElts + loopOffset;
-      T* src = sourceInput.localPtr();
+      size_t segOffset = ringRanks[nRanks - 1] * nAllElts + loopOffset;
+      ncclSymPtr<T> sourceInput = input + segOffset;
+      T* src = localIn + segOffset;
 
       if (nRanks == 1) {
         flow.process(
@@ -72,16 +74,18 @@ __device__ __forceinline__ void ncclGenkRun_ReduceScatter_Ring_Body(ncclGenkDevW
 
       // Reduce every in-flight segment with this rank's corresponding input and forward it.
       for (int step = 2; step < nRanks; step++) {
-        sourceInput = input + (size_t)ringRanks[nRanks - step] * nAllElts + loopOffset;
-        src = sourceInput.localPtr();
+        segOffset = ringRanks[nRanks - step] * nAllElts + loopOffset;
+        sourceInput = input + segOffset;
+        src = localIn + segOffset;
         flow.process(
           ncclFlowSend{}, ncclFlowRecv{}, sourceInput, output + loopOffset, [=] __device__(int) -> T* { return src; },
           1, nullPtr, 0, red, elts);
       }
 
       // Finish the segment owned by this rank and write it in recv-buffer order.
-      sourceInput = input + (size_t)ringRanks[0] * nAllElts + loopOffset;
-      src = sourceInput.localPtr();
+      segOffset = ringRanks[0] * nAllElts + loopOffset;
+      sourceInput = input + segOffset;
+      src = localIn + segOffset;
       flow.process(
         ncclFlowNoSend{}, ncclFlowRecv{}, sourceInput, output + loopOffset, [=] __device__(int) -> T* { return src; },
         1, [=] __device__(int) -> T* { return localOut + loopOffset; }, 1, red, elts);

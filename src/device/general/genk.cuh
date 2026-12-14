@@ -173,6 +173,11 @@ NCCL_DEVICE_INLINE ncclFlowConfig<GinBackendMask> ncclGenkTreeConfig(ncclGenkDev
 }
 #endif
 
+// channelId % nRingChannels, without dividing unless the channel wraps.
+NCCL_DEVICE_INLINE int ncclGenkRingIndex(int channelId, int nRingChannels) {
+  return channelId < nRingChannels ? channelId : channelId % nRingChannels;
+}
+
 // Runs a kernel body, a function template whose first parameter is its GIN backend mask. generate.py compiles each
 // kernel twice: with the GIN path, and without it (NCCL_GENK_KERNEL_LSA) for communicators whose ranks all reach
 // each other with load/store. The host launches the one that matches the communicator.

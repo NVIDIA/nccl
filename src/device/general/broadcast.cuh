@@ -17,7 +17,7 @@ __device__ __forceinline__ void ncclGenkRun_Broadcast_Ring_Body(ncclGenkDevWorkA
   ncclTeam const world = ncclTeamWorld(comm);
   int const nRanks = world.nRanks;
   int const channelId = blockIdx.x;
-  ncclGenkRing const& ring = args->kcomm.rings[channelId % args->kcomm.nRingChannels];
+  ncclGenkRing const& ring = args->kcomm.rings[ncclGenkRingIndex(channelId, args->kcomm.nRingChannels)];
 
   // Keep both directions available because fused works may use different roots.
   constexpr int maxPeers = 1;

@@ -20,7 +20,7 @@ __device__ __forceinline__ void ncclGenkRun_AllReduce_Ring_Body(ncclGenkDevWorkA
   ncclTeam const world = ncclTeamWorld(comm);
   int const nRanks = world.nRanks;
   int const channelId = blockIdx.x;
-  ncclGenkRing const& ring = args->kcomm.rings[channelId % args->kcomm.nRingChannels];
+  ncclGenkRing const& ring = args->kcomm.rings[ncclGenkRingIndex(channelId, args->kcomm.nRingChannels)];
   int const sendWorld = ring.next;
   int const recvWorld = ring.prev;
   constexpr int maxPeers = 1;
@@ -77,7 +77,8 @@ __device__ __forceinline__ void ncclGenkRun_AllReduce_Ring_Body(ncclGenkDevWorkA
 
     // Reduce+Send the next (nranks-2) chunks. 2 sources (input+recvbuf), 1 dest (sendbuf)
     for (int s = 1; s < nRanks - 1; s++) {
-      dataChunk = (ring.index - s + nRanks) % nRanks;
+      dataChunk = ring.index - s;
+      if (dataChunk < 0) dataChunk += nRanks;
       offset = loopOffset + dataChunk * chunkElts;
       elts = (offset < nElts) ? min(chunkElts, nElts - offset) : 0;
       src = localIn + offset;
@@ -101,7 +102,8 @@ __device__ __forceinline__ void ncclGenkRun_AllReduce_Ring_Body(ncclGenkDevWorkA
 
     // Recv and copy+send the next (nranks-2) chunks. 1 source (recvbuf), 2 dests (output+sendbuf)
     for (int s = 0; s < nRanks - 2; s++) {
-      dataChunk = (ring.index - s + nRanks) % nRanks;
+      dataChunk = ring.index - s;
+      if (dataChunk < 0) dataChunk += nRanks;
       offset = loopOffset + dataChunk * chunkElts;
       elts = (offset < nElts) ? min(chunkElts, nElts - offset) : 0;
       dst = localOut + offset;

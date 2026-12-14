@@ -17,7 +17,7 @@ __device__ __forceinline__ void ncclGenkRun_AllGather_Ring_Body(ncclGenkDevWorkA
   ncclTeam const world = ncclTeamWorld(comm);
   int const nRanks = world.nRanks;
   int const channelId = blockIdx.x;
-  ncclGenkRing const& ring = args->kcomm.rings[channelId % args->kcomm.nRingChannels];
+  ncclGenkRing const& ring = args->kcomm.rings[ncclGenkRingIndex(channelId, args->kcomm.nRingChannels)];
   int const* ringRanks = ring.userRanks;
   assert(ringRanks != nullptr && ringRanks[0] == world.rank);
 
@@ -42,6 +42,7 @@ __device__ __forceinline__ void ncclGenkRun_AllGather_Ring_Body(ncclGenkDevWorkA
                                               ncclSymPtr<uint8_t> input, ncclSymPtr<uint8_t> output,
                                               uint64_t /*redOpArg*/) {
     uint8_t* const localIn = input.localPtr();
+    uint8_t* const localOut = output.localPtr();
     ncclFlowNullPtrFn<uint8_t> nullPtr;
     bool const direct = ProtocolTraits::SupportsDirect && output.window != nullptr;
     bool const sendLsa = nRanks > 1 && ncclDevCommCanGetPeerPointer(comm, ring.next);
@@ -58,8 +59,9 @@ __device__ __forceinline__ void ncclGenkRun_AllGather_Ring_Body(ncclGenkDevWorkA
       if (loopOffset >= nElts) return;
       size_t const elts = min(chunkElts, nElts - loopOffset);
       uint8_t* const src = localIn + loopOffset;
-      ncclSymPtr<uint8_t> directOutput = output + (size_t)ringRanks[0] * nAllElts + loopOffset;
-      uint8_t* dst = directOutput.localPtr();
+      size_t segOffset = ringRanks[0] * nAllElts + loopOffset;
+      ncclSymPtr<uint8_t> directOutput = output + segOffset;
+      uint8_t* dst = localOut + segOffset;
       bool inPlace = (src == dst);
 
       if (nRanks == 1) {
@@ -85,8 +87,9 @@ __device__ __forceinline__ void ncclGenkRun_AllGather_Ring_Body(ncclGenkDevWorkA
 
       // Forward each contribution received from the previous ring rank and retain a local copy.
       for (int step = 1; step < nRanks - 1; step++) {
-        directOutput = output + (size_t)ringRanks[nRanks - step] * nAllElts + loopOffset;
-        dst = directOutput.localPtr();
+        segOffset = ringRanks[nRanks - step] * nAllElts + loopOffset;
+        directOutput = output + segOffset;
+        dst = localOut + segOffset;
         bool const directRecv = direct;
         bool const directSend = direct && sendLsa;
         uint8_t* const peerDst = directSend ? directOutput.peerPtr(ring.next) : nullptr;
@@ -97,8 +100,9 @@ __device__ __forceinline__ void ncclGenkRun_AllGather_Ring_Body(ncclGenkDevWorkA
           copyOp, elts);
       }
 
-      directOutput = output + (size_t)ringRanks[1] * nAllElts + loopOffset;
-      dst = directOutput.localPtr();
+      segOffset = ringRanks[1] * nAllElts + loopOffset;
+      directOutput = output + segOffset;
+      dst = localOut + segOffset;
       bool const directRecv = direct;
       flow.process(
         ncclFlowNoSend{}, DirectRecv{direct}, input + loopOffset, directOutput, nullPtr, 0,

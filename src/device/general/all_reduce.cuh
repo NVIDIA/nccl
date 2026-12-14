@@ -58,6 +58,8 @@ __device__ __forceinline__ void ncclGenkRun_AllReduce_Ring_Body(ncclGenkDevWorkA
     if (chunkElts > maxChunkElts) chunkElts = maxChunkElts;
     size_t gridOffset = 0;
     size_t loopOffset, offset, elts;
+    int const lastRsChunk = ring.index + 1 == nRanks ? 0 : ring.index + 1;
+    int const finalChunk = lastRsChunk + 1 == nRanks ? 0 : lastRsChunk + 1;
     int dataChunk = ring.index;
     T *src, *dst;
 
@@ -88,7 +90,7 @@ __device__ __forceinline__ void ncclGenkRun_AllReduce_Ring_Body(ncclGenkDevWorkA
     }
 
     // Last step of Reduce Scatter + First step of allgather. 2 sources (input+recvbuf), 2 dests (sendbuf + output)
-    dataChunk = (ring.index + 1) % nRanks;
+    dataChunk = lastRsChunk;
     offset = loopOffset + dataChunk * chunkElts;
     elts = (offset < nElts) ? min(chunkElts, nElts - offset) : 0;
     src = localIn + offset;
@@ -118,7 +120,7 @@ __device__ __forceinline__ void ncclGenkRun_AllReduce_Ring_Body(ncclGenkDevWorkA
     }
 
     // Final copy. 1 source (recvbuf), 1 dest (output)
-    dataChunk = (ring.index + 2) % nRanks;
+    dataChunk = finalChunk;
     offset = loopOffset + dataChunk * chunkElts;
     elts = (offset < nElts) ? min(chunkElts, nElts - offset) : 0;
     dst = localOut + offset;

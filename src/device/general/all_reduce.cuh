@@ -269,28 +269,35 @@ __device__ __forceinline__ void ncclGenkRun_AllReduce_Tree_Body(ncclGenkDevWorkA
               [=] __device__(int) -> T* { return src; }, 1, [=] __device__(int) -> T* { return dst; }, 1, red, elts);
           } else {
             T* const peerDst = directDownLsa ? directOutput.peerPtr(tree.downLsa) : nullptr;
-            flow.process(
-              DirectSend{direct}, ncclFlowRecv{}, input + offset, directOutput,
-              [=] __device__(int) -> T* { return src; }, 1,
-              [=] __device__(int i) -> T* { return i == 0 ? dst : peerDst; }, 1 + directDownLsa, red, elts);
+            if (ProtocolTraits::FlowTrait::UsesPeerBounds && nDownPeers == 1) {
+              flow.process(
+                ncclFlowAtMost<1>(DirectSend{direct}), ncclFlowAtMost<1>(ncclFlowRecv{}), input + offset, directOutput,
+                [=] __device__(int) -> T* { return src; }, 1,
+                [=] __device__(int i) -> T* { return i == 0 ? dst : peerDst; }, 1 + directDownLsa, red, elts);
+            } else {
+              flow.process(
+                DirectSend{direct}, ncclFlowRecv{}, input + offset, directOutput,
+                [=] __device__(int) -> T* { return src; }, 1,
+                [=] __device__(int i) -> T* { return i == 0 ? dst : peerDst; }, 1 + directDownLsa, red, elts);
+            }
           }
         } else if (nDownPeers == 0) {
           flow.process(
-            ncclFlowSend{}, ncclFlowNoRecv{}, input + offset, directOutput, [=] __device__(int) -> T* { return src; },
-            1, nullPtr, 0, red, elts);
+            ncclFlowAtMost<1>(ncclFlowSend{}), ncclFlowNoRecv{}, input + offset, directOutput,
+            [=] __device__(int) -> T* { return src; }, 1, nullPtr, 0, red, elts);
         } else {
           flow.process(
-            ncclFlowSend{}, ncclFlowRecv{}, input + offset, directOutput, [=] __device__(int) -> T* { return src; }, 1,
-            nullPtr, 0, red, elts);
+            ncclFlowAtMost<1>(ncclFlowSend{}), ncclFlowRecv{}, input + offset, directOutput,
+            [=] __device__(int) -> T* { return src; }, 1, nullPtr, 0, red, elts);
         }
       } else if (!isRoot && nDownPeers == 0) {
         flow.process(
-          ncclFlowNoSend{}, DirectRecv{direct}, input + offset, directOutput, nullPtr, 0,
+          ncclFlowNoSend{}, ncclFlowAtMost<1>(DirectRecv{direct}), input + offset, directOutput, nullPtr, 0,
           [=] __device__(int) -> T* { return dst; }, !directUp, red, elts);
       } else if (!isRoot) {
         T* const peerDst = directDownLsa ? directOutput.peerPtr(tree.downLsa) : nullptr;
         flow.process(
-          DirectSend{direct}, DirectRecv{direct}, input + offset, directOutput,
+          DirectSend{direct}, ncclFlowAtMost<1>(DirectRecv{direct}), input + offset, directOutput,
           [=] __device__(int) -> T* { return dst; }, directUp,
           [=] __device__(int i) -> T* { return !directUp && i == 0 ? dst : peerDst; }, !directUp + directDownLsa, red,
           elts);

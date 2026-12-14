@@ -32,8 +32,8 @@ struct ncclFlowSimpleExactCopy<FlowOps, typename std::enable_if<FlowOps::SimpleE
 };
 
 template <typename Backend, int SlicesPerChunk, int MaxPeers>
-template <bool Send, bool DirectSend, bool Recv, bool DirectRecv, typename T, typename SrcLambda, typename DstLambda,
-          typename RedOp>
+template <int /*MaxSend*/, int /*MaxRecv*/, bool Send, bool DirectSend, bool Recv, bool DirectRecv, typename T,
+          typename SrcLambda, typename DstLambda, typename RedOp>
 NCCL_DEVICE_INLINE void ncclFlowBase<Backend, SlicesPerChunk, MaxPeers>::process(
   bool sendDirect, bool recvDirect, ncclSymPtr<T> input, ncclSymPtr<T> output, SrcLambda srcLambda, int nSrc,
   DstLambda dstLambda, int nDst, RedOp const& redOp, size_t nElts, ncclFlowProtocolTag<ncclFlowProtocolSimple>) {

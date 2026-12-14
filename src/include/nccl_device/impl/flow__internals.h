@@ -48,11 +48,12 @@ struct ncclFlowBase {
   // this function; only send-post and receive-post roles act.
   NCCL_DEVICE_INLINE void close();
 
-  template <bool Send, bool DirectSend, bool Recv, bool DirectRecv, typename T, typename SrcLambda, typename DstLambda,
-            typename RedOp>
-  NCCL_DEVICE_INLINE void process(ncclFlowSendTag<Send, DirectSend> send, ncclFlowRecvTag<Recv, DirectRecv> recv,
-                                  ncclSymPtr<T> input, ncclSymPtr<T> output, SrcLambda srcLambda, int nSrc,
-                                  DstLambda dstLambda, int nDst, RedOp const& redOp, size_t nElts);
+  template <bool Send, bool DirectSend, int SendAtMost, bool Recv, bool DirectRecv, int RecvAtMost, typename T,
+            typename SrcLambda, typename DstLambda, typename RedOp>
+  NCCL_DEVICE_INLINE void process(ncclFlowSendTag<Send, DirectSend, SendAtMost> send,
+                                  ncclFlowRecvTag<Recv, DirectRecv, RecvAtMost> recv, ncclSymPtr<T> input,
+                                  ncclSymPtr<T> output, SrcLambda srcLambda, int nSrc, DstLambda dstLambda, int nDst,
+                                  RedOp const& redOp, size_t nElts);
 
   // Simple splits only chunks of at least this many bytes; the default splits every chunk. Every rank must pass
   // the same value.
@@ -92,18 +93,18 @@ protected:
                                            int const* partWorkerWarps, int* rolePeer);
   NCCL_DEVICE_INLINE static int roleType(int role);
 
-  template <bool Send, bool DirectSend, bool Recv, bool DirectRecv, typename T, typename SrcLambda, typename DstLambda,
-            typename RedOp>
+  template <int MaxSend, int MaxRecv, bool Send, bool DirectSend, bool Recv, bool DirectRecv, typename T,
+            typename SrcLambda, typename DstLambda, typename RedOp>
   NCCL_DEVICE_INLINE void process(bool sendDirect, bool recvDirect, ncclSymPtr<T> input, ncclSymPtr<T> output,
                                   SrcLambda srcLambda, int nSrc, DstLambda dstLambda, int nDst, RedOp const& redOp,
                                   size_t nElts, ncclFlowProtocolTag<ncclFlowProtocolSimple>);
-  template <bool Send, bool DirectSend, bool Recv, bool DirectRecv, typename T, typename SrcLambda, typename DstLambda,
-            typename RedOp>
+  template <int MaxSend, int MaxRecv, bool Send, bool DirectSend, bool Recv, bool DirectRecv, typename T,
+            typename SrcLambda, typename DstLambda, typename RedOp>
   NCCL_DEVICE_INLINE void process(bool sendDirect, bool recvDirect, ncclSymPtr<T> input, ncclSymPtr<T> output,
                                   SrcLambda srcLambda, int nSrc, DstLambda dstLambda, int nDst, RedOp const& redOp,
                                   size_t nElts, ncclFlowProtocolTag<ncclFlowProtocolLL>);
-  template <bool Send, bool DirectSend, bool Recv, bool DirectRecv, typename T, typename SrcLambda, typename DstLambda,
-            typename RedOp>
+  template <int MaxSend, int MaxRecv, bool Send, bool DirectSend, bool Recv, bool DirectRecv, typename T,
+            typename SrcLambda, typename DstLambda, typename RedOp>
   NCCL_DEVICE_INLINE void process(bool sendDirect, bool recvDirect, ncclSymPtr<T> input, ncclSymPtr<T> output,
                                   SrcLambda srcLambda, int nSrc, DstLambda dstLambda, int nDst, RedOp const& redOp,
                                   size_t nElts, ncclFlowProtocolTag<ncclFlowProtocolLL128>);

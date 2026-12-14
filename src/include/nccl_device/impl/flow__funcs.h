@@ -128,15 +128,19 @@ NCCL_DEVICE_INLINE void ncclFlowBase<Backend, SlicesPerChunk, MaxPeers>::close()
 }
 
 template <typename Backend, int SlicesPerChunk, int MaxPeers>
-template <bool Send, bool DirectSend, bool Recv, bool DirectRecv, typename T, typename SrcLambda, typename DstLambda,
-          typename RedOp>
+template <bool Send, bool DirectSend, int SendAtMost, bool Recv, bool DirectRecv, int RecvAtMost, typename T,
+          typename SrcLambda, typename DstLambda, typename RedOp>
 NCCL_DEVICE_INLINE void ncclFlowBase<Backend, SlicesPerChunk, MaxPeers>::process(
-  ncclFlowSendTag<Send, DirectSend> send, ncclFlowRecvTag<Recv, DirectRecv> recv, ncclSymPtr<T> input,
-  ncclSymPtr<T> output, SrcLambda srcLambda, int nSrc, DstLambda dstLambda, int nDst, RedOp const& redOp,
-  size_t nElts) {
+  ncclFlowSendTag<Send, DirectSend, SendAtMost> send, ncclFlowRecvTag<Recv, DirectRecv, RecvAtMost> recv,
+  ncclSymPtr<T> input, ncclSymPtr<T> output, SrcLambda srcLambda, int nSrc, DstLambda dstLambda, int nDst,
+  RedOp const& redOp, size_t nElts) {
   if (nElts == 0) return;
-  process<Send, DirectSend, Recv, DirectRecv, T>(send.direct, recv.direct, input, output, srcLambda, nSrc, dstLambda,
-                                                 nDst, redOp, nElts, ncclFlowProtocolTag<Backend::Protocol>{});
+  // A tag without a promise leaves the processor's bound.
+  constexpr int MaxSend = SendAtMost != 0 ? SendAtMost : MaxPeers;
+  constexpr int MaxRecv = RecvAtMost != 0 ? RecvAtMost : MaxPeers;
+  process<MaxSend, MaxRecv, Send, DirectSend, Recv, DirectRecv, T>(send.direct, recv.direct, input, output, srcLambda,
+                                                                   nSrc, dstLambda, nDst, redOp, nElts,
+                                                                   ncclFlowProtocolTag<Backend::Protocol>{});
 }
 
 template <ncclFlowProtocol Protocol>

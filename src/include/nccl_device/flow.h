@@ -42,7 +42,9 @@ struct ncclFlowNullPtrFn {
   }
 };
 
-template <bool Send, bool Direct = false>
+// AtMost, when not 0, promises that the process() call has at most that many peers in this direction; see
+// ncclFlowAtMost.
+template <bool Send, bool Direct = false, int AtMost = 0>
 struct ncclFlowSendTag {
   static_assert(Send || !Direct, "A disabled Flow send cannot be direct");
   bool direct;
@@ -53,7 +55,7 @@ using ncclFlowSend = ncclFlowSendTag<true>;
 using ncclFlowDirectSend = ncclFlowSendTag<true, true>;
 using ncclFlowNoSend = ncclFlowSendTag<false>;
 
-template <bool Recv, bool Direct = false>
+template <bool Recv, bool Direct = false, int AtMost = 0>
 struct ncclFlowRecvTag {
   static_assert(Recv || !Direct, "A disabled Flow receive cannot be direct");
   bool direct;
@@ -63,6 +65,19 @@ struct ncclFlowRecvTag {
 using ncclFlowRecv = ncclFlowRecvTag<true>;
 using ncclFlowDirectRecv = ncclFlowRecvTag<true, true>;
 using ncclFlowNoRecv = ncclFlowRecvTag<false>;
+
+// Returns the tag with the promise that this process() call has at most N peers in the tag's direction, for a
+// processor that allows more. A protocol whose traits set UsesPeerBounds drops the code for the other peers.
+template <int N, bool Send, bool Direct, int AtMost>
+NCCL_DEVICE_INLINE constexpr ncclFlowSendTag<Send, Direct, N> ncclFlowAtMost(
+  ncclFlowSendTag<Send, Direct, AtMost> tag) {
+  return ncclFlowSendTag<Send, Direct, N>(tag.direct);
+}
+template <int N, bool Recv, bool Direct, int AtMost>
+NCCL_DEVICE_INLINE constexpr ncclFlowRecvTag<Recv, Direct, N> ncclFlowAtMost(
+  ncclFlowRecvTag<Recv, Direct, AtMost> tag) {
+  return ncclFlowRecvTag<Recv, Direct, N>(tag.direct);
+}
 
 // Direct tags are for Simple transfers involving a window-registered user output. They retain connection
 // synchronization while bypassing the corresponding FIFO copy. Pass false to the tag constructor when a direct
@@ -194,11 +209,13 @@ struct ncclFlowProcessor
   // transfers; pass an empty ncclSymPtr<T> when that window is not used. Direct LSA sends also need the remote
   // output in the explicit destinations. Every participating thread calls process() with matching nElts;
   // zero elements consume no slices. The transfer must fit in SlicesPerChunk slices.
-  template <bool Send, bool DirectSend, bool Recv, bool DirectRecv, typename T, typename SrcLambda, typename DstLambda,
-            typename RedOp>
-  NCCL_DEVICE_INLINE void process(ncclFlowSendTag<Send, DirectSend> send, ncclFlowRecvTag<Recv, DirectRecv> recv,
-                                  ncclSymPtr<T> input, ncclSymPtr<T> output, SrcLambda srcLambda, int nSrc,
-                                  DstLambda dstLambda, int nDst, RedOp const& redOp, size_t nElts) {
+  // A tag made with ncclFlowAtMost promises a smaller peer count for this call than the processor's MaxPeers.
+  template <bool Send, bool DirectSend, int SendAtMost, bool Recv, bool DirectRecv, int RecvAtMost, typename T,
+            typename SrcLambda, typename DstLambda, typename RedOp>
+  NCCL_DEVICE_INLINE void process(ncclFlowSendTag<Send, DirectSend, SendAtMost> send,
+                                  ncclFlowRecvTag<Recv, DirectRecv, RecvAtMost> recv, ncclSymPtr<T> input,
+                                  ncclSymPtr<T> output, SrcLambda srcLambda, int nSrc, DstLambda dstLambda, int nDst,
+                                  RedOp const& redOp, size_t nElts) {
     Base::process(send, recv, input, output, srcLambda, nSrc, dstLambda, nDst, redOp, nElts);
   }
 

@@ -62,17 +62,22 @@ template <>
 struct ncclFlowTrait<ncclFlowProtocolSimple> {
   // The processor clears the part's shared memory and takes a barrier before the first process() call.
   static constexpr bool InitShmem = true;
+  // process() has shorter code for a call that promises fewer peers with ncclFlowAtMost, so a caller gains from
+  // giving such a call its own call site.
+  static constexpr bool UsesPeerBounds = false;
 };
 
 template <>
 struct ncclFlowTrait<ncclFlowProtocolLL> {
   // LL writes its shared-memory slots before it reads them.
   static constexpr bool InitShmem = false;
+  static constexpr bool UsesPeerBounds = true;
 };
 
 template <>
 struct ncclFlowTrait<ncclFlowProtocolLL128> {
   static constexpr bool InitShmem = true;
+  static constexpr bool UsesPeerBounds = false;
 };
 
 constexpr NCCL_DEVICE_INLINE int ncclFlowGetSignalWarpsPerPart(ncclFlowProtocol protocol, int nParts = 1) {

@@ -997,6 +997,7 @@ static ncclResult_t ncclTopoGetNchannels(struct ncclComm* comm, int g /*local gp
 
 NCCL_PARAM(MinP2pNChannels, "MIN_P2P_NCHANNELS", 1);
 NCCL_PARAM(MaxP2pNChannels, "MAX_P2P_NCHANNELS", MAXCHANNELS);
+NCCL_PARAM(MaxP2pNetNChannels, "MAX_P2P_NET_NCHANNELS", -1);
 extern int64_t ncclParamWorkArgsBytes();
 
 ncclResult_t ncclTopoComputeP2pChannelsPerPeer(struct ncclComm* comm) {
@@ -1015,13 +1016,28 @@ ncclResult_t ncclTopoComputeP2pChannelsPerPeer(struct ncclComm* comm) {
   return ncclSuccess;
 }
 
+static ncclResult_t ncclTopoP2pMaxChannels(struct ncclComm* comm, int* maxP2pNChannels) {
+  // pure NVLink communicators are using MAX_P2P_NCHANNELS
+  *maxP2pNChannels = (int)ncclParamMaxP2pNChannels();
+  if (comm->nNodes == 1) return ncclSuccess;
+
+  // Multi-node communicators will use MAX_P2P_NET_NCHANNELS if set, MAX_P2P_NCHANNELS if not
+  int netChannels = ncclParamMaxP2pNetNChannels();
+
+  if (netChannels != -1) *maxP2pNChannels = netChannels;
+  else if (RUBIN_AND_LATER(comm->minCompCap)) *maxP2pNChannels = std::min(*maxP2pNChannels, MAXCHANNELS / 2);
+  return ncclSuccess;
+}
+
 ncclResult_t ncclTopoComputeP2pChannels(struct ncclComm* comm) {
+  int maxP2pNChannels;
+  NCCLCHECK(ncclTopoP2pMaxChannels(comm, &maxP2pNChannels));
   if (comm->sharedRes->owner != comm) {
-    comm->p2pnChannels = std::min(comm->nChannels, (int)ncclParamMaxP2pNChannels());
+    comm->p2pnChannels = std::min(comm->nChannels, maxP2pNChannels);
     comm->p2pnChannels =
       std::min(std::max(comm->p2pnChannels, (int)ncclParamMinP2pNChannels()), comm->sharedRes->tpP2pNChannels);
   } else {
-    comm->p2pnChannels = std::min(comm->nChannels, (int)ncclParamMaxP2pNChannels());
+    comm->p2pnChannels = std::min(comm->nChannels, maxP2pNChannels);
     comm->p2pnChannels = std::max(comm->p2pnChannels, (int)ncclParamMinP2pNChannels());
   }
 

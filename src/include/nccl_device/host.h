@@ -85,41 +85,49 @@ typedef struct ncclDevCommRequirements {
   int ginCustomArrayCount;
   ncclGinSpecialization_t ginSpecializations;
   bool ginSmallSignalsRequired;
+
+  // Set to true if kernels using this devComm call ncclGin::multicast() (defaults to false).
+  // When false, the use of ncclGin::multicast() results in undefined behavior.
+  bool ginMulticastRequired;
+
+  bool _reserved; // Reserved. Last field marker.
 } ncclDevCommRequirements_t;
 
 // clang-format off: maintain hand-formatted code
-#define NCCL_DEV_COMM_REQUIREMENTS_INITIALIZER {                               \
-    sizeof(ncclDevCommRequirements_t),           /* size */                    \
-    NCCL_API_MAGIC,                              /* magic */                   \
-    NCCL_VERSION_CODE,                           /* version */                 \
-    NULL,                                        /* resourceRequirementsList*/ \
-    NULL,                                        /* teamRequirementsList */    \
-    false,                                       /* lsaMultimem */             \
-    0,                                           /* barrierCount */            \
-    0,                                           /* lsaBarrierCount */         \
-    0,                                           /* railGinBarrierCount */     \
-    0,                                           /* lsaLLA2ABlockCount */      \
-    0,                                           /* lsaLLA2ASlotCount */       \
-    false,                                       /* ginForceEnable */          \
-    4,                                           /* ginContextCount */         \
-    0,                                           /* ginSignalCount */          \
-    0,                                           /* ginCounterCount */         \
-    NCCL_GIN_CONNECTION_NONE,                    /* ginConnectionType */       \
-    false,                                       /* ginExclusiveContexts */    \
-    0,                                           /* ginQueueDepth */           \
-    NCCL_CONFIG_UNDEF_INT,                       /* ginTrafficClass */         \
-    0,                                           /* worldGinBarrierCount */    \
-    true,                                        /* ginStrongSignalsRequired */ \
-    true,                                        /* ginVaSignalsRequired */     \
-    1,                                           /* ginCustomStride      */     \
-    NCCL_GIN_TYPE_NONE,                          /* ginType */                  \
-    false,                                       /* useRuntimeVersion */        \
-    NCCL_CFT_NONE,                               /* cftCaps */                 \
-    0,                                           /* cftBarrierCount */         \
-    NULL,                                        /* ginCustomArray */         \
-    0,                                           /* ginCustomArrayCount */    \
-    NCCL_GIN_SPECIALIZATION_NONE,                /* ginSpecializations */     \
-    false,                                       /* ginSmallSignalsRequired */ \
+#define NCCL_DEV_COMM_REQUIREMENTS_INITIALIZER {                                    \
+  offsetof(ncclDevCommRequirements_t, _reserved),     /* size */                    \
+  NCCL_API_MAGIC,                                     /* magic */                   \
+  NCCL_VERSION_CODE,                                  /* version */                 \
+  NULL,                                               /* resourceRequirementsList*/ \
+  NULL,                                               /* teamRequirementsList */    \
+  false,                                              /* lsaMultimem */             \
+  0,                                                  /* barrierCount */            \
+  0,                                                  /* lsaBarrierCount */         \
+  0,                                                  /* railGinBarrierCount */     \
+  0,                                                  /* lsaLLA2ABlockCount */      \
+  0,                                                  /* lsaLLA2ASlotCount */       \
+  false,                                              /* ginForceEnable */          \
+  4,                                                  /* ginContextCount */         \
+  0,                                                  /* ginSignalCount */          \
+  0,                                                  /* ginCounterCount */         \
+  NCCL_GIN_CONNECTION_NONE,                           /* ginConnectionType */       \
+  false,                                              /* ginExclusiveContexts */    \
+  0,                                                  /* ginQueueDepth */           \
+  NCCL_CONFIG_UNDEF_INT,                              /* ginTrafficClass */         \
+  0,                                                  /* worldGinBarrierCount */    \
+  true,                                               /* ginStrongSignalsRequired */ \
+  true,                                               /* ginVaSignalsRequired */     \
+  1,                                                  /* ginCustomStride      */     \
+  NCCL_GIN_TYPE_NONE,                                 /* ginType */                  \
+  false,                                              /* useRuntimeVersion */        \
+  NCCL_CFT_NONE,                                      /* cftCaps */                 \
+  0,                                                  /* cftBarrierCount */         \
+  NULL,                                               /* ginCustomArray */         \
+  0,                                                  /* ginCustomArrayCount */    \
+  NCCL_GIN_SPECIALIZATION_NONE,                       /* ginSpecializations */     \
+  false,                                              /* ginSmallSignalsRequired */ \
+  false,                                              /* ginMulticastRequired */    \
+  false,                                              /* _reserved */                 \
 }
 // clang-format on
 

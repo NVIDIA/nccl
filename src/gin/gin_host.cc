@@ -485,6 +485,7 @@ static ncclResult_t ginDevCommSetupWithBackend(
     peerArrayCount,
     reqs->ginSpecializations,
     reqs->ginSmallSignalsRequired,
+    reqs->ginMulticastRequired,
   };
 
   for (int commIdx = 0; commIdx < backend->ginCommCount; commIdx++) {

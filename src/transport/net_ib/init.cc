@@ -557,7 +557,8 @@ ncclResult_t ncclIbInitDevices(ncclDebugLogger_t logFunction, ncclProfilerCallba
             ncclIbDevs[ncclNIbDevs].link = portAttr.link_layer;
             // A non-zero active_speed_ex indicates XDR rate (0x100) or higher
             uint64_t querySpeed = 0;
-            if (wrap_ibv_query_port_speed(context, port_num, &querySpeed) == ncclSuccess) {
+            if (portAttr.link_layer == IBV_LINK_LAYER_ETHERNET && devAttr.vendor_part_id == NCCL_IB_VF_PART_ID &&
+                wrap_ibv_query_port_speed(context, port_num, &querySpeed) == ncclSuccess) {
               // ibv_query_port_speed returns speed in granularity of 100 Mbps
               ncclIbDevs[ncclNIbDevs].speed = querySpeed * 100;
             } else {

@@ -1570,7 +1570,7 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
       ncclNetProperties_t props = {};
       if (comm->ncclCollNet->getProperties(0, &props) == ncclSuccess)
         allGather3Data[rank].collNetUBDirect =
-          (props.ptrSupport & NCCL_PTR_CUDA) && (props.ptrSupport & NCCL_PTR_NO_MHANDLE);
+          (props.ptrSupport & (NCCL_PTR_CUDA | NCCL_PTR_DMABUF)) && (props.ptrSupport & NCCL_PTR_NO_MHANDLE);
     }
   }
   INFO(NCCL_INIT, "Rank %d: %d Net devices", rank, localNetDeviceCount);

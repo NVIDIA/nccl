@@ -13,6 +13,7 @@
 #include "flow_reduce.cuh"
 #include "../work.cuh"
 #include "../common_kernel.h"
+#include <type_traits>
 
 template <ncclFlowProtocol Protocol>
 struct ncclGenkProtocolTraits;
@@ -168,5 +169,41 @@ struct ncclGenkArgsHandler : ncclSymkWorkArgsHandler {
                               ncclSymkGetWorks(args, args->nMaxChannels)) {}
 };
 } // namespace
+
+// LL128 kernels with a second body for misaligned buffers.
+//
+// The Flow code that is fast on buffers that are not 16-byte aligned slows some LL128 kernels down on aligned
+// buffers when it is inlined into them, although the aligned path itself is the same source. Such a kernel is
+// split. Its path for aligned buffers is built with ncclGenkFlowOpsAligned, which leaves that code out, and stays
+// inlined in the kernel. Every other launch runs a second body with the general code, a function the kernel calls
+// once.
+//
+// The split costs a test per launch and a second body per kernel, and a kernel that does not need it is faster
+// without it. The members below say which kernels are split, by element type: those where the general code,
+// inlined, measured slower than the previous code on aligned buffers. Broadcast is always split and AllGather
+// never.
+template <typename T>
+struct ncclGenkLL128Split {
+  static constexpr bool AllReduceRing = sizeof(T) >= 4 && !std::is_same<T, float>::value;
+  static constexpr bool AllReduceTree = sizeof(T) > 2;
+  static constexpr bool Reduce = sizeof(T) > 1;
+  static constexpr bool ReduceScatter = sizeof(T) > 1;
+};
+
+// True when every work of this block has 16-byte aligned buffers. The kernels cut a work at multiples of 16
+// elements, so every piece is then aligned as well, whatever the size of the work. A collective that places each
+// rank's piece at a multiple of the work's byte count (ReduceScatter) sets PerRankPieces: the byte count has to be
+// a multiple of 16 too.
+template <typename T, bool PerRankPieces>
+__device__ __forceinline__ bool ncclGenkLL128BuffersAligned(ncclGenkDevWorkArgs const* args) {
+  ncclGenkArgsHandler handler{args};
+  uintptr_t bits = 0;
+  handler.forEachWork<T>([&] __device__(int /*block*/, int /*nBlocks*/, size_t /*nElts*/, size_t nAllElts,
+                                        ncclSymPtr<T> input, ncclSymPtr<T> output, uint64_t /*redOpArg*/) {
+    bits |= reinterpret_cast<uintptr_t>(input.localPtr()) | reinterpret_cast<uintptr_t>(output.localPtr());
+    if NCCL_IF_CONSTEXPR (PerRankPieces) bits |= (uintptr_t)(nAllElts * sizeof(T));
+  });
+  return bits % 16 == 0;
+}
 
 #endif // NCCL_DEVICE_GENERAL_GENK_H_

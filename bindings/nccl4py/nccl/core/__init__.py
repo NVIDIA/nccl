@@ -49,6 +49,7 @@ __all__ = [  # noqa: RUF022
     "NcclRedOp",
     "NcclGinType",
     "NcclGinConnectionType",
+    "NcclGinSpecialization",
     "NcclHostCftMode",
     "NcclNvlsHostMode",
     "NcclCftTeamMode",

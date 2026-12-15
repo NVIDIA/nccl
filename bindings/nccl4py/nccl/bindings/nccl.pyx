@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 #
-# This code was automatically generated with version 2.33.0. Do not modify it directly.
+# This code was automatically generated with version 2.33.1. Do not modify it directly.
 
 
 # <<<< PREAMBLE CONTENT >>>>
@@ -116,7 +116,7 @@ from libcpp.vector cimport vector
 from ._internal.utils cimport (nested_resource, nullable_unique_ptr,
                               get_resource_ptr, get_nested_resource_ptr)
 
-_version_span = "with version 2.33.0"
+_version_span = "with version 2.33.1"
 __version__ = _version_span.split()[-1]
 
 # NCCL_VERSION(X,Y,Z) = X*10000 + Y*100 + Z (NCCL >= 2.9).
@@ -3940,6 +3940,10 @@ cdef class DevCommRequirements:
         self._ptr[0].useRuntimeVersion = 0
         self._ptr[0].cftCaps = 0
         self._ptr[0].cftBarrierCount = 0
+        self._ptr[0].ginCustomArray = NULL
+        self._ptr[0].ginCustomArrayCount = 0
+        self._ptr[0].ginSpecializations = NCCL_GIN_SPECIALIZATION_NONE
+        self._ptr[0].ginSmallSignalsRequired = 0
 
     def __repr__(self):
         return f"<{__name__}.DevCommRequirements object at {hex(id(self))}>"
@@ -5259,6 +5263,7 @@ class GinType(_cyb_IntEnum):
     GDAKI = NCCL_GIN_TYPE_GDAKI
     GPI = NCCL_GIN_TYPE_GPI
     EFA_GDA = NCCL_GIN_TYPE_EFA_GDA
+    MRC_GDA = NCCL_GIN_TYPE_MRC_GDA
     GIN_MAX_TYPES = NCCL_GIN_MAX_TYPES
 
 class CftTeamMode(_cyb_IntEnum):

@@ -160,10 +160,9 @@ static bool ncclCuMemHostAllowed(int cudaApiVersion) {
   if (paramValue != -1) return paramValue;
 
   char version[NVML_SYSTEM_DRIVER_VERSION_BUFFER_SIZE];
-  int major, minor, patch = 0;
+  int major;
   return ncclNvmlSystemGetDriverVersion(version, sizeof(version)) == ncclSuccess &&
-         sscanf(version, "%d.%d.%d", &major, &minor, &patch) >= 2 &&
-         (major > 560 || (major == 560 && (minor > 28 || (minor == 28 && patch >= 3))));
+         sscanf(version, "%d", &major) == 1 && major >= 570;
 #endif
 }
 

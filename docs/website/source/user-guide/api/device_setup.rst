@@ -192,6 +192,12 @@ ncclDevCommRequirements
       do not use GIN VA signals (such as :cpp:struct:`ncclGin_WeakVASignalInc` and :cpp:struct:`ncclGin_StrongVASignalAdd`).
       Default is true. Available since NCCL 2.30.5.
 
+   .. c:member:: bool ginMulticastRequired
+
+      Specifies whether kernels using this communicator call :cpp:func:`ncclGin::multicast`.
+      Set to true to use multicast; when false, calling :cpp:func:`ncclGin::multicast` results in undefined behavior.
+      Default is false. Available since NCCL 2.33.
+
    .. c:member:: ncclGinType_t ginType
 
       Requests that the device communicator be connected using a specific GIN backend (see

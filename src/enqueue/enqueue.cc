@@ -479,7 +479,9 @@ ncclResult_t ncclPrepareTasks(struct ncclComm* comm, bool* algoNeedConnect, bool
   int fnOpTyCount = 0;
 
   if (comm->symmetricSupport) {
-    NCCLCHECK(ncclMakeSymmetricTaskList(comm, task, &planner->collSymTaskQueue, &task, needGenkDevComm));
+    // As for ncclGetAlgoInfo() below, the tuner may synchronize unless simulating.
+    NCCLCHECK(ncclMakeSymmetricTaskList(comm, task, &planner->collSymTaskQueue, &task, needGenkDevComm,
+                                        /*tunerOobAllowed=*/simInfo == nullptr));
   }
 
   // Walk the size sorted tasks, binning them by (fn,op,ty).
@@ -1113,6 +1115,13 @@ static ncclResult_t addP2pToPlan(struct ncclComm* comm, struct ncclKernelPlan* p
         // Both endpoints use the existing IPC pointer exchange and chunk selection.
         ipcRegistered[dir] = true;
       }
+    }
+    // Cap large NVLink transfers using registered buffers or direct-write.
+    constexpr ssize_t largeNvlP2pThreshold = ssize_t{256} << 20; // 256 MiB per peer and direction
+    constexpr int largeNvlP2pMaxChannels = 32;
+    if (RUBIN_AND_LATER(comm->minCompCap) && comm->isAllNvlink && !network[dir] && !selfSend && ipcRegistered[dir] &&
+        bytes[dir] > largeNvlP2pThreshold) {
+      nChannels[dir] = std::min(nChannels[dir], largeNvlP2pMaxChannels);
     }
     // Tune channel count for registered NET buffers
     if (netRegistered[dir]) {

@@ -12,25 +12,29 @@
 #include "impl/gin_barrier__types.h"
 
 #ifdef __CUDACC__
-template <typename Coop>
+template <typename Coop, unsigned backendMask>
 struct ncclBarrierSession_internal;
 
-template <typename Coop>
-struct ncclBarrierSession : ncclBarrierSession_internal<Coop> {
-  // Full featured constructor:
-  NCCL_DEVICE_INLINE ncclBarrierSession(Coop, ncclTeam innerTeam, ncclTeam outerTeam, ncclGin,
-                                        ncclLsaBarrierHandle innerBarHandle, ncclGinBarrierHandle outerBarHandle,
-                                        uint32_t index, bool multimem = false, ncclMultimemHandle innerMmHandle = {});
-  // Convenience constructors for baked in teams:
-  NCCL_DEVICE_INLINE ncclBarrierSession(Coop, ncclTeamTagWorld, ncclGin, uint32_t index, bool multimem = false);
-  NCCL_DEVICE_INLINE ncclBarrierSession(Coop, ncclTeamTagLsa, ncclDevComm const&, uint32_t index,
-                                        bool multimem = false);
-  NCCL_DEVICE_INLINE ncclBarrierSession(Coop, ncclTeamTagRail, ncclGin, uint32_t index);
+template <typename Coop, unsigned backendMask>
+struct ncclBarrierSession_BackendMask : ncclBarrierSession_internal<Coop, backendMask> {
+  using GinBarrierSession = typename ncclBarrierSession_internal<Coop, backendMask>::GinBarrierSession;
 
-  ncclBarrierSession(ncclBarrierSession const&) = delete; // Sessions are not copyable
+  // Full featured constructor:
+  NCCL_DEVICE_INLINE ncclBarrierSession_BackendMask(
+    Coop, ncclTeam innerTeam, ncclTeam outerTeam, ncclGin_BackendMask<backendMask>, ncclLsaBarrierHandle innerBarHandle,
+    ncclGinBarrierHandle outerBarHandle, uint32_t index, bool multimem = false, ncclMultimemHandle innerMmHandle = {});
+  // Convenience constructors for baked in teams:
+  NCCL_DEVICE_INLINE ncclBarrierSession_BackendMask(Coop, ncclTeamTagWorld, ncclGin_BackendMask<backendMask>,
+                                                    uint32_t index, bool multimem = false);
+  NCCL_DEVICE_INLINE ncclBarrierSession_BackendMask(Coop, ncclTeamTagLsa, ncclDevComm const&, uint32_t index,
+                                                    bool multimem = false);
+  NCCL_DEVICE_INLINE ncclBarrierSession_BackendMask(Coop, ncclTeamTagRail, ncclGin_BackendMask<backendMask>,
+                                                    uint32_t index);
+
+  ncclBarrierSession_BackendMask(ncclBarrierSession_BackendMask const&) = delete; // Sessions are not copyable
 
   NCCL_DEVICE_INLINE ncclLsaBarrierSession<Coop>& lsaBarrier();
-  NCCL_DEVICE_INLINE ncclGinBarrierSession<Coop>& ginBarrier();
+  NCCL_DEVICE_INLINE GinBarrierSession& ginBarrier();
 
   NCCL_DEVICE_INLINE void sync(Coop, cuda::memory_order,
                                ncclGinFenceLevel = ncclGinFenceLevel::Put | ncclGinFenceLevel::Get);
@@ -41,6 +45,19 @@ private:
   // before the barrier so peers can observe them.
   NCCL_DEVICE_INLINE void selectBarrierAlgo(ncclGinFenceLevel fence, bool* needsLsaBarrier, bool* needsRailGinBarrier,
                                             bool* needsDenseGinBarrier, bool* needsProducerFlush) const;
+};
+
+template <typename Coop>
+struct ncclBarrierSession : ncclBarrierSession_BackendMask<Coop, NCCL_GIN_BACKEND_MASK_ALL> {
+  NCCL_DEVICE_INLINE ncclBarrierSession(Coop, ncclTeam innerTeam, ncclTeam outerTeam, ncclGin,
+                                        ncclLsaBarrierHandle innerHandle, ncclGinBarrierHandle outerHandle,
+                                        uint32_t index, bool multimem = false, ncclMultimemHandle innerMmHandle = {});
+  NCCL_DEVICE_INLINE ncclBarrierSession(Coop, ncclTeamTagWorld, ncclGin, uint32_t index, bool multimem = false);
+  NCCL_DEVICE_INLINE ncclBarrierSession(Coop, ncclTeamTagLsa, ncclDevComm const&, uint32_t index,
+                                        bool multimem = false);
+  NCCL_DEVICE_INLINE ncclBarrierSession(Coop, ncclTeamTagRail, ncclGin, uint32_t index);
+
+  ncclBarrierSession(ncclBarrierSession const&) = delete; // Sessions are not copyable
 };
 
 // Free-function hybrid barrier. Wraps session construct + sync + destruct.

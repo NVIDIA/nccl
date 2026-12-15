@@ -27,6 +27,10 @@ put_signal
 ----------
 .. automethod:: Communicator.put_signal
 
+get_rma_dev_handle
+------------------
+.. automethod:: Communicator.get_rma_dev_handle
+
 WaitSignalDesc
 --------------
 .. autoclass:: WaitSignalDesc

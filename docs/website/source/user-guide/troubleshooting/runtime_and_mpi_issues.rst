@@ -74,8 +74,10 @@ Once updated, the daemons should be restarted with:
 
 ``cuMem`` **host allocations**
 
-Starting with version 2.23, NCCL supports an alternative shared memory mechanism using ``cuMem`` host allocations. From
-NCCL 2.24, if CUDA driver >= 12.6 and CUDA runtime >= 12.2, it is enabled by default in favor of /dev/shm.
+Starting with version 2.23, NCCL supports an alternative shared memory mechanism using ``cuMem`` host allocations.
+These require CUDA runtime and driver API >= 12.2. Since NCCL 2.33, they are enabled by default in favor of /dev/shm
+only with an installed NVIDIA driver version >= 570.
+See :ref:`env_NCCL_CUMEM_HOST_ENABLE` for defaults in earlier NCCL versions.
 
 However, ``cuMem`` host allocations rely on correctly configured and working NUMA support, which may not be available in
 some VM and containerization scenarios. In particular, Docker by default disables NUMA support (it can be enabled by
@@ -89,11 +91,10 @@ For best performance, place each rank and its host memory close to the GPU and N
 See :ref:`cpu_memory_affinity` for details.
 
 ``cuMem`` host allocations may fail on systems without CUDA P2P connectivity if CUDA driver version prior to 13.0 is being
-used. Furthermore, `CUDA Forward Compatibility
-<https://docs.nvidia.com/deploy/cuda-compatibility/forward-compatibility.html>`_ feature can affect NCCL's ability to
-accurately determine the current driver version, resulting in ``cuMem`` host allocations being enabled on older drivers than
-intended. We continue to investigate additional mechanisms to detect such circumstances; in the meantime, use
-``NCCL_CUMEM_HOST_ENABLE=0`` to deactivate this feature if it causes issues.
+used. Before NCCL 2.32.6, the `CUDA Forward Compatibility
+<https://docs.nvidia.com/deploy/cuda-compatibility/forward-compatibility.html>`_ feature could cause ``cuMem`` host allocations to be
+enabled on older drivers than intended. Since NCCL 2.32.6, NCCL uses the installed NVIDIA driver version for this check.
+Use ``NCCL_CUMEM_HOST_ENABLE=0`` to deactivate this feature if it causes issues.
 
 Stack size
 ==========

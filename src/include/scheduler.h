@@ -13,9 +13,11 @@
 #include "sym_kernels.h"
 #include "enqueue.h"
 
+// tunerOobAllowed: every rank of the communicator makes this call, in the same order (see ncclTuningInput_t).
 ncclResult_t ncclMakeSymmetricTaskList(struct ncclComm* comm, struct ncclTaskColl* task,
                                        struct ncclIntruQueue<struct ncclTaskColl, &ncclTaskColl::next>* symTaskQueue,
-                                       struct ncclTaskColl** remainTasksHead, bool* needGenkDevComm);
+                                       struct ncclTaskColl** remainTasksHead, bool* needGenkDevComm,
+                                       bool tunerOobAllowed);
 void convertSymTaskDevOp(struct ncclComm* comm, struct ncclTaskColl* task);
 ncclResult_t ncclSymmetricTaskScheduler(struct ncclComm* comm,
                                         struct ncclIntruQueue<struct ncclTaskColl, &ncclTaskColl::next>* symTaskQueue,

@@ -32,3 +32,8 @@ NcclGinConnectionType
 ---------------------
 .. autoclass:: NcclGinConnectionType
    :members:
+
+NcclGinSpecialization
+----------------------
+.. autoclass:: NcclGinSpecialization
+   :members:

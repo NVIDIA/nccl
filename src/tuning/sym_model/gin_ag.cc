@@ -67,7 +67,7 @@ constexpr struct ginAgParameters ginAgTuningParameters[ncclSymkGinAgArch_Count] 
   // ctaBw, peakBw, gpuNetBw, baseUs, hopUs, ctaNetBw, postUs, localChunkUs, localPower.
   {68.9771, 1044.3587, 178.2701, 37.2824, 10.8427, 52.1764, 8.4799, 3.1359, 9.1813}, // Rubin.
   {48.7899, 719.4619, 53.9302, 33.1417, 8.9505, 40.3560, 5.3742, 1.3961, 9.1813}, // GB200.
-  {52.0514, 708.2904, 106.7490, 37.9138, 7.2639, 65.3548, 8.0482, 1.8258, 9.1813}, // GB300.
+  {52.0514, 708.2904, 106.7490, 37.9138, 7.2639, 65.3548, 8.0482, 1.8258, 3.6}, // GB300.
 };
 
 // Per-CTA payload chunks, with the legacy 1 MiB first for ties.

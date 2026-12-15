@@ -1626,6 +1626,19 @@ static ncclResult_t deepCopyDevCommRequirements(struct ncclDevCommRequirements c
   (*dst)->teamRequirementsList = nullptr;
   (*dst)->ginCustomArray = nullptr;
 
+  // One-off backwards compat to handle the fact that prior to 2.33,
+  // src->size included padding, so the above memcpy could erase some fields.
+  if (src->version < NCCL_VERSION(2, 33, 0)) {
+    (*dst)->ginSpecializations = NCCL_GIN_SPECIALIZATION_NONE;
+    if (src->version < NCCL_VERSION(2, 30, 5)) {
+      (*dst)->ginStrongSignalsRequired = true;
+      (*dst)->ginVaSignalsRequired = true;
+      if (src->version < NCCL_VERSION(2, 30, 1)) {
+        (*dst)->ginTrafficClass = NCCL_CONFIG_UNDEF_INT;
+      }
+    }
+  }
+
   dstRes = &(*dst)->resourceRequirementsList;
   for (struct ncclDevResourceRequirements* rr = src->resourceRequirementsList; rr != nullptr; rr = rr->next) {
     NCCLCHECKGOTO(ncclCalloc(dstRes, 1), ret, fail);

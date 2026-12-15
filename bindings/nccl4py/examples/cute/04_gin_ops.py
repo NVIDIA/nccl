@@ -133,7 +133,7 @@ def gin_ops_kernel(
             recv_local = recv.local_pointer()
             tail_local = recv_tail.local_pointer()
             cute.printf(
-                f"rank 1: signal={gin.read_signal(signal_id=SIGNAL_ID)} "
+                f"rank 1: signal={gin.read_signal(signal=SIGNAL_ID)} "
                 f"recv[0]={recv_local[0]} tail={tail_local[0]}"
             )
 
@@ -160,7 +160,7 @@ def gin_ops_kernel(
         # Reset only after the remote update and all local reads finish.
         coop.sync()
         if 0 == tidx:
-            gin.reset_signal(signal_id=SIGNAL_ID)
+            gin.reset_signal(signal=SIGNAL_ID)
         coop.sync()
 
 

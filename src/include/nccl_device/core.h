@@ -31,7 +31,7 @@ typedef uint32_t ncclGinSignal_t;
 typedef uint32_t ncclGinCounter_t;
 
 typedef struct {
-  uint64_t opaque[2];
+  uint64_t opaque[4];
 } ncclGinRequest_t;
 
 struct ncclLsaBarrierHandle;

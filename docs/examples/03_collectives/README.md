@@ -9,9 +9,9 @@
 
 ## Overview
 This directory contains minimal examples that demonstrate NCCL collective
-communication operations on a single node using a single process managing all
-GPUs. The focus is clarity, correct resource management, and result
-verification.
+communication operations and per-call configuration. Examples use either a
+single process managing all GPUs or the shared pthread/MPI launcher. The focus
+is clarity, correct resource management, and result verification.
 
 ## Examples
 
@@ -25,6 +25,18 @@ verification.
   - Each GPU contributes its rank value
   - Executes AllReduce sum across all GPUs
   - Verifies the expected global sum
+
+### [02_collective_config](02_collective_config/)
+**Per-Collective Configuration**
+- **API**: `ncclCollConfig_t`, `ncclCommInitRankConfig`, and the Config APIs for
+  AllReduce, Broadcast, AllGather, ReduceScatter, and Reduce
+- **Key features**:
+  - Shared pthread/MPI launcher, bootstrap broadcast, and host barriers
+  - Per-call options across AllReduce, Broadcast, AllGather, ReduceScatter, and Reduce
+  - Tree/Ring with LL, LL128, and Simple, including unsupported-selection fallback
+  - Strict selection, automatic fallback, and different configs within a group
+  - Separate launch recipes demonstrating environment precedence
+  - Verification of every defined output element, including root-only Reduce output
 
 ## Choosing the Right Pattern
 
@@ -47,6 +59,7 @@ nodes is shown in
 ```shell
 # Build example by directory name
 make 01_allreduce
+make 02_collective_config [MPI=1]
 ```
 
 ### **Individual Examples**

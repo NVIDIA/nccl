@@ -114,7 +114,7 @@ def test_nccl_put_kernel(
                 remote_action=nccl_cute.GinSignalInc(signal_id, strong=False),
             )
         if 1 == team.rank:
-            gin.wait_signal(coop, signal_id=signal_id, least=1)
+            gin.wait_signal(coop, signal=signal_id, least=1)
             if 0 == tidx:
                 recv = recv_ptr.local_pointer()
                 cute.printf(

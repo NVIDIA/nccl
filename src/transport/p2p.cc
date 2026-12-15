@@ -423,8 +423,24 @@ static ncclResult_t p2pEnableVmmPeerAccess(void* userbuff, size_t size, int peer
     CUdeviceptr segmentBase;
     size_t segmentSize;
     CUCHECK(cuMemGetAddressRange(&segmentBase, &segmentSize, segment));
-    // Some drivers report a zero base for CPU-backed mappings.
-    if (segmentBase == 0) segmentBase = segment;
+    // Some drivers report a zero base for CPU-backed mappings. The first
+    // pointer can be inside a mapping, so recover its base from known boundaries.
+    if (segmentBase == 0) {
+      segmentBase = segment;
+      if (segment == userPtr) {
+        CUdeviceptr cursor;
+        CUCHECK(cuPointerGetAttribute(&cursor, CU_POINTER_ATTRIBUTE_RANGE_START_ADDR, segment));
+        if (cursor == 0 || cursor > segment) return ncclInvalidArgument;
+        // A reservation can contain multiple mappings. Walk them rather than
+        // treating the entire reservation as a single mapped allocation.
+        do {
+          segmentBase = cursor;
+          CUCHECK(cuMemGetAddressRange(nullptr, &segmentSize, cursor));
+          if (segmentSize == 0 || segmentSize > UINTPTR_MAX - cursor) return ncclInvalidArgument;
+          cursor += segmentSize;
+        } while (cursor <= segment);
+      }
+    }
     if (segmentBase > segment || segmentSize > UINTPTR_MAX - segmentBase || segmentBase + segmentSize <= segment ||
         (segment != userPtr && segmentBase != segment))
       return ncclInvalidArgument;
@@ -442,8 +458,8 @@ static ncclResult_t p2pEnableVmmPeerAccess(void* userbuff, size_t size, int peer
     if (status != CUDA_SUCCESS) {
       const char* errorString = "unknown CUDA error";
       (void)CUPFN(cuGetErrorString(status, &errorString));
-      WARN("Failed to grant VMM access to device %d for buffer %p: CUDA error %d '%s'", peerDev, userbuff, status,
-           errorString);
+      WARN("Failed to grant VMM access to device %d for buffer %p (mapping %p size %zu): CUDA error %d '%s'", peerDev,
+           userbuff, (void*)base, (size_t)(segment - base), status, errorString);
       printCudaDriverErrorHint(status);
       return ncclUnhandledCudaError;
     }
@@ -466,8 +482,25 @@ ncclResult_t ncclP2pEnableDirectWrite(struct ncclComm* comm, void* userbuff, siz
   }
   cudaPointerAttributes attr;
   CUDACHECK(cudaPointerGetAttributes(&attr, userbuff));
+  // Reject missing local device pointers even when NCCL_CHECK_POINTERS is off.
+  // VMM access flags alone do not establish a usable direct-write pointer.
+  if (attr.devicePointer == nullptr) {
+    WARN("Same-process P2P buffer %p has no device pointer on receiver device %d", userbuff, comm->cudaDev);
+    return ncclInvalidArgument;
+  }
   if (attr.type == cudaMemoryTypeHost) {
-    // Mapped pinned memory needs no peer grant, but its published pointer must be usable by the sender.
+    // Host-backed VMM allocations need explicit access for the sender GPU.
+    CUmemGenericAllocationHandle handle;
+    CUresult status = CUPFN(cuMemRetainAllocationHandle(&handle, userbuff));
+    if (status == CUDA_SUCCESS) {
+      CUCHECK(cuMemRelease(handle));
+      return p2pEnableVmmPeerAccess(userbuff, size, comm->peerInfo[peerRank].cudaDev);
+    }
+    if (status != CUDA_ERROR_INVALID_VALUE && status != CUDA_ERROR_NOT_SUPPORTED) {
+      WARN("Failed to query host buffer %p: CUDA error %d", userbuff, status);
+      return ncclUnhandledCudaError;
+    }
+    // Legacy mapped pinned memory needs no peer grant, but its pointer must be usable by the sender.
     int savedDev;
     CUDACHECK(cudaGetDevice(&savedDev));
     CUDACHECK(cudaSetDevice(comm->peerInfo[peerRank].cudaDev));

@@ -151,6 +151,8 @@ struct ncclFlowConnIndex {
 // ops.reduceCopy<T, RedOp, MaxSrcs, MaxDsts>(thread, nThreads, nSrcs, srcFn, nDsts, dstFn, redOp, nElts);
 // LL and LL128 call ops.reducePacked(redOp, a, b), returning a uint64_t. Only the selected protocol's
 // operation is required.
+// FlowOps may declare `static constexpr bool LL128ExpectAlignedBuffers = true` for a processor that is used with
+// 16-byte aligned buffers. LL128 then leaves out its faster code for misaligned buffers; they remain correct.
 // The Flow API is experimental. API signatures are not stable and may change.
 template <unsigned GinBackendMask, int SlicesPerChunk, int MaxPeers, ncclFlowProtocol FlowProtocol, typename FlowOps>
 struct ncclFlowProcessor;

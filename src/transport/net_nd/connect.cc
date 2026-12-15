@@ -325,10 +325,7 @@ ncclResult_t ncclNdConnect(void*, int dev, void* opaqueHandle, void** sendComm, 
       return ncclNdAbortConnect(handle, sComm, ncclInternalError);
     }
     sComm->base.ndevs = sComm->base.vProps.ndevs;
-    if (!ncclNdTryAcquireComm(&sComm->base)) {
-      *sendComm = NULL;
-      return ncclSuccess;
-    }
+    NCCLCHECKGOTO(ncclNdTrackComm(&sComm->base), result, fail);
     NCCLCHECKGOTO(ncclCalloc(&sComm->base.localCtsFifo, NET_ND_MAX_REQUESTS * NCCL_NET_ND_MAX_RECVS), result, fail);
 
     for (int devIndex = 0; devIndex < sComm->base.vProps.ndevs; devIndex++) {
@@ -644,10 +641,7 @@ ncclResult_t ncclNdAccept(void* listenComm, void** recvComm, ncclNetDeviceHandle
       return ncclNdAbortAccept(lComm, rComm, ncclInternalError);
     }
     rComm->base.ndevs = rComm->base.vProps.ndevs;
-    if (!ncclNdTryAcquireComm(&rComm->base)) {
-      *recvComm = NULL;
-      return ncclSuccess;
-    }
+    NCCLCHECKGOTO(ncclNdTrackComm(&rComm->base), result, fail);
     rComm->qpsPerDev = (int)std::max<int64_t>(1, std::min<int64_t>(ncclParamNdQpsPerConnection(),
                                                                    NCCL_ND_MAX_QPS / rComm->base.vProps.ndevs));
     NCCLCHECKGOTO(ncclCalloc(&rComm->base.localCtsFifo, NET_ND_MAX_REQUESTS * NCCL_NET_ND_MAX_RECVS), result, fail);

@@ -185,7 +185,7 @@ static constexpr struct ncclSymkLsaA2AArchTuningParameters lsaA2AArchTuningParam
       // TmaLD.
       {
         //               base us   rank us  CTA GB/s  2 KiB CTA GB/s  scalar CTA GB/s  LL CTA GB/s  peak GB/s
-        lsaA2AParameters(13.2601,  0.8953,  33.9867,  7.7706,         7.4807,          0,           1004.8552), // Default
+        lsaA2AParameters(13.2601,  0.8953,  30.7000,  7.7706,         7.4807,          0,           1040.0000), // Default
         lsaA2AParameters(13.2601,  0.8953,  37.2708,  5.9251,         3.0701,          0,           1004.8552), // FP16/BF16 Sum
         lsaA2AParameters(13.2601,  0.8953,  23.4600,  5.6772,         0.3082,          0,           1004.8552), // FP8 Sum
       },

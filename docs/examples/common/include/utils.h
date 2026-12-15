@@ -37,6 +37,13 @@
 int util_broadcast(int root, int my_rank, ncclUniqueId *arg);
 
 /**
+ * Synchronize all ranks using the launcher backend (MPI or pthreads).
+ * This is a host barrier; synchronize CUDA streams separately before calling it
+ * when GPU completion is required. Every rank must call barriers in the same order.
+ */
+void util_barrier();
+
+/**
  * Run the given NCCL example in parallel
  *
  * This function performs the complete NCCL example lifecycle:

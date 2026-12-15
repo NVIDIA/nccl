@@ -22,7 +22,7 @@
 #endif
 
 // CCCL headers declare constants referenced by host registration.
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 1000
+#if (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 1000) && defined(CUDART_VERSION) && CUDART_VERSION >= 12080
 #include <cuda/barrier>
 #include <cuda/ptx>
 #endif

@@ -29,6 +29,7 @@
 struct ncclGinGdakiRequest {
   int peer;
   uint64_t sq_rsvd_index;
+  uint64_t companion_sq_rsvd_index;
 };
 static_assert(sizeof(ncclGinGdakiRequest) <= sizeof(ncclGinRequest_t),
               "ncclGinGdakiRequest must fit in ncclGinRequest_t");
@@ -357,6 +358,10 @@ NCCL_DEVICE_INLINE static void flushAsyncImpl(ncclGinCtx ctx, int peer, ncclGinR
   req->peer = peer;
   ncclGinGdakiGPUContext* gdaki = &((struct ncclGinGdakiGPUContext*)ctx.handle)[ctx.contextId];
   doca_gpu_dev_verbs_qp* qp = loadConst(&gdaki->gdqp) + peer;
+  doca_gpu_dev_verbs_qp* companionQps = loadConst(&gdaki->companion_gdqp);
+
+  req->companion_sq_rsvd_index =
+    companionQps ? doca_gpu_dev_verbs_atomic_read<uint64_t, doca_sharing_mode>(&companionQps[peer].sq_rsvd_index) : 0;
 
   if (loadConst(&gdaki->use_mcst)) {
     uint64_t* lastIssuedGetArr = loadConst(&gdaki->last_issued_get);
@@ -381,47 +386,65 @@ NCCL_DEVICE_INLINE static void flushAsyncImpl(ncclGinCtx ctx, int peer, ncclGinR
 }
 
 template <bool HasTimeout, enum doca_gpu_dev_verbs_resource_sharing_mode doca_sharing_mode>
-NCCL_DEVICE_INLINE static ncclResult_t waitImplCore(ncclGinCtx ctx, ncclGinRequest_t& request, cuda::memory_order ord,
-                                                    uint32_t* abortFlag, uint64_t timeoutCycles) {
-  using nccl::utility::loadConst;
+NCCL_DEVICE_INLINE static ncclResult_t pollQpTicket(doca_gpu_dev_verbs_qp* qp, uint64_t sqRsvdIndex,
+                                                    uint32_t* abortFlag, uint32_t& steps, uint64_t startCycle,
+                                                    uint64_t timeoutCycles, bool& aborted) {
   using nccl::utility::testAbort;
+  (void)startCycle;    // referenced only when HasTimeout is true
   (void)timeoutCycles; // referenced only when HasTimeout is true
-  ncclGinGdakiRequest& req = reinterpret_cast<ncclGinGdakiRequest&>(request);
-  ncclGinGdakiGPUContext* gdaki = &((struct ncclGinGdakiGPUContext*)ctx.handle)[ctx.contextId];
-  doca_gpu_dev_verbs_qp* qp = loadConst(&gdaki->gdqp) + req.peer;
-  if (req.sq_rsvd_index == 0) return ncclSuccess;
-  const doca_gpu_dev_verbs_ticket_t pollIdx = static_cast<doca_gpu_dev_verbs_ticket_t>(req.sq_rsvd_index - 1u);
+  if (sqRsvdIndex == 0) return ncclSuccess;
+  const doca_gpu_dev_verbs_ticket_t ticket = static_cast<doca_gpu_dev_verbs_ticket_t>(sqRsvdIndex - 1u);
 
   // doca_gpu_dev_verbs_wait blocks indefinitely, so it can only be used when
   // the caller has no deadline AND no abort flag to honor.
   if NCCL_IF_CONSTEXPR (!HasTimeout) {
     if (abortFlag == nullptr) {
-      doca_gpu_dev_verbs_wait<doca_sharing_mode>(qp, pollIdx);
-      cuda::atomic_thread_fence(ord, cuda::thread_scope_system);
+      doca_gpu_dev_verbs_wait<doca_sharing_mode>(qp, ticket);
       return ncclSuccess;
     }
   }
 
-  uint32_t steps = 0;
-  uint64_t startCycle = 0;
-  (void)startCycle; // referenced only when HasTimeout is true
-  if NCCL_IF_CONSTEXPR (HasTimeout) startCycle = clock64();
   NVCC_PRAGMA_UNROLL_DISABLED
   while (true) {
-    int status = doca_gpu_dev_verbs_poll_one_cq_at<doca_sharing_mode>(qp, pollIdx);
-    if (status == 0) {
-      cuda::atomic_thread_fence(ord, cuda::thread_scope_system);
-      return ncclSuccess;
-    }
+    int status = doca_gpu_dev_verbs_poll_one_cq_at<doca_sharing_mode>(qp, ticket);
+    if (status == 0) return ncclSuccess;
     if NCCL_IF_CONSTEXPR (HasTimeout) {
       if (status < 0) return ncclRemoteError;
       if (clock64() - startCycle >= timeoutCycles) return ncclTimeout;
     }
     if (testAbort(abortFlag, steps)) {
-      cuda::atomic_thread_fence(ord, cuda::thread_scope_system);
+      aborted = true;
       return ncclSuccess;
     }
   }
+}
+
+template <bool HasTimeout, enum doca_gpu_dev_verbs_resource_sharing_mode doca_sharing_mode>
+NCCL_DEVICE_INLINE static ncclResult_t waitImplCore(ncclGinCtx ctx, ncclGinRequest_t& request, cuda::memory_order ord,
+                                                    uint32_t* abortFlag, uint64_t timeoutCycles) {
+  using nccl::utility::loadConst;
+  (void)timeoutCycles; // referenced only when HasTimeout is true
+  ncclGinGdakiRequest& req = reinterpret_cast<ncclGinGdakiRequest&>(request);
+  ncclGinGdakiGPUContext* gdaki = &((struct ncclGinGdakiGPUContext*)ctx.handle)[ctx.contextId];
+  doca_gpu_dev_verbs_qp* qp = loadConst(&gdaki->gdqp);
+  // Only dereferenced when companion_sq_rsvd_index != 0, which implies a companion QP exists.
+  doca_gpu_dev_verbs_qp* companionQp = loadConst(&gdaki->companion_gdqp);
+
+  uint32_t steps = 0;
+  uint64_t startCycle = 0;
+  (void)startCycle; // referenced only when HasTimeout is true
+  if NCCL_IF_CONSTEXPR (HasTimeout) startCycle = clock64();
+
+  bool aborted = false;
+  ncclResult_t res = pollQpTicket<HasTimeout, doca_sharing_mode>(qp + req.peer, req.sq_rsvd_index, abortFlag, steps,
+                                                                 startCycle, timeoutCycles, aborted);
+  // Puts with a counter complete on the companion QP.
+  if (res == ncclSuccess && companionQp != nullptr && !aborted) {
+    res = pollQpTicket<HasTimeout, doca_sharing_mode>(companionQp + req.peer, req.companion_sq_rsvd_index, abortFlag,
+                                                      steps, startCycle, timeoutCycles, aborted);
+  }
+  cuda::atomic_thread_fence(ord, cuda::thread_scope_system);
+  return res;
 }
 
 template <enum doca_gpu_dev_verbs_resource_sharing_mode doca_sharing_mode>
@@ -434,44 +457,6 @@ template <enum doca_gpu_dev_verbs_resource_sharing_mode doca_sharing_mode>
 NCCL_DEVICE_INLINE static ncclResult_t waitImpl(ncclGinCtx ctx, ncclGinRequest_t& request, cuda::memory_order ord,
                                                 uint32_t* abortFlag, uint64_t timeoutCycles) {
   return waitImplCore</*HasTimeout=*/true, doca_sharing_mode>(ctx, request, ord, abortFlag, timeoutCycles);
-}
-
-template <bool HasTimeout, enum doca_gpu_dev_verbs_resource_sharing_mode resource_sharing_mode>
-NCCL_DEVICE_INLINE static ncclResult_t flushOneQp(doca_gpu_dev_verbs_qp* qp, uint32_t* abortFlag, uint32_t& steps,
-                                                  uint64_t startCycle, uint64_t timeoutCycles, bool& stop) {
-  using nccl::utility::testAbort;
-  (void)startCycle;    // referenced only when HasTimeout is true
-  (void)timeoutCycles; // referenced only when HasTimeout is true
-
-  uint64_t ticket = doca_gpu_dev_verbs_atomic_read<uint64_t, resource_sharing_mode>(&qp->sq_rsvd_index);
-  if (ticket == 0) return ncclSuccess; // No need to poll if there are no outstanding operations
-  --ticket;
-
-  // doca_gpu_dev_verbs_wait blocks indefinitely; only usable when there's
-  // no deadline AND no abort flag to honor.
-  if NCCL_IF_CONSTEXPR (!HasTimeout) {
-    if (abortFlag == nullptr) {
-      doca_gpu_dev_verbs_wait<resource_sharing_mode>(qp, ticket);
-      return ncclSuccess;
-    }
-  }
-
-  NVCC_PRAGMA_UNROLL_DISABLED
-  while (true) {
-    int status = doca_gpu_dev_verbs_poll_one_cq_at<resource_sharing_mode>(qp, ticket);
-    if (status == 0) break;
-    if NCCL_IF_CONSTEXPR (HasTimeout) {
-      if (status < 0) return ncclRemoteError;
-      if (clock64() - startCycle >= timeoutCycles) return ncclTimeout;
-    }
-    if (testAbort(abortFlag, steps)) {
-      if NCCL_IF_CONSTEXPR (HasTimeout) {
-        stop = true;
-        return ncclSuccess;
-      } else break; // Original non-timeout path advances to the next QP on abort.
-    }
-  }
-  return ncclSuccess;
 }
 
 template <bool HasTimeout, enum doca_gpu_dev_verbs_resource_sharing_mode resource_sharing_mode, typename Coop>
@@ -490,16 +475,18 @@ NCCL_DEVICE_INLINE static ncclResult_t flushImplModeCore(ncclGinCtx ctx, Coop co
 
   NVCC_PRAGMA_UNROLL_DISABLED
   for (int peer = coop.thread_rank(); peer < ctx.nRanks; peer += coop.size()) {
-    bool stop = false;
-    ncclResult_t res =
-      flushOneQp<HasTimeout, resource_sharing_mode>(&qps[peer], abortFlag, steps, startCycle, timeoutCycles, stop);
-    if (res != ncclSuccess) return res;
-    if (!stop && companionQps != nullptr) {
-      res = flushOneQp<HasTimeout, resource_sharing_mode>(&companionQps[peer], abortFlag, steps, startCycle,
-                                                          timeoutCycles, stop);
-      if (res != ncclSuccess) return res;
+    bool aborted = false;
+    ncclResult_t res = pollQpTicket<HasTimeout, resource_sharing_mode>(
+      &qps[peer], doca_gpu_dev_verbs_atomic_read<uint64_t, resource_sharing_mode>(&qps[peer].sq_rsvd_index), abortFlag,
+      steps, startCycle, timeoutCycles, aborted);
+    if (companionQps != nullptr && (!HasTimeout || (res == ncclSuccess && !aborted))) {
+      res = pollQpTicket<HasTimeout, resource_sharing_mode>(
+        &companionQps[peer],
+        doca_gpu_dev_verbs_atomic_read<uint64_t, resource_sharing_mode>(&companionQps[peer].sq_rsvd_index), abortFlag,
+        steps, startCycle, timeoutCycles, aborted);
     }
-    if (stop) break;
+    if (res == ncclTimeout) return ncclTimeout;
+    if (HasTimeout && aborted) break;
   }
   cuda::atomic_thread_fence(ord, cuda::thread_scope_system);
   return ncclSuccess;

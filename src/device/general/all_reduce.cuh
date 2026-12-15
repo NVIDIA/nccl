@@ -11,7 +11,8 @@
 #include "genk.cuh"
 #include <stdio.h>
 
-template <ncclFlowProtocol Protocol, bool EnableProfiler, template <typename> typename Red, typename T>
+template <ncclFlowProtocol Protocol, bool EnableProfiler, template <typename> typename Red, typename T,
+          typename FlowOps = ncclGenkFlowOps>
 __device__ __forceinline__ void ncclGenkRun_AllReduce_Ring_Flow(ncclGenkDevWorkArgs const* args) {
   using ProtocolTraits = ncclGenkProtocolTraits<Protocol>;
   ncclGenkArgsHandler handler{args};
@@ -34,15 +35,12 @@ __device__ __forceinline__ void ncclGenkRun_AllReduce_Ring_Flow(ncclGenkDevWorkA
 #if !defined(NCCL_OS_WINDOWS)
   ncclFlowConfig<ncclGenkGinBackendMask> const flowConfig =
     ncclGenkRingGinConfig<Protocol, ncclGenkGinBackendMask>(args->kcomm, channelId);
-  ncclFlowProcessor<ncclGenkGinBackendMask, nSlicesPerChunk, maxPeers, Protocol, ncclGenkFlowOps> flow(
-    ncclGenkFlowOps{}, comm, flowConfig, sendPeers, nSendPeers, recvPeers, nRecvPeers, channelId, nWorkerWarps,
-    flowShmem);
+  ncclFlowProcessor<ncclGenkGinBackendMask, nSlicesPerChunk, maxPeers, Protocol, FlowOps> flow(
+    FlowOps{}, comm, flowConfig, sendPeers, nSendPeers, recvPeers, nRecvPeers, channelId, nWorkerWarps, flowShmem);
 #else
   ncclFlowConfig<0> const flowConfig = ncclGenkRingLsaConfig<Protocol>(args->kcomm);
-  ncclFlowProcessor<0, nSlicesPerChunk, maxPeers, Protocol, ncclGenkFlowOps> flow(ncclGenkFlowOps{}, comm, flowConfig,
-                                                                                  sendPeers, nSendPeers, recvPeers,
-                                                                                  nRecvPeers, channelId, nWorkerWarps,
-                                                                                  flowShmem);
+  ncclFlowProcessor<0, nSlicesPerChunk, maxPeers, Protocol, FlowOps> flow(
+    FlowOps{}, comm, flowConfig, sendPeers, nSendPeers, recvPeers, nRecvPeers, channelId, nWorkerWarps, flowShmem);
 #endif
   int const minChunkElts = args->minChunkPayloadBytes / sizeof(T);
   constexpr int maxChunkElts = ProtocolTraits::RingChunkPayloadBytes / sizeof(T);
@@ -151,12 +149,27 @@ __device__ __forceinline__ void ncclGenkRun_AllReduce_Ring_LL(ncclGenkDevWorkArg
   ncclGenkRun_AllReduce_Ring_Flow<ncclFlowProtocolLL, EnableProfiler, Red, T>(args);
 }
 
+// Every launch with a buffer that is not 16-byte aligned; see ncclGenkLL128Split.
 template <bool EnableProfiler, template <typename> typename Red, typename T>
-__device__ __forceinline__ void ncclGenkRun_AllReduce_Ring_LL128(ncclGenkDevWorkArgs const* args) {
-  ncclGenkRun_AllReduce_Ring_Flow<ncclFlowProtocolLL128, EnableProfiler, Red, T>(args);
+__device__ __noinline__ void ncclGenkRunMisaligned_AllReduce_Ring_LL128(ncclGenkDevWorkArgs const* args) {
+  ncclGenkRun_AllReduce_Ring_Flow<ncclFlowProtocolLL128, EnableProfiler, Red, T, ncclGenkFlowOps>(args);
 }
 
-template <ncclFlowProtocol Protocol, bool EnableProfiler, template <typename> typename Red, typename T>
+template <bool EnableProfiler, template <typename> typename Red, typename T>
+__device__ __forceinline__ void ncclGenkRun_AllReduce_Ring_LL128(ncclGenkDevWorkArgs const* args) {
+  if NCCL_IF_CONSTEXPR (ncclGenkLL128Split<T>::AllReduceRing) {
+    if (!ncclGenkLL128BuffersAligned<T, /*PerRankPieces=*/false>(args)) {
+      ncclGenkRunMisaligned_AllReduce_Ring_LL128<EnableProfiler, Red, T>(args);
+      return;
+    }
+    ncclGenkRun_AllReduce_Ring_Flow<ncclFlowProtocolLL128, EnableProfiler, Red, T, ncclGenkFlowOpsAligned>(args);
+  } else {
+    ncclGenkRun_AllReduce_Ring_Flow<ncclFlowProtocolLL128, EnableProfiler, Red, T, ncclGenkFlowOps>(args);
+  }
+}
+
+template <ncclFlowProtocol Protocol, bool EnableProfiler, template <typename> typename Red, typename T,
+          typename FlowOps = ncclGenkFlowOps>
 __device__ __forceinline__ void ncclGenkRun_AllReduce_Tree_Flow(ncclGenkDevWorkArgs const* args) {
   using ProtocolTraits = ncclGenkProtocolTraits<Protocol>;
   ncclGenkArgsHandler handler{args};
@@ -217,14 +230,14 @@ __device__ __forceinline__ void ncclGenkRun_AllReduce_Tree_Flow(ncclGenkDevWorkA
 #if !defined(NCCL_OS_WINDOWS)
   ncclFlowConfig<ncclGenkGinBackendMask> const flowConfig =
     ncclGenkTreeGinConfig<Protocol, ncclGenkGinBackendMask>(args->kcomm, channelId);
-  ncclFlowProcessor<ncclGenkGinBackendMask, /*SlicesPerChunk=*/1, maxPeers, Protocol, ncclGenkFlowOps> flow(
-    ncclGenkFlowOps{}, comm, flowConfig, sendPeers, nSendPeers, recvPeers, nRecvPeers, pairChannelId, nWorkerWarps,
-    flowShmem, nParts, sendIndices, recvIndices, partWorkerWarps);
+  ncclFlowProcessor<ncclGenkGinBackendMask, /*SlicesPerChunk=*/1, maxPeers, Protocol, FlowOps> flow(
+    FlowOps{}, comm, flowConfig, sendPeers, nSendPeers, recvPeers, nRecvPeers, pairChannelId, nWorkerWarps, flowShmem,
+    nParts, sendIndices, recvIndices, partWorkerWarps);
 #else
   ncclFlowConfig<0> const flowConfig = ncclGenkTreeLsaConfig<Protocol>(args->kcomm);
-  ncclFlowProcessor<0, /*SlicesPerChunk=*/1, maxPeers, Protocol, ncclGenkFlowOps> flow(
-    ncclGenkFlowOps{}, comm, flowConfig, sendPeers, nSendPeers, recvPeers, nRecvPeers, pairChannelId, nWorkerWarps,
-    flowShmem, nParts, sendIndices, recvIndices, partWorkerWarps);
+  ncclFlowProcessor<0, /*SlicesPerChunk=*/1, maxPeers, Protocol, FlowOps> flow(
+    FlowOps{}, comm, flowConfig, sendPeers, nSendPeers, recvPeers, nRecvPeers, pairChannelId, nWorkerWarps, flowShmem,
+    nParts, sendIndices, recvIndices, partWorkerWarps);
 #endif
 
   int const minChunkElts = args->minChunkPayloadBytes / sizeof(T);
@@ -305,7 +318,21 @@ __device__ __forceinline__ void ncclGenkRun_AllReduce_Tree_LL(ncclGenkDevWorkArg
   ncclGenkRun_AllReduce_Tree_Flow<ncclFlowProtocolLL, EnableProfiler, Red, T>(args);
 }
 
+// Every launch with a buffer that is not 16-byte aligned; see ncclGenkLL128Split.
+template <bool EnableProfiler, template <typename> typename Red, typename T>
+__device__ __noinline__ void ncclGenkRunMisaligned_AllReduce_Tree_LL128(ncclGenkDevWorkArgs const* args) {
+  ncclGenkRun_AllReduce_Tree_Flow<ncclFlowProtocolLL128, EnableProfiler, Red, T, ncclGenkFlowOps>(args);
+}
+
 template <bool EnableProfiler, template <typename> typename Red, typename T>
 __device__ __forceinline__ void ncclGenkRun_AllReduce_Tree_LL128(ncclGenkDevWorkArgs const* args) {
-  ncclGenkRun_AllReduce_Tree_Flow<ncclFlowProtocolLL128, EnableProfiler, Red, T>(args);
+  if NCCL_IF_CONSTEXPR (ncclGenkLL128Split<T>::AllReduceTree) {
+    if (!ncclGenkLL128BuffersAligned<T, /*PerRankPieces=*/false>(args)) {
+      ncclGenkRunMisaligned_AllReduce_Tree_LL128<EnableProfiler, Red, T>(args);
+      return;
+    }
+    ncclGenkRun_AllReduce_Tree_Flow<ncclFlowProtocolLL128, EnableProfiler, Red, T, ncclGenkFlowOpsAligned>(args);
+  } else {
+    ncclGenkRun_AllReduce_Tree_Flow<ncclFlowProtocolLL128, EnableProfiler, Red, T, ncclGenkFlowOps>(args);
+  }
 }

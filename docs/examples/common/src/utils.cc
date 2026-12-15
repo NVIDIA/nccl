@@ -120,17 +120,26 @@ int util_broadcast(int root, int my_rank, ncclUniqueId *arg) {
   if (my_rank == root) {
     nccl_unique_id = *arg;
   }
+  util_barrier();
+  if (my_rank != root) {
+    *arg = nccl_unique_id;
+  }
+#endif
+  return 0;
+}
+
+// Host synchronization shared by MPI and pthread examples.
+void util_barrier() {
+#ifdef MPI_SUPPORT
+  MPICHECK(MPI_Barrier(MPI_COMM_WORLD));
+#else
   int barrier_err = pthread_barrier_wait(&barrier);
   if (barrier_err != 0 && barrier_err != PTHREAD_BARRIER_SERIAL_THREAD) {
     fprintf(stderr, "pthread_barrier_wait failed at %s:%d with error code %d\n",
             __FILE__, __LINE__, barrier_err);
     abort();
   }
-  if (my_rank != root) {
-    *arg = nccl_unique_id;
-  }
 #endif
-  return 0;
 }
 
 /**

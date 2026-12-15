@@ -38,10 +38,10 @@ struct ncclGinBarrierState {
   uint32_t waitVal;
 };
 
-template <typename Coop>
+template <typename Coop, unsigned backendMask>
 struct ncclGinBarrierSession_internal {
   Coop coop;
-  ncclGin net;
+  ncclGin_BackendMask<backendMask> net;
   ncclTeam team;
   ncclGinBarrierHandle handle;
   int index;

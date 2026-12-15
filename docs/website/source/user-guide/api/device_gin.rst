@@ -125,7 +125,8 @@ ncclGin
       cuda::thread_scope requiredRelease = cuda::thread_scope_device, uint32_t optFlags = ncclGinOptFlagsDefault) const
 
       Schedules device-initiated, one-sided data transfers of the same local buffer to several destinations, issued
-      together by the threads of *coop* (available since NCCL 2.33).
+      together by the threads of *coop* (available since NCCL 2.33). The device communicator must be created with
+      :c:member:`ginMulticastRequired <ncclDevCommRequirements.ginMulticastRequired>` set to true.
 
       Every thread of *coop* must call it on the same GIN context and resource sharing mode (separate ``ncclGin``
       handles to that context are fine), passing the same *coop*, *team*, windows, *srcOffset*, *bytes* and

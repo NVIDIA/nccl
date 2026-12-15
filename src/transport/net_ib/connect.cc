@@ -359,6 +359,40 @@ ncclResult_t ncclIbGetGidIndex(struct ibv_context* context, uint8_t portNum, str
   // for ROCE
   *gidIndex = ncclParamIbGidIndex();
   if (*gidIndex > NCCL_PARAM_VAL_AUTO) {
+    const char* deviceName = wrap_ibv_get_device_name(context->device);
+    if (*gidIndex >= gidTblLen) {
+      WARN("NET/IB: NCCL_IB_GID_INDEX=%d is out of range for %s:%d (gid_tbl_len=%d); set "
+           "NCCL_IB_GID_INDEX=-1 to auto-detect a valid GID",
+           *gidIndex, deviceName, portNum, gidTblLen);
+      return ncclInvalidUsage;
+    }
+    union ibv_gid gid;
+    NCCLCHECK(wrap_ibv_query_gid(context, portNum, *gidIndex, &gid));
+    if (!configuredGid(&gid)) {
+      char gidStr[INET6_ADDRSTRLEN] = "";
+      ibvGetGidStr(&gid, gidStr, sizeof(gidStr));
+      int firstValid = -1;
+      for (int i = 0; i < gidTblLen; i++) {
+        union ibv_gid candidate;
+        if (wrap_ibv_query_gid(context, portNum, i, &candidate) != ncclSuccess) continue;
+        if (validGid(&candidate)) {
+          firstValid = i;
+          break;
+        }
+      }
+      if (firstValid >= 0) {
+        WARN("NET/IB: NCCL_IB_GID_INDEX=%d on %s:%d resolves to unconfigured GID %s, possibly due to GID table "
+             "reordering after a reboot; first valid GID is at index %d. Set NCCL_IB_GID_INDEX=-1 to auto-detect a "
+             "valid GID",
+             *gidIndex, deviceName, portNum, gidStr, firstValid);
+      } else {
+        WARN("NET/IB: NCCL_IB_GID_INDEX=%d on %s:%d resolves to unconfigured GID %s, possibly due to GID table "
+             "reordering after a reboot; no valid GID found in the table. Set NCCL_IB_GID_INDEX=-1 to auto-detect a "
+             "valid GID",
+             *gidIndex, deviceName, portNum, gidStr);
+      }
+      return ncclInvalidUsage;
+    }
     return ncclSuccess;
   }
 

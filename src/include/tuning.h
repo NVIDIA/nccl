@@ -144,6 +144,7 @@ struct ncclTuningContext_t {
   // State of the tuning models
   // Forced function is set via env var
   int forced[NCCL_NUM_TUNING_FUNCTIONS];
+  int symKernelForced[NCCL_NUM_TUNING_FUNCTIONS];
   // Disabled tuning models are not execute and excluded from implemetation selection.
   int enabled[NCCL_TUNING_COUNT][NCCL_NUM_TUNING_FUNCTIONS];
   // Store of model contexts per communicator.

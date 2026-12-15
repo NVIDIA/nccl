@@ -128,6 +128,7 @@ fail:
 }
 
 NCCL_PARAM(Ll128C2c, "LL128_C2C", 1);
+NCCL_PARAM(SymKernelForceEnable, "SYM_KERNEL_FORCE_ENABLE", 0);
 
 static int isLL128Enabled(int minCompCap, int maxCompCap, int interType, int intraType, int nRanks, int func, int algo,
                           int minDriverVersion) {
@@ -455,6 +456,7 @@ ncclResult_t ncclTuningCostModelInit(struct ncclComm* comm) {
   // GenK kernels count as algorithms here, not as symmetric kernels: see below.
   for (int f = 0; f < NCCL_NUM_TUNING_FUNCTIONS; f++) {
     int algoNamed = f < NCCL_NUM_FUNCTIONS ? algoForced[f] : 0;
+    comm->tuningContext.symKernelForced[f] = symKernelForced[f] && ncclParamSymKernelForceEnable();
     if (algoNamed && !symKernelForced[f]) {
       std::fill_n(symKernelIdEnable + f * ncclSymkKernelId_Count, ncclSymkKernelId_Count, 0);
     }

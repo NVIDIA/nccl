@@ -488,6 +488,18 @@ exit:
 */
 ncclResult_t ncclTuningCompute(struct ncclTuningInput_t* const input, struct ncclTuningResult_t* const result) {
   int tuningFunc = ncclTuningFuncIndex(input->func);
+  if (tuningFunc >= 0 && input->comm->tuningContext.symKernelForced[tuningFunc]) {
+    struct ncclTuningInput_t forced = *input;
+    // Keep only eligible symmetric kernels, even under ZERO or a conflicting NCCL_ALGO.
+    // GenK shares the symmetric mask but follows NCCL_ALGO and NCCL_PROTO.
+    forced.tuningMask &=
+      NCCL_TUNING_MASK_SYM_KERNELS & ~(ncclTuningMask(ncclGenkKernelMask()) << NCCL_TUNING_SYM_KERNEL_ID_OFFSET);
+    forced.algSelection = 0;
+    forced.forceAlgSelection = 0;
+    ncclResult_t ret = tuningComputeForMask(&forced, result);
+    input->tunerOobAllowed = forced.tunerOobAllowed;
+    return ret;
+  }
   bool envForced = tuningFunc >= 0 && input->comm->tuningContext.forced[tuningFunc];
   ncclTuningMask selection = envForced ? 0 : input->algSelection;
   if (selection == 0) return tuningComputeForMask(input, result);

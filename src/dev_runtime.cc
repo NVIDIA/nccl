@@ -907,17 +907,28 @@ static ncclResult_t symMemoryObtain(struct ncclComm* comm, CUmemGenericAllocatio
 
   NCCLCHECKGOTO(ncclCalloc(&mem->lsaNumSegments, devr->lsaDomainSize), ret, fail_mem);
   mem->lsaMinSize = size;
-  mem->lsaMaxSize = size;
+  mem->cftMinSize = size;
+  mem->maxSize = size;
   for (int r = 0; r < devr->lsaDomainSize; r++) {
     int rank = devr->lsaDomainRankList[r];
     mem->lsaNumSegments[r] = globalSegmentInfo[rank].numSegments;
     mem->lsaMinSize = std::min(mem->lsaMinSize, globalSegmentInfo[rank].totalSize);
-    mem->lsaMaxSize = std::max(mem->lsaMaxSize, globalSegmentInfo[rank].totalSize);
+    mem->maxSize = std::max(mem->maxSize, globalSegmentInfo[rank].totalSize);
+  }
+  // bigOffset must agree across the LSA domain (flat VA) and the CFT UC team (LE offsets).
+  // The CFT UC team contains the LSA team, so this max is identical on every rank that shares either.
+  // All windows share bigSpace, so reserve for the CFT team even when this window is not registered for CFT.
+  if (comm->gpuCftSupport > 0) {
+    ncclTeam_t ucTeam = ncclTeamCft(comm);
+    bool cftWindow = ncclDevrWinRegEnabled(mem->winFlags, ncclDevrRegisterCft);
+    for (int r = 0; r < ucTeam.nRanks; r++) {
+      size_t peerSize = globalSegmentInfo[ncclTeamRankToWorld(comm, ucTeam, r)].totalSize;
+      mem->maxSize = std::max(mem->maxSize, peerSize);
+      if (cftWindow) mem->cftMinSize = std::min(mem->cftMinSize, peerSize);
+    }
   }
 
-  // Use the max size across P2P-domain ranks so every mapped rank allocates the
-  // same extent at this offset, including for asymmetric windows.
-  NCCLCHECKGOTO(ncclSpaceAlloc(&devr->bigSpace, devr->bigSize, mem->lsaMaxSize, devr->granularity, &bigOffset), ret,
+  NCCLCHECKGOTO(ncclSpaceAlloc(&devr->bigSpace, devr->bigSize, mem->maxSize, devr->granularity, &bigOffset), ret,
                 fail_mem);
   mem->bigOffset = bigOffset;
 
@@ -1026,7 +1037,7 @@ fail_mem_space_teams:
   }
 fail_mem_space:
   symMemoryUnmapLsa(mem);
-  ncclSpaceFree(&devr->bigSpace, bigOffset, mem->lsaMaxSize);
+  ncclSpaceFree(&devr->bigSpace, bigOffset, mem->maxSize);
 fail_mem:
   if (mem != nullptr) {
     free(mem->lsaMappings);
@@ -1120,7 +1131,7 @@ static void symMemoryDropRef(struct ncclComm* comm, struct ncclDevrMemory* mem) 
     ncclResult_t unmapResult = symMemoryUnmapLsa(mem);
     if (unmapResult != ncclSuccess) WARN("Failed to unmap LSA memory during deregistration");
 
-    ncclSpaceFree(&devr->bigSpace, mem->bigOffset, mem->lsaMaxSize);
+    ncclSpaceFree(&devr->bigSpace, mem->bigOffset, mem->maxSize);
     for (int segment = 0; segment < mem->numSegments; segment++) {
       if (mem->memHandles[segment]) CUCHECKIGNORE(cuMemRelease(mem->memHandles[segment]));
     }

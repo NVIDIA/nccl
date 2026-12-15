@@ -146,7 +146,7 @@ ncclResult_t symBindTeamLe(struct ncclComm* comm, struct ncclDevrMemory* mem, nc
   if (ncclDevrWinRegEnabled(mem->winFlags, ncclDevrRegisterCft) && le != NCCL_LE_ID_INVALID &&
       !mem->globalHasSysmemSegment) {
 #if CUDA_VERSION >= 13030
-    CUCHECK(cuLogicalEndpointBindAddr(le, (CUdevice)comm->cudaDev, mem->bigOffset, mem->primaryAddr, mem->lsaMinSize,
+    CUCHECK(cuLogicalEndpointBindAddr(le, (CUdevice)comm->cudaDev, mem->bigOffset, mem->primaryAddr, mem->cftMinSize,
                                       0));
 #endif
   }
@@ -157,7 +157,7 @@ ncclResult_t symUnbindTeamLe(struct ncclComm* comm, struct ncclDevrMemory* mem, 
   if (ncclDevrWinRegEnabled(mem->winFlags, ncclDevrRegisterCft) && le != NCCL_LE_ID_INVALID &&
       !mem->globalHasSysmemSegment) {
 #if CUDA_VERSION >= 13030
-    CUCHECKIGNORE(cuLogicalEndpointUnbind(le, (CUdevice)comm->cudaDev, mem->bigOffset, mem->lsaMinSize));
+    CUCHECKIGNORE(cuLogicalEndpointUnbind(le, (CUdevice)comm->cudaDev, mem->bigOffset, mem->cftMinSize));
 #endif
   }
   return ncclSuccess;

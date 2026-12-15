@@ -87,8 +87,10 @@ struct ncclDevrMemory {
   bool globalHasSysmemSegment; // true if any communicator rank has a sysmem segment
   // LSA-domain aggregates, derived from a global allgather.
   int* lsaNumSegments; // numSegments for each LSA-domain rank, length lsaDomainSize
-  size_t lsaMinSize;   // min size across LSA-domain ranks, used for team bindings
-  size_t lsaMaxSize;   // max size across LSA-domain ranks, used for ncclSpaceAlloc/Free
+  size_t lsaMinSize;
+
+  size_t cftMinSize;
+  size_t maxSize;
   // GIN registration state.
   int numGinSegments;                              // 1 unless GIN needs multiple per-segment windows
   struct ncclDevrGinSegmentInfo* ginSegmentInfos;  // per-GIN-segment info

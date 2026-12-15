@@ -485,7 +485,7 @@ NCCL_DEVICE_INLINE static ncclResult_t flushImplModeCore(ncclGinCtx ctx, Coop co
         doca_gpu_dev_verbs_atomic_read<uint64_t, resource_sharing_mode>(&companionQps[peer].sq_rsvd_index), abortFlag,
         steps, startCycle, timeoutCycles, aborted);
     }
-    if (res == ncclTimeout) return ncclTimeout;
+    if (res != ncclSuccess) return res;
     if (HasTimeout && aborted) break;
   }
   cuda::atomic_thread_fence(ord, cuda::thread_scope_system);

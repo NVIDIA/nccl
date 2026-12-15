@@ -177,6 +177,50 @@ NCCL_DEVICE_INLINE ncclFlowConfig<GinBackendMask> ncclGenkTreeConfig(ncclGenkDev
 }
 #endif
 
+static_assert(ncclSymkMaxBlocks <= 64, "nccl::utility::idivRcp64_upto64 requires nBlocks <= 64");
+static_assert(ncclGenkRingSimpleChannelSize < (1ULL << 26), "64 * maxChunkElts must fit in uint32_t");
+
+// ceil(x / y) with yrcp = idivRcp64(y). Unlike idivFast64, it keeps a 64-bit quotient.
+NCCL_DEVICE_INLINE uint64_t ncclGenkDivUpFast64(uint64_t x, uint64_t y, uint64_t yrcp) {
+  uint64_t q, r;
+  nccl::utility::idivmodFast64(&q, &r, x, y, yrcp);
+  return q + (r != 0);
+}
+
+// ceil(x / y) for 1 <= y <= 64 without dividing. A power-of-two y takes a shift and no reciprocal table load.
+NCCL_DEVICE_INLINE uint64_t ncclGenkDivUpUpto64(uint64_t x, int y) {
+  if ((y & (y - 1)) == 0) return (x + (uint64_t)(y - 1)) >> (31 - __clz(y));
+  if (x <= 0xffffffffULL) {
+    uint32_t q, r;
+    nccl::utility::idivmodFast32(&q, &r, (uint32_t)x, (uint32_t)y, nccl::utility::idivRcp32_upto64(y));
+    return (uint64_t)q + (r != 0);
+  }
+  return ncclGenkDivUpFast64(x, (uint64_t)y, nccl::utility::idivRcp64_upto64(y));
+}
+
+// ceil(shareElts / nRounds) without dividing, for nRounds = ceil(shareElts / maxChunkElts) >= 2. Up to 64 rounds,
+// shareElts <= 64 * maxChunkElts fits in 32 bits (see the static_asserts above); beyond, search for the quotient.
+NCCL_DEVICE_INLINE size_t ncclGenkDivUpRounds(size_t shareElts, size_t nRounds, size_t maxChunkElts) {
+  if (nRounds <= 64) {
+    uint32_t const r = (uint32_t)nRounds;
+    uint32_t const p = (uint32_t)shareElts;
+    if ((r & (r - 1)) == 0) return (size_t)((p + (r - 1)) >> (31 - __clz((int)r)));
+    uint32_t q, rem;
+    nccl::utility::idivmodFast32(&q, &rem, p, r, nccl::utility::idivRcp32_upto64((int)r));
+    return (size_t)(q + (rem != 0));
+  }
+  // (nRounds - 1) * maxChunkElts < shareElts <= nRounds * maxChunkElts and nRounds > 64 bound the quotient to
+  // [maxChunkElts - (maxChunkElts >> 6), maxChunkElts].
+  size_t lo = maxChunkElts - (maxChunkElts >> 6);
+  size_t hi = maxChunkElts;
+  while (lo < hi) {
+    size_t mid = lo + ((hi - lo) >> 1);
+    if (mid * nRounds >= shareElts) hi = mid;
+    else lo = mid + 1;
+  }
+  return lo;
+}
+
 // channelId % nRingChannels, without dividing unless the channel wraps.
 NCCL_DEVICE_INLINE int ncclGenkRingIndex(int channelId, int nRingChannels) {
   return channelId < nRingChannels ? channelId : channelId % nRingChannels;

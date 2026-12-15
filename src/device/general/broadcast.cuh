@@ -45,21 +45,18 @@ __device__ __forceinline__ void ncclGenkRun_Broadcast_Ring_Body(ncclGenkDevWorkA
     ncclFlowNullPtrFn<uint8_t> nullPtr;
     bool const direct = ProtocolTraits::SupportsDirect && output.window != nullptr;
     bool const sendLsa = nRanks > 1 && ncclDevCommCanGetPeerPointer(comm, ring.next);
-    bool const commIsLsa = (comm.ginContextCount == 0 || comm.lsaSize == comm.nRanks);
     // Size the chunks evenly over all rounds instead of leaving a thin last round.
     size_t chunkElts;
     if (nBlocks == 1) {
       chunkElts = alignUp(nElts, 16);
-    } else if (!commIsLsa) {
-      chunkElts = alignUp(divUp(nElts, (size_t)nBlocks), 16);
     } else {
-      size_t const maxRoundElts = (size_t)nBlocks * maxChunkElts;
-      if (nElts <= maxRoundElts) {
-        chunkElts = alignUp(divUp(nElts, (size_t)nBlocks), 16);
-      } else {
-        size_t const nRounds = divUp(nElts, maxRoundElts);
-        chunkElts = alignUp(divUp(nElts, (size_t)nBlocks * nRounds), 16);
+      size_t const shareElts = ncclGenkDivUpUpto64(nElts, nBlocks);
+      size_t rawChunkElts = shareElts;
+      if (shareElts > (size_t)maxChunkElts && (comm.ginContextCount == 0 || comm.lsaSize == comm.nRanks)) {
+        size_t const nRounds = divUp(shareElts, (size_t)maxChunkElts);
+        rawChunkElts = ncclGenkDivUpRounds(shareElts, nRounds, (size_t)maxChunkElts);
       }
+      chunkElts = alignUp(rawChunkElts, 16);
     }
     if (chunkElts < minChunkElts) chunkElts = minChunkElts;
     if (chunkElts > maxChunkElts) chunkElts = maxChunkElts;

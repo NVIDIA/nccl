@@ -91,7 +91,8 @@ NCCL_DEVICE_INLINE unsigned computeAlignmentForPackSize(Coop coop, SrcLambda src
 
 // Helper to try alignment for a specific pack size with lambdas
 // Matches all_reduce.cuh: checks both individual alignment and relative alignment
-template <typename T, int PackBytes, typename Coop, typename SrcLambda, typename DstLambda, typename IntCount>
+template <typename T, int PackBytes, bool RequireDstAlign = true, typename Coop, typename SrcLambda,
+          typename DstLambda, typename IntCount>
 NCCL_DEVICE_INLINE bool tryLambdaAlignmentForPackSize(Coop coop, SrcLambda srcLambda, int nSrc, DstLambda dstLambda,
                                                       int nDst, IntCount count, IntCount& alignOffset,
                                                       int& maxPackBytes) {
@@ -102,14 +103,14 @@ NCCL_DEVICE_INLINE bool tryLambdaAlignmentForPackSize(Coop coop, SrcLambda srcLa
   }
 
   // Compute individual alignment for this pack size
-  unsigned commonAlign = computeAlignmentForPackSize<T, PackBytes>(coop, srcLambda, nSrc, dstLambda, nDst);
+  unsigned commonAlign = RequireDstAlign
+    ? computeAlignmentForPackSize<T, PackBytes>(coop, srcLambda, nSrc, dstLambda, nDst)
+    : computeAlignmentForPackSize<T, PackBytes>(coop, srcLambda, nSrc, dstLambda, 0);
 
-  // Check relative alignment (matching all_reduce.cuh: (input.offset - output.offset) % PackBytes == 0)
-  // After processing prefix, both pointers advance by the same amount, so relative offset doesn't change
-  // We need to ensure the relative offset is divisible by PackBytes for all src/dst pairs.
-  if (nSrc > 0 && nDst > 0) {
+  // Check relative alignment across sources (and destinations when RequireDstAlign is true).
+  if (nSrc > 0 && (nSrc > 1 || (RequireDstAlign && nDst > 0))) {
     uintptr_t refOffset = reinterpret_cast<uintptr_t>(srcLambda(0));
-    const int nOthers = (nSrc - 1) + nDst;
+    const int nOthers = (nSrc - 1) + (RequireDstAlign ? nDst : 0);
     auto ptrLambda = [&](int i) -> void* { return (i < nSrc - 1) ? srcLambda(i + 1) : dstLambda(i - (nSrc - 1)); };
 #if __CUDA_ARCH__ >= 800
     auto lanes = ncclCoopCoalesced(coop);
@@ -160,7 +161,8 @@ struct AlignmentResult {
 
 // Compute alignment offset with fallback to smaller pack sizes
 // Tries 16, 4 bytes and returns both the offset and the max pack size that works
-template <typename T, typename Coop, typename SrcLambda, typename DstLambda, typename IntCount>
+template <typename T, bool RequireDstAlign = true, typename Coop, typename SrcLambda, typename DstLambda,
+          typename IntCount>
 NCCL_DEVICE_INLINE AlignmentResult<IntCount> computeLambdaAlignmentOffsetWithFallback(
   Coop coop, SrcLambda srcLambda, int nSrc, DstLambda dstLambda, int nDst, IntCount count) {
   AlignmentResult<IntCount> result;
@@ -168,12 +170,12 @@ NCCL_DEVICE_INLINE AlignmentResult<IntCount> computeLambdaAlignmentOffsetWithFal
   result.maxPackBytes = static_cast<int>(sizeof(T));  // Default to scalar if nothing works
 
   // Try each pack size from largest to smallest using explicit template instantiations
-  if (tryLambdaAlignmentForPackSize<T, 16>(coop, srcLambda, nSrc, dstLambda, nDst, count, result.alignOffset,
-                                           result.maxPackBytes)) {
+  if (tryLambdaAlignmentForPackSize<T, 16, RequireDstAlign>(coop, srcLambda, nSrc, dstLambda, nDst, count,
+                                                            result.alignOffset, result.maxPackBytes)) {
     return result;
   }
-  if (tryLambdaAlignmentForPackSize<T, 4>(coop, srcLambda, nSrc, dstLambda, nDst, count, result.alignOffset,
-                                          result.maxPackBytes)) {
+  if (tryLambdaAlignmentForPackSize<T, 4, RequireDstAlign>(coop, srcLambda, nSrc, dstLambda, nDst, count,
+                                                           result.alignOffset, result.maxPackBytes)) {
     return result;
   }
 
@@ -185,34 +187,28 @@ NCCL_DEVICE_INLINE AlignmentResult<IntCount> computeLambdaAlignmentOffsetWithFal
 
 // Helper to compute alignment for a specific pack size (template parameter)
 // Matches all_reduce.cuh: checks both individual alignment and relative alignment
-template <typename T, int PackBytes, typename IntCount>
+template <typename T, int PackBytes, bool RequireDstAlign = true, typename IntCount>
 NCCL_DEVICE_INLINE bool tryPointerPairAlignmentForPackSize(void* srcPtr, void* dstPtr, IntCount& alignOffset,
                                                            int& maxPackBytes) {
   using Pack = EltPackForBytes<T, PackBytes>;
 
   // Check individual alignments
   unsigned srcAlign = getAlignment(srcPtr, sizeof(Pack));
-  unsigned dstAlign = getAlignment(dstPtr, sizeof(Pack));
-  unsigned commonAlign = 1 + min(srcAlign - 1, dstAlign - 1);
+  unsigned totalAlignBytes = srcAlign;
+  if NCCL_IF_CONSTEXPR (RequireDstAlign) {
+    unsigned dstAlign = getAlignment(dstPtr, sizeof(Pack));
+    totalAlignBytes = 1 + min(srcAlign - 1, dstAlign - 1);
 
-  // Check relative alignment (matching all_reduce.cuh: (input.offset - output.offset) % PackBytes == 0)
-  // After processing prefix, both pointers advance by the same amount, so relative offset doesn't change
-  // We need to ensure the relative offset is divisible by PackBytes
-  uintptr_t srcOffset = reinterpret_cast<uintptr_t>(srcPtr);
-  uintptr_t dstOffset = reinterpret_cast<uintptr_t>(dstPtr);
-  intptr_t relOffset = static_cast<intptr_t>(srcOffset) - static_cast<intptr_t>(dstOffset);
-
-  // Check if relative alignment is achievable (relative offset must be divisible by PackBytes after prefix)
-  // Since prefix advances both pointers equally, relative offset stays the same.
-  // Use uintptr_t to avoid overflow when taking absolute value of large pointer differences.
-  uintptr_t relOffsetAbs = (relOffset < 0) ? static_cast<uintptr_t>(-relOffset) : static_cast<uintptr_t>(relOffset);
-  if (relOffsetAbs % PackBytes != 0) {
-    // Relative alignment not achievable with this pack size - would need different prefix for src vs dst
-    return false;
+    // Check relative alignment (matching all_reduce.cuh: (input.offset - output.offset) % PackBytes == 0)
+    // After processing prefix, both pointers advance by the same amount, so relative offset doesn't change.
+    uintptr_t srcOffset = reinterpret_cast<uintptr_t>(srcPtr);
+    uintptr_t dstOffset = reinterpret_cast<uintptr_t>(dstPtr);
+    intptr_t relOffset = static_cast<intptr_t>(srcOffset) - static_cast<intptr_t>(dstOffset);
+    uintptr_t relOffsetAbs = (relOffset < 0) ? static_cast<uintptr_t>(-relOffset) : static_cast<uintptr_t>(relOffset);
+    if (relOffsetAbs % PackBytes != 0) {
+      return false;
+    }
   }
-
-  // Relative alignment is OK - use individual alignment
-  unsigned totalAlignBytes = commonAlign;
 
   // Check if alignment is valid (must be divisible by element size)
   if (totalAlignBytes % static_cast<unsigned int>(sizeof(T)) == 0) {
@@ -225,17 +221,17 @@ NCCL_DEVICE_INLINE bool tryPointerPairAlignmentForPackSize(void* srcPtr, void* d
 
 // Compute alignment for two pointers with fallback to smaller pack sizes
 // Tries 16, 4 bytes and returns both the offset and the max pack size that works
-template <typename T, typename IntCount>
+template <typename T, bool RequireDstAlign = true, typename IntCount>
 NCCL_DEVICE_INLINE void computePointerPairAlignmentWithFallback(void* srcPtr, void* dstPtr, IntCount count,
                                                                 IntCount& alignOffset, int& maxPackBytes) {
   alignOffset = 0;
   maxPackBytes = static_cast<int>(sizeof(T));  // Default to scalar if nothing works
 
   // Try each pack size from largest to smallest using explicit template instantiations
-  if (tryPointerPairAlignmentForPackSize<T, 16>(srcPtr, dstPtr, alignOffset, maxPackBytes)) {
+  if (tryPointerPairAlignmentForPackSize<T, 16, RequireDstAlign>(srcPtr, dstPtr, alignOffset, maxPackBytes)) {
     return;
   }
-  if (tryPointerPairAlignmentForPackSize<T, 4>(srcPtr, dstPtr, alignOffset, maxPackBytes)) {
+  if (tryPointerPairAlignmentForPackSize<T, 4, RequireDstAlign>(srcPtr, dstPtr, alignOffset, maxPackBytes)) {
     return;
   }
 

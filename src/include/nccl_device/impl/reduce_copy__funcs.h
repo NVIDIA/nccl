@@ -43,7 +43,7 @@ NCCL_DEVICE_INLINE void ncclLsaReduceLsaCopy(Coop coop, SrcLambda srcLambda, int
                                              RedOp const& redOp, IntCount count) {
   // Compute alignment for opaque lambdas with fallback to smaller pack sizes
   auto alignment =
-    nccl::utility::computeLambdaAlignmentOffsetWithFallback<T>(coop, srcLambda, nSrc, dstLambda, nDst, count);
+    nccl::utility::computeLambdaAlignmentOffsetWithFallback<T, false>(coop, srcLambda, nSrc, dstLambda, nDst, count);
 
   nccl::utility::reduceCopy<T, RedOp, Coop, false, false, SrcLambda, DstLambda, IntCount, UNROLL>(
     coop, srcLambda, nSrc, dstLambda, nDst, redOp, count, alignment.alignOffset, alignment.maxPackBytes);
@@ -84,7 +84,7 @@ NCCL_DEVICE_INLINE void ncclMultimemReduceSumLsaCopy(Coop coop, SrcLambda srcLam
                                                      int nDst, IntCount count) {
   // Compute alignment for opaque lambdas with fallback to smaller pack sizes
   auto alignment =
-    nccl::utility::computeLambdaAlignmentOffsetWithFallback<T>(coop, srcLambda, nSrc, dstLambda, nDst, count);
+    nccl::utility::computeLambdaAlignmentOffsetWithFallback<T, false>(coop, srcLambda, nSrc, dstLambda, nDst, count);
 
   // Multimem source only supports Sum
   nccl::utility::reduceCopy<T, nccl::utility::OpSum<T>, Coop, true, false, SrcLambda, DstLambda, IntCount, UNROLL>(
@@ -131,7 +131,7 @@ NCCL_DEVICE_INLINE void ncclLsaReduceSum(Coop coop, ncclSymPtr<T> src, T* dstPtr
   IntCount alignOffset = 0;
   int maxPackBytes = 16;
   if (count > 0 && team.nRanks > 0) {
-    nccl::utility::computePointerPairAlignmentWithFallback<T>(srcLambda(0), dstLambda(0), count, alignOffset,
+    nccl::utility::computePointerPairAlignmentWithFallback<T, false>(srcLambda(0), dstLambda(0), count, alignOffset,
                                                               maxPackBytes);
   }
 
@@ -262,7 +262,7 @@ NCCL_DEVICE_INLINE void ncclLsaCopy(Coop coop, T* srcPtr, ncclSymPtr<T> dst, Int
   IntCount alignOffset = 0;
   int maxPackBytes = 16;
   if (count > 0 && team.nRanks > 0) {
-    nccl::utility::computePointerPairAlignmentWithFallback<T>(srcLambda(0), dstLambda(0), count, alignOffset,
+    nccl::utility::computePointerPairAlignmentWithFallback<T, false>(srcLambda(0), dstLambda(0), count, alignOffset,
                                                               maxPackBytes);
   }
 
@@ -461,7 +461,7 @@ NCCL_DEVICE_INLINE void ncclLocalCopy(Coop coop, T* srcPtr, int nDst, T* basePtr
   constexpr int nSrc = 1;
   // Compute alignment across src and all strided destinations
   auto alignment =
-    nccl::utility::computeLambdaAlignmentOffsetWithFallback<T>(coop, srcLambda, nSrc, dstLambda, nDst, count);
+    nccl::utility::computeLambdaAlignmentOffsetWithFallback<T, false>(coop, srcLambda, nSrc, dstLambda, nDst, count);
   nccl::utility::reduceCopy<T, nccl::utility::OpSum<T>, Coop, false, false, decltype(srcLambda), decltype(dstLambda),
                             IntCount, UNROLL>(coop, srcLambda, nSrc, dstLambda, nDst, nccl::utility::OpSum<T>{}, count,
                                               alignment.alignOffset, alignment.maxPackBytes);
@@ -483,7 +483,7 @@ NCCL_DEVICE_INLINE void ncclLsaReduceSumCopy(Coop coop, ncclSymPtr<T> src, ncclS
   IntCount alignOffset = 0;
   int maxPackBytes = 16;
   if (count > 0 && team.nRanks > 0) {
-    nccl::utility::computePointerPairAlignmentWithFallback<T>(srcLambda(0), dstLambda(0), count, alignOffset,
+    nccl::utility::computePointerPairAlignmentWithFallback<T, false>(srcLambda(0), dstLambda(0), count, alignOffset,
                                                               maxPackBytes);
   }
 
@@ -535,7 +535,7 @@ NCCL_DEVICE_INLINE void ncclLsaReduceSumCopy(Coop coop, ncclSymPtr<T> src, ncclT
   if (count > 0 && srcTeam.nRanks > 0 && dstTeam.nRanks > 0) {
     void* srcPtr = srcLambda(0);
     void* dstPtr = dstLambda(0);
-    nccl::utility::computePointerPairAlignmentWithFallback<T>(srcPtr, dstPtr, count, alignOffset, maxPackBytes);
+    nccl::utility::computePointerPairAlignmentWithFallback<T, false>(srcPtr, dstPtr, count, alignOffset, maxPackBytes);
   }
 
   nccl::utility::reduceCopy<T, nccl::utility::OpSum<T>, Coop, false, false, decltype(srcLambda), decltype(dstLambda),
@@ -642,7 +642,7 @@ NCCL_DEVICE_INLINE void ncclMultimemReduceSumLsaCopy(Coop coop, ncclSymPtr<T> sr
   if (count > 0 && dstTeam.nRanks > 0) {
     void* srcPtr = srcLambda(0);
     void* dstPtr = dstLambda(0);
-    nccl::utility::computePointerPairAlignmentWithFallback<T>(srcPtr, dstPtr, count, alignOffset, maxPackBytes);
+    nccl::utility::computePointerPairAlignmentWithFallback<T, false>(srcPtr, dstPtr, count, alignOffset, maxPackBytes);
   }
 
   constexpr int nSrc = 1;
@@ -665,7 +665,7 @@ NCCL_DEVICE_INLINE void ncclMultimemReduceSumLsaCopy(Coop coop, T* mcSrcPtr, ncc
   if (count > 0 && dstTeam.nRanks > 0) {
     void* srcPtr = srcLambda(0);
     void* dstPtr = dstLambda(0);
-    nccl::utility::computePointerPairAlignmentWithFallback<T>(srcPtr, dstPtr, count, alignOffset, maxPackBytes);
+    nccl::utility::computePointerPairAlignmentWithFallback<T, false>(srcPtr, dstPtr, count, alignOffset, maxPackBytes);
   }
 
   constexpr int nSrc = 1;

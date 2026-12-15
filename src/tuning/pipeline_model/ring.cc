@@ -126,7 +126,10 @@ static inline ncclResult_t ncclTuningPipelineRingComputePipeline(struct ncclTuni
   if (inputs->func == ncclFuncAllReduce && comm->nRanks > 2 && pipeline->nSlices > 0)
     pipeline->nSlices -= 1; // ghost slice accounting
 
-  if (tuning->proto == NCCL_PROTO_SIMPLE) pipeline->maxMode = true;
+  // maxMode assumes per-rank shards move as independent pipelines; Broadcast/Reduce are a single true pipeline.
+  if (tuning->proto == NCCL_PROTO_SIMPLE &&
+      (inputs->func == ncclFuncAllReduce || inputs->func == ncclFuncAllGather || inputs->func == ncclFuncReduceScatter))
+    pipeline->maxMode = true;
 
   return ncclSuccess;
 }

@@ -29,13 +29,16 @@ static float getMaxBw(struct ncclTopoSystem* system, struct ncclTopoNode* dev, i
   return maxBw;
 }
 static float getTotalBw(struct ncclTopoSystem* system, struct ncclTopoNode* dev) {
-  float nvlinkBw = 0.0, pciBw = 0.0;
+  float nvlinkBw = 0.0, pciBw = 0.0, c2cBw = 0.0;
   for (int l = 0; l < dev->nlinks; l++) {
     struct ncclTopoLink* link = dev->links + l;
     if (link->type == LINK_NVL) nvlinkBw += link->bw;
     if (link->type == LINK_PCI) pciBw = link->bw;
+    if (link->type == LINK_C2C) c2cBw += link->bw;
   }
-  return std::max(pciBw, nvlinkBw);
+  if (nvlinkBw > 0) return nvlinkBw;
+  if (c2cBw > 0) return c2cBw;
+  return pciBw;
 }
 ncclResult_t ncclTopoSearchInit(struct ncclTopoSystem* system) {
   system->maxBw = 0.0;

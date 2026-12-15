@@ -190,8 +190,11 @@ ncclResult_t ncclDevrWindowRegisterInGroup(struct ncclComm* comm, void* ptr, siz
 
 ncclResult_t ncclDevrCommCreateInternal(struct ncclComm* comm, struct ncclDevCommRequirements* reqs,
                                         struct ncclDevComm* outDevComm, bool isInternal, uint32_t deviceCodeVersion);
+// Queues the creation for the group launch of the caller's enqueue path: the new one when
+// enqueueRearch is true, the legacy one otherwise.
 ncclResult_t ncclDevrCommCreateAsync(struct ncclComm* comm, struct ncclDevCommRequirements const* reqs,
-                                     struct ncclDevComm* outDevComm, bool isInternal, uint32_t deviceCodeVersion);
+                                     struct ncclDevComm* outDevComm, bool isInternal, uint32_t deviceCodeVersion,
+                                     bool enqueueRearch);
 void freeDevCommRequirements(struct ncclDevCommRequirements* reqs);
 
 bool ncclDevrWindowIsMultiSegment(struct ncclDevrWindow* win);

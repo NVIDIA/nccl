@@ -236,9 +236,10 @@ static ncclResult_t ncclGenkInitDevComm(struct ncclComm* comm, bool enableGin, b
 
   ncclResult_t ret = ncclSuccess;
   if (needGenkDevComm) {
-    // Schedule asynchronous creation of the genk devComm.
+    // Schedule asynchronous creation of the genk devComm. Only the legacy group launch defers it,
+    // also for a communicator on the new enqueue path.
     NCCLCHECKGOTO(ncclDevrCommCreateAsync(comm, &reqs, &genk->devComm, /*isInternal=*/true,
-                                          /*deviceCodeVersion=*/NCCL_VERSION_CODE),
+                                          /*deviceCodeVersion=*/NCCL_VERSION_CODE, /*enqueueRearch=*/false),
                   ret, exit);
     *needGenkDevComm = true;
   } else {

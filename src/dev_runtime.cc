@@ -2399,7 +2399,8 @@ ncclResult_t ncclCommQueryProperties(ncclComm_t comm, ncclCommProperties_t* prop
 }
 
 ncclResult_t ncclDevrCommCreateAsync(ncclComm_t comm, struct ncclDevCommRequirements const* reqs,
-                                     struct ncclDevComm* outDevComm, bool isInternal, uint32_t deviceCodeVersion) {
+                                     struct ncclDevComm* outDevComm, bool isInternal, uint32_t deviceCodeVersion,
+                                     bool enqueueRearch) {
   ncclResult_t ret = ncclSuccess;
   struct ncclDevrCommCreateTask* task = nullptr;
   struct ncclDevrCommCreateAsyncJob* createJob = nullptr;
@@ -2408,7 +2409,7 @@ ncclResult_t ncclDevrCommCreateAsync(ncclComm_t comm, struct ncclDevCommRequirem
   struct ncclDevCommCompat* reqsCompat = nullptr;
   NCCLCHECKGOTO(getNcclVersionCompat(reqs->version, &reqsCompat), ret, fail);
 
-  if (ncclCommEnqueueRearch(comm)) {
+  if (enqueueRearch) {
     NEW_NOTHROW_GOTO(createJob, ncclDevrCommCreateAsyncJob, ret, fail);
     createJob->comm = comm;
     createJob->outDevComm = outDevComm;
@@ -2508,7 +2509,9 @@ ncclResult_t ncclDevCommCreate(ncclComm_t comm, struct ncclDevCommRequirements c
 
   NCCLCHECKGOTO(ncclDevrInitOnce(comm), ret, fail);
 
-  NCCLCHECKGOTO(ncclDevrCommCreateAsync(comm, reqs, outDevComm, /*isInternal=*/false, deviceCodeVersion), ret, fail);
+  NCCLCHECKGOTO(ncclDevrCommCreateAsync(comm, reqs, outDevComm, /*isInternal=*/false, deviceCodeVersion,
+                                        ncclCommEnqueueRearch(comm)),
+                ret, fail);
 
   if (!ncclParamEnqueueRearchEnable()) {
     ncclGroupCommJoin(comm, ncclGroupTaskTypeSymRegister);

@@ -4149,16 +4149,15 @@ ncclResult_t ncclCommGetAsyncError(ncclComm_t comm, ncclResult_t* asyncError) {
   /* Check gin status */
   if (*asyncError == ncclSuccess && comm->ginState.connected) {
     struct ncclGinState* ginState = &comm->ginState;
-    // Gin progress thread status
-    if (ginState->proxyThreadsCreated) {
-      *asyncError = COMPILER_ATOMIC_LOAD(&comm->ginState.asyncResult, std::memory_order_acquire);
-    }
+    // Gin progress thread or persisted GIN error status
+    *asyncError = COMPILER_ATOMIC_LOAD(&ginState->asyncResult, std::memory_order_acquire);
     // Gin side errors, also works when we have no GIN progress thread.
     if (*asyncError == ncclSuccess) {
       bool ginError;
       NCCLCHECK(ncclGinQueryLastError(&comm->ginState, &ginError));
       if (ginError) {
         WARN("GIN Error detected");
+        COMPILER_ATOMIC_STORE(&ginState->asyncResult, ncclRemoteError, std::memory_order_release);
         *asyncError = ncclRemoteError;
       }
     }

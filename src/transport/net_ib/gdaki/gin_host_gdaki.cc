@@ -66,7 +66,7 @@ NCCL_PARAM(GinGdakiMaxDestRdAtomic, "GIN_GDAKI_MAX_DEST_RD_ATOMIC", -2);
 NCCL_PARAM(GinGdakiMaxQpRdAtomic, "GIN_GDAKI_MAX_QP_RD_ATOMIC", -2);
 NCCL_PARAM(GinGdakiLAGAwareDisable, "GIN_GDAKI_LAG_AWARE_DISABLE", 0);
 NCCL_PARAM(GinGdakiCqType, "GIN_GDAKI_CQ_TYPE", 0);
-NCCL_PARAM(GinErrorQuerySec, "GIN_ERROR_QUERY_SEC", 10);
+NCCL_PARAM(GinErrorQuerySec, "GIN_ERROR_QUERY_SEC", -1);
 // Q counter set of the GIN QPs (diagnostic-only):
 // 2 (default): the set the kernel gives this port's verbs QPs, so GIN traffic and errors show up in
 // /sys/class/infiniband/<dev>/ports/<port>/hw_counters like verbs traffic. The set is shared with those QPs.
@@ -400,6 +400,7 @@ struct gdaki_context {
     CUmemGenericAllocationHandle mhandle;
   } sink_buffer;
   uint64_t last_error_query_time;
+  bool hasError;
 
   uint64_t* last_issued_get;
   uint64_t* last_visible_get;
@@ -1920,9 +1921,17 @@ ncclResult_t ncclGinGdakiQueryLastError(void* ginCtx, bool* hasError) {
   struct gdaki_context* gdakiCtx = (struct gdaki_context*)ginCtx;
   bool hasError_ = false;
 
-  // We throttle the frequency of these queries since they can easily take 250us.
+  if (gdakiCtx->hasError) {
+    *hasError = true;
+    return ncclSuccess;
+  }
+
+  // Throttle error queries: event-driven reporting reads a non-blocking fd (1s default back-off so
+  // CPU remains available for other work), while QP polling can take ~250us (10s default).
+  int64_t querySec = ncclParamGinErrorQuerySec();
+  if (querySec < 0) querySec = gdakiCtx->docaEvent ? 1 : 10;
   uint64_t now = clockNano();
-  if ((now - gdakiCtx->last_error_query_time) / 1e9 < ncclParamGinErrorQuerySec()) {
+  if ((now - gdakiCtx->last_error_query_time) / 1e9 < querySec) {
     goto exit;
   }
   gdakiCtx->last_error_query_time = now;
@@ -1931,6 +1940,10 @@ ncclResult_t ncclGinGdakiQueryLastError(void* ginCtx, bool* hasError) {
     NCCLCHECKGOTO(ncclGinGdakiQueryLastErrorEvent(gdakiCtx, &hasError_), status, exit);
   } else {
     NCCLCHECKGOTO(ncclGinGdakiQueryLastErrorPolling(gdakiCtx, &hasError_), status, exit);
+  }
+
+  if (hasError_) {
+    gdakiCtx->hasError = true;
   }
 
 exit:

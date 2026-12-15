@@ -184,13 +184,17 @@ ncclGin
    .. cpp:function:: ncclResult_t wait(ncclGinRequest_t& request, Coop coop, DescriptorSmem descriptor, cuda::memory_order ord, uint64_t timeoutCycles) const
 
       Waits for *request*, returning :c:enumerator:`ncclTimeout <ncclResult_t.ncclTimeout>` if the wait exceeds
-      *timeoutCycles* device clock cycles. Check the returned status before reusing the associated buffers.
+      *timeoutCycles* device clock cycles, or :c:enumerator:`ncclRemoteError <ncclResult_t.ncclRemoteError>` if an
+      underlying network error is detected. Check the returned status to guarantee we can reuse the
+      associated buffers.
 
    .. cpp:function:: ncclResult_t flush(Coop coop, cuda::memory_order ord, DescriptorSmem descriptor, uint64_t timeoutCycles) const
 
       Waits for local completion with the same memory-ordering semantics as the void-returning overload.
       Returns :c:enumerator:`ncclTimeout <ncclResult_t.ncclTimeout>` if the wait exceeds *timeoutCycles*
-      device clock cycles. A timeout does not establish completion or make outstanding buffers safe to reuse.
+      device clock cycles, or :c:enumerator:`ncclRemoteError <ncclResult_t.ncclRemoteError>` if an underlying network
+      error is detected. A timeout or remote error does not establish completion or make
+      outstanding buffers safe to reuse.
 
 .. _devapi_signals:
 

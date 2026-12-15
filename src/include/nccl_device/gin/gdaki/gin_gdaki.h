@@ -414,6 +414,7 @@ NCCL_DEVICE_INLINE static ncclResult_t waitImplCore(ncclGinCtx ctx, ncclGinReque
       return ncclSuccess;
     }
     if NCCL_IF_CONSTEXPR (HasTimeout) {
+      if (status < 0) return ncclRemoteError;
       if (clock64() - startCycle >= timeoutCycles) return ncclTimeout;
     }
     if (testAbort(abortFlag, steps)) {
@@ -460,6 +461,7 @@ NCCL_DEVICE_INLINE static ncclResult_t flushOneQp(doca_gpu_dev_verbs_qp* qp, uin
     int status = doca_gpu_dev_verbs_poll_one_cq_at<resource_sharing_mode>(qp, ticket);
     if (status == 0) break;
     if NCCL_IF_CONSTEXPR (HasTimeout) {
+      if (status < 0) return ncclRemoteError;
       if (clock64() - startCycle >= timeoutCycles) return ncclTimeout;
     }
     if (testAbort(abortFlag, steps)) {

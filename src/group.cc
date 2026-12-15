@@ -369,9 +369,7 @@ fail:
   goto exit;
 }
 
-ncclResult_t ncclCommGroupRegisterSymmetric(struct ncclAsyncJob* job_) {
-  struct ncclGroupSymmetricJob* job = (struct ncclGroupSymmetricJob*)job_;
-  struct ncclComm* comm = job->comm;
+static ncclResult_t groupRegisterSymmetric(struct ncclComm* comm) {
   ncclResult_t ret = ncclSuccess;
 
   CUDACHECKGOTO(cudaSetDevice(comm->cudaDev), ret, fail);
@@ -423,6 +421,19 @@ exit:
   return ret;
 fail:
   goto exit;
+}
+
+ncclResult_t ncclCommGroupRegisterSymmetric(struct ncclAsyncJob* job_) {
+  struct ncclGroupSymmetricJob* job = (struct ncclGroupSymmetricJob*)job_;
+  return groupRegisterSymmetric(job->comm);
+}
+
+// comm->bootstrap supports one receiver at a time, so GenK device communicator creation and transport
+// preconnect share a job. Other ranks may run ncclPrepareTasksAndCollPreconnectFunc: keep its order.
+static ncclResult_t ncclCollRegisterSymmetricAndPreconnectFunc(struct ncclAsyncJob* job_) {
+  struct ncclPreconnectJob* job = (struct ncclPreconnectJob*)job_;
+  NCCLCHECK(groupRegisterSymmetric(job->comm));
+  return ncclCollPreconnectFunc(job_);
 }
 
 ncclResult_t doLaunches(struct ncclComm* head, int taskType) {
@@ -738,7 +749,7 @@ static ncclResult_t ncclPrepareTasksAndCollPreconnect(
       ncclResult_t ret;
       struct ncclPreconnectJob* job;
       NEW_NOTHROW(job, ncclPreconnectJob);
-      job->base.func = ncclCollPreconnectFunc;
+      job->base.func = needGenkDevComm ? ncclCollRegisterSymmetricAndPreconnectFunc : ncclCollPreconnectFunc;
       job->base.destructor = ncclPreconnectJobFree;
       job->base.state = ncclGroupJobRunning;
       job->base.abortFlag = comm->abortFlag;
@@ -750,9 +761,7 @@ static ncclResult_t ncclPrepareTasksAndCollPreconnect(
       }
       memcpy(job->algoNeedConnect, algoNeedConnect, sizeof(bool) * NCCL_NUM_ALGORITHMS);
       ncclIntruQueueEnqueue(asyncCollJobs, &job->base);
-    }
-
-    if (needGenkDevComm) {
+    } else if (needGenkDevComm) {
       struct ncclGroupSymmetricJob* job;
       NEW_NOTHROW(job, ncclGroupSymmetricJob);
       job->base.func = ncclCommGroupRegisterSymmetric;

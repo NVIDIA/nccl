@@ -165,16 +165,73 @@ NCCL_DEVICE_INLINE IntCount reduceCopyLoopCoreImpl(Coop coop, SrcLambda srcLambd
   NVCC_PRAGMA_UNROLL(4)
   for (int dstIdx = 0; dstIdx < nDst; dstIdx++) {
     Pack* dstPtr = (Pack*)dstLambda(dstIdx);
-    NVCC_PRAGMA_UNROLL(UNROLL_PACKS)
-    for (int u = 0; u < UNROLL_PACKS; u++) {
-      IntCount packIdx = groupLanePackIdx + u * runtimeStride;
-      if NCCL_IF_CONSTEXPR (CHECK_BOUNDS) {
-        if (packIdx >= totalPacks) break;
+    const uintptr_t dstAddr = reinterpret_cast<uintptr_t>(dstPtr);
+    if NCCL_IF_CONSTEXPR (dstMultimem || Pack::Bytes <= static_cast<int>(sizeof(PackEltType))) {
+      NVCC_PRAGMA_UNROLL(UNROLL_PACKS)
+      for (int u = 0; u < UNROLL_PACKS; u++) {
+        IntCount packIdx = groupLanePackIdx + u * runtimeStride;
+        if NCCL_IF_CONSTEXPR (CHECK_BOUNDS) {
+          if (packIdx >= totalPacks) break;
+        }
+        Pack result = castPack<PackEltType, AccEltType, Pack::Count>(acc[u]);
+        store<Pack, dstMultimem>(dstPtr + packIdx, result);
       }
-
-      Pack result = castPack<PackEltType, AccEltType, Pack::Count>(acc[u]);
-
-      store<Pack, dstMultimem>(dstPtr + packIdx, result);
+    } else if ((dstAddr & static_cast<uintptr_t>(Pack::Bytes - 1)) == 0) {
+      NVCC_PRAGMA_UNROLL(UNROLL_PACKS)
+      for (int u = 0; u < UNROLL_PACKS; u++) {
+        IntCount packIdx = groupLanePackIdx + u * runtimeStride;
+        if NCCL_IF_CONSTEXPR (CHECK_BOUNDS) {
+          if (packIdx >= totalPacks) break;
+        }
+        Pack result = castPack<PackEltType, AccEltType, Pack::Count>(acc[u]);
+        store<Pack, false>(dstPtr + packIdx, result);
+      }
+    } else if (Pack::Bytes >= 8 && (dstAddr & 7u) == 0) {
+      constexpr int kWords = Pack::Bytes / 8;
+      NVCC_PRAGMA_UNROLL(UNROLL_PACKS)
+      for (int u = 0; u < UNROLL_PACKS; u++) {
+        IntCount packIdx = groupLanePackIdx + u * runtimeStride;
+        if NCCL_IF_CONSTEXPR (CHECK_BOUNDS) {
+          if (packIdx >= totalPacks) break;
+        }
+        Pack result = castPack<PackEltType, AccEltType, Pack::Count>(acc[u]);
+        uint64_t* dstWords = reinterpret_cast<uint64_t*>(reinterpret_cast<char*>(dstPtr) + packIdx * Pack::Bytes);
+        const uint64_t* srcWords = reinterpret_cast<const uint64_t*>(result.bytes);
+        #pragma unroll
+        for (int w = 0; w < kWords; ++w) {
+          dstWords[w] = srcWords[w];
+        }
+      }
+    } else if (Pack::Bytes >= 4 && (dstAddr & 3u) == 0) {
+      constexpr int kWords = Pack::Bytes / 4;
+      NVCC_PRAGMA_UNROLL(UNROLL_PACKS)
+      for (int u = 0; u < UNROLL_PACKS; u++) {
+        IntCount packIdx = groupLanePackIdx + u * runtimeStride;
+        if NCCL_IF_CONSTEXPR (CHECK_BOUNDS) {
+          if (packIdx >= totalPacks) break;
+        }
+        Pack result = castPack<PackEltType, AccEltType, Pack::Count>(acc[u]);
+        uint32_t* dstWords = reinterpret_cast<uint32_t*>(reinterpret_cast<char*>(dstPtr) + packIdx * Pack::Bytes);
+        const uint32_t* srcWords = reinterpret_cast<const uint32_t*>(result.bytes);
+        #pragma unroll
+        for (int w = 0; w < kWords; ++w) {
+          dstWords[w] = srcWords[w];
+        }
+      }
+    } else {
+      NVCC_PRAGMA_UNROLL(UNROLL_PACKS)
+      for (int u = 0; u < UNROLL_PACKS; u++) {
+        IntCount packIdx = groupLanePackIdx + u * runtimeStride;
+        if NCCL_IF_CONSTEXPR (CHECK_BOUNDS) {
+          if (packIdx >= totalPacks) break;
+        }
+        Pack result = castPack<PackEltType, AccEltType, Pack::Count>(acc[u]);
+        PackEltType* dstElts = reinterpret_cast<PackEltType*>(reinterpret_cast<char*>(dstPtr) + packIdx * Pack::Bytes);
+        #pragma unroll
+        for (int e = 0; e < Pack::Count; ++e) {
+          dstElts[e] = result.elts()[e];
+        }
+      }
     }
   }
   const int numGroups = (coopSize + runtimeStride - 1) / runtimeStride;
@@ -357,11 +414,12 @@ NCCL_DEVICE_INLINE void reduceCopy(Coop coop, SrcLambda srcLambda, int nSrc, Dst
 
   // Step 2a: Try 16-byte packs first if relative alignment is good (matching all_reduce.cuh)
   // all_reduce.cuh checks: (input.offset - output.offset)%16 == 0
-  if (maxPackBytes >= 16 && relOffset16 % 16 == 0 && remainingElts * scalarSize >= 16) {
+  const bool pack16Aligned = dstMultimem ? (relOffset16 % 16 == 0) : (srcOffset % 16 == 0);
+  if (maxPackBytes >= 16 && pack16Aligned && remainingElts * scalarSize >= 16) {
     using Pack16 = nccl::utility::EltPackForBytes<T, 16>;
     if NCCL_IF_CONSTEXPR (Pack16::Count > 0) {
       constexpr int UNROLL_PACKS16_RAW = static_cast<int>(safeDiv(UNROLL_ELTS + Pack16::Count - 1, Pack16::Count));
-      constexpr int UNROLL_PACKS16 = (UNROLL_PACKS16_RAW > 0) ? UNROLL_PACKS16_RAW : 1;
+      constexpr int UNROLL_PACKS16 = (UNROLL_PACKS16_RAW > 4) ? 4 : ((UNROLL_PACKS16_RAW > 0) ? UNROLL_PACKS16_RAW : 1);
       if NCCL_IF_CONSTEXPR (UNROLL_PACKS16_RAW > 0) {
         IntCount vectorizableElts16 = safeDiv<IntCount>(remainingElts, Pack16::Count) * Pack16::Count;
         if (vectorizableElts16 > 0) {
@@ -396,7 +454,7 @@ NCCL_DEVICE_INLINE void reduceCopy(Coop coop, SrcLambda srcLambda, int nSrc, Dst
       if (remainingAfter16 * scalarSize >= 4) {
         if NCCL_IF_CONSTEXPR (Pack4::Count > 0) {
           constexpr int UNROLL_PACKS4_RAW = static_cast<int>(safeDiv(UNROLL_ELTS + Pack4::Count - 1, Pack4::Count));
-          constexpr int UNROLL_PACKS4 = (UNROLL_PACKS4_RAW > 0) ? UNROLL_PACKS4_RAW : 1;
+          constexpr int UNROLL_PACKS4 = (UNROLL_PACKS4_RAW > 4) ? 4 : ((UNROLL_PACKS4_RAW > 0) ? UNROLL_PACKS4_RAW : 1);
           if NCCL_IF_CONSTEXPR (UNROLL_PACKS4_RAW > 0) {
             IntCount vectorizableElts4 = safeDiv<IntCount>(remainingAfter16, Pack4::Count) * Pack4::Count;
             if (vectorizableElts4 > 0) {

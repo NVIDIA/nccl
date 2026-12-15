@@ -232,7 +232,7 @@ void* persistentSocketThread(void* args_) {
     if (idle) {
       std::unique_lock<std::mutex> lock(resource->threadMutex);
       resource->threadCond.wait(lock, [&] {
-        if (COMPILER_ATOMIC_LOAD(&resource->stop, std::memory_order_acquire)) return true;
+        if (COMPILER_ATOMIC_LOAD(&resource->stop, std::memory_order_relaxed)) return true;
         for (int j = 0; j < nSocksPerThread; j++) {
           if (COMPILER_ATOMIC_LOAD(&myQueue->tasks[nextTask[j]].used, std::memory_order_acquire) ==
               ncclNetSocketTaskPending)
@@ -241,7 +241,7 @@ void* persistentSocketThread(void* args_) {
         return false;
       });
     }
-    if (COMPILER_ATOMIC_LOAD(&resource->stop, std::memory_order_acquire)) return NULL;
+    if (COMPILER_ATOMIC_LOAD(&resource->stop, std::memory_order_relaxed)) return NULL;
   }
 }
 
@@ -677,7 +677,7 @@ ncclResult_t ncclNetSocketClose(void* opaqueComm) {
       if (comm->helperThread[i].joinable()) {
         {
           std::lock_guard<std::mutex> lock(res->threadMutex);
-          COMPILER_ATOMIC_STORE(&res->stop, 1, std::memory_order_release);
+          COMPILER_ATOMIC_STORE(&res->stop, 1, std::memory_order_relaxed);
           res->threadCond.notify_one();
         }
         comm->helperThread[i].join();

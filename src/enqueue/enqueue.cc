@@ -1101,8 +1101,8 @@ static ncclResult_t addP2pToPlan(struct ncclComm* comm, struct ncclKernelPlan* p
         ipcRegistered[dir] = regFlag ? true : false;
       }
     }
-    if (!network[dir] && !ipcRegistered[dir] && !selfSend && bytes[dir] > 0 && addrs[dir] &&
-        protocol[dir] == NCCL_PROTO_SIMPLE) {
+    if (comm->intraRanks == comm->nRanks && !network[dir] && !ipcRegistered[dir] && !selfSend && bytes[dir] > 0 &&
+        addrs[dir] && protocol[dir] == NCCL_PROTO_SIMPLE) {
       int peerRank = dir ? sendRank : recvRank;
       int channelId = ncclP2pChannelForPart(comm->p2pnChannels, base, 0);
       struct ncclChannelPeer** channelPeers = comm->channels[channelId].peers;

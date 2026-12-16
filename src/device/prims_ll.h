@@ -5,9 +5,10 @@
  * See LICENSE.txt for more license information
  *************************************************************************/
 
-template <typename T, typename RedOp, typename Fan, int Direct, int P2p, bool isNetOffload>
-class Primitives<T, RedOp, Fan, Direct, ProtoLL, P2p, isNetOffload>
-  : public PrimitivesWithoutDirect<Primitives<T, RedOp, Fan, Direct, ProtoLL, P2p, isNetOffload>> {
+template <typename T, typename RedOp, typename Fan, int Direct, int P2p, bool isNetOffload, int MultiBuf>
+class Primitives<T, RedOp, Fan, Direct, ProtoLL, P2p, isNetOffload, MultiBuf>
+  : public PrimitivesWithoutDirect<Primitives<T, RedOp, Fan, Direct, ProtoLL, P2p, isNetOffload, MultiBuf>>,
+    public ncclMultiBufHolder<MultiBuf> {
   static constexpr int MaxRecv = Fan::MaxRecv;
   static constexpr int MaxSend = Fan::MaxSend;
   static constexpr int Input = 0, Output = 1;
@@ -251,6 +252,18 @@ class Primitives<T, RedOp, Fan, Direct, ProtoLL, P2p, isNetOffload>
     dstElts += tid * EltPerLine;
     int offset = tid;
     int eltPerTrip = nthreads * EltPerLine;
+    // MultiBuf: buffer sizes are 16-byte multiples, so a line never straddles two buffers, and an
+    // op stays inside one rank block, so the virtual index is split into (block, position) once.
+    int srcHint = 0, dstHint = 0;
+    uint64_t srcBlk = 0, srcPos = srcIx, dstBlk = 0, dstPos = dstIx;
+    if (MultiBuf && SrcBuf == Input) {
+      srcBlk = srcIx / this->mb().C;
+      srcPos = srcIx - srcBlk * this->mb().C;
+    }
+    if (MultiBuf && DstBuf == Input) {
+      dstBlk = dstIx / this->mb().C;
+      dstPos = dstIx - dstBlk * this->mb().C;
+    }
     while (nelem > 0) {
       int eltInLine = EltPerLine < nelem ? EltPerLine : nelem;
 
@@ -258,7 +271,10 @@ class Primitives<T, RedOp, Fan, Direct, ProtoLL, P2p, isNetOffload>
       ncclLLFifoLine line[MaxRecv ? MaxRecv : 1];
       uint64_t data, peerData;
       if (SRC) {
-        dl.loadBegin(srcElts, eltInLine);
+        T* src = MultiBuf ?
+                   this->mb().template mapBlk<T, SrcBuf == Input>(srcBlk, srcPos + offset * EltPerLine, srcHint) :
+                   srcElts;
+        dl.loadBegin(src, eltInLine);
         srcElts += eltPerTrip;
       }
       if (RECV) {
@@ -290,7 +306,10 @@ class Primitives<T, RedOp, Fan, Direct, ProtoLL, P2p, isNetOffload>
         storeLL(sendPtr(0) + offset, data, sendFlag(0));
       }
       if (DST) {
-        storeData(dstElts, data, eltInLine);
+        T* dst = MultiBuf ?
+                   this->mb().template mapBlk<T, DstBuf == Input>(dstBlk, dstPos + offset * EltPerLine, dstHint) :
+                   dstElts;
+        storeData(dst, data, eltInLine);
         dstElts += eltPerTrip;
       }
       nelem -= eltPerTrip;

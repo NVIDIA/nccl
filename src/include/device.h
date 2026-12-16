@@ -267,6 +267,9 @@ struct alignas(16) ncclDevWorkColl {
   uint32_t nWarps:8;
   uint32_t redOpArgIsPtr:1, regUsed:1, netRegUsed:1, oneNode:1, direct:2, isOneRPN:1;
   uint32_t profilerEnabled:1;
+  // Fused reduce-scatter over several buffers (see ncclDevMultiBufEntry): root holds the
+  // number of buffers and sendbuffOffset the work-storage offset of the buffer table.
+  uint32_t multiBuf:1;
   uint32_t root;
   void* recvbuff;
   void* sendbuff;
@@ -348,6 +351,22 @@ enum ncclDevWorkType : uint8_t {
   ncclDevWorkTypeColl,
   ncclDevWorkTypeCollReg,
   ncclDevWorkTypeBcast,  // for batched broadcast
+  // Data read by a work struct (e.g. a fused reduce-scatter's buffer table). Host-side only:
+  // it is never referenced by a batch.
+  ncclDevWorkTypeBlob,
+};
+
+// One buffer of a fused (grouped) reduce-scatter. The kernel runs one reduce-scatter
+// over a virtual rank-major pack of all buffers: rank block s holds block s of every
+// buffer in table order. prefix is the buffer's element offset within a rank block and
+// count its per-rank element count, so virtual input index s*C + p (C = sum of counts,
+// prefix <= p < prefix + count) is element s*count + (p - prefix) of sendbuff, and
+// virtual output index p is element p - prefix of recvbuff.
+struct alignas(16) ncclDevMultiBufEntry {
+  void* sendbuff;
+  void* recvbuff;
+  uint64_t prefix;
+  uint64_t count;
 };
 
 constexpr size_t ncclDevWorkSize(enum ncclDevWorkType type) {
@@ -618,6 +637,11 @@ inline bool ncclNvlsSupported(int devRedOp, int type) {
   }
 }
 
+// Device function variant of ring reduce-scatter that runs a fused group of reduce-scatters over
+// the virtual pack of their buffers (ncclDevMultiBufEntry). It only selects device functions: a
+// fused task's algorithm stays NCCL_ALGO_RING for tuning and the proxy.
+#define NCCL_ALGO_RING_MULTI NCCL_NUM_ALGORITHMS
+
 // `ncclDevFuncIndex()` needs to be in sync with "all_functions()" in "src/device/generate.py"
 inline int ncclDevFuncId(int coll, int devRedOp, int type, int algo, int proto) {
   constexpr int NumTypes = ncclNumTypes;
@@ -666,12 +690,13 @@ inline int ncclDevFuncId(int coll, int devRedOp, int type, int algo, int proto) 
     }
     row += ncclNumDevRedOps * NumTypes * nAlgos * NCCL_NUM_PROTOCOLS;
 
-    nAlgos = 4;
+    nAlgos = 5;
     if (coll == ncclFuncReduceScatter) {
       int algo1 = algo == NCCL_ALGO_RING           ? 0 :
                   algo == NCCL_ALGO_COLLNET_DIRECT ? 1 :
                   algo == NCCL_ALGO_NVLS           ? 2 :
-                                                     /*algo == NCCL_ALGO_PAT*/ 3;
+                  algo == NCCL_ALGO_PAT            ? 3 :
+                                                     /*algo == NCCL_ALGO_RING_MULTI*/ 4;
       row += ((devRedOp * NumTypes + type) * nAlgos + algo1) * NCCL_NUM_PROTOCOLS + proto;
       break;
     }

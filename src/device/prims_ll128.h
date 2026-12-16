@@ -9,9 +9,10 @@
 
 #define NCCL_LL128_FLAGTHREAD (NCCL_LL128_LINEELEMS - 1)
 
-template <typename T, typename RedOp, typename Fan, int Direct, int P2p, bool isNetOffload>
-class Primitives<T, RedOp, Fan, Direct, ProtoLL128, P2p, isNetOffload>
-  : public PrimitivesWithoutDirect<Primitives<T, RedOp, Fan, Direct, ProtoLL128, P2p, isNetOffload>> {
+template <typename T, typename RedOp, typename Fan, int Direct, int P2p, bool isNetOffload, int MultiBuf>
+class Primitives<T, RedOp, Fan, Direct, ProtoLL128, P2p, isNetOffload, MultiBuf>
+  : public PrimitivesWithoutDirect<Primitives<T, RedOp, Fan, Direct, ProtoLL128, P2p, isNetOffload, MultiBuf>>,
+    public ncclMultiBufHolder<MultiBuf> {
   static constexpr int MaxRecv = Fan::MaxRecv, MaxSend = Fan::MaxSend;
   static constexpr int Input = 0, Output = 1;
   RedOp redOp;
@@ -92,6 +93,96 @@ class Primitives<T, RedOp, Fan, Direct, ProtoLL128, P2p, isNetOffload>
       __threadfence();
 #endif
       *sendConnTailPtr = sendConnTail += 1;
+    }
+  }
+
+  // Element-wise access to the first n elements of a 16-byte unit at an address that may not be
+  // 16-byte aligned. The unit is assembled in registers (lo, hi) with shifts so nothing spills.
+  using EltBits = typename std::conditional<
+    sizeof(T) == 1, uint8_t,
+    typename std::conditional<sizeof(T) == 2, uint16_t,
+                              typename std::conditional<sizeof(T) == 4, uint32_t, uint64_t>::type>::type>::type;
+  __device__ __forceinline__ void loadUnaligned16B(T const* p, int n, uint64_t& lo, uint64_t& hi) {
+    constexpr int EltPer16B = 16 / sizeof(T);
+    lo = hi = 0;
+    NVCC_PRAGMA_UNROLL_AUTO
+    for (int k = 0; k < EltPer16B; k++) {
+      if (k < n) {
+        uint64_t bits = *(EltBits const*)(p + k);
+        int bit = k * 8 * (int)sizeof(T);
+        if (bit < 64) lo |= bits << bit;
+        else hi |= bits << (bit - 64);
+      }
+    }
+  }
+  __device__ __forceinline__ void storeUnaligned16B(T* p, int n, uint64_t lo, uint64_t hi) {
+    constexpr int EltPer16B = 16 / sizeof(T);
+    NVCC_PRAGMA_UNROLL_AUTO
+    for (int k = 0; k < EltPer16B; k++) {
+      if (k < n) {
+        int bit = k * 8 * (int)sizeof(T);
+        *(EltBits*)(p + k) = (EltBits)(bit < 64 ? lo >> bit : hi >> (bit - 64));
+      }
+    }
+  }
+
+  // MultiBuf: (blk, pos) is the virtual (rank block, in-block position) of element 0 of this
+  // warp's slice. Slices start 16-byte aligned in the virtual pack and buffer sizes are 16-byte
+  // multiples, so each 16-byte unit lies inside one buffer. The register layout matches
+  // loadRegsBegin/storeRegs. A buffer whose address isn't 16-byte aligned is accessed per element.
+  // Address of a warp's slice [pos, pos + eltN) of rank block blk if it lies inside one buffer,
+  // else nullptr.
+  template <bool IsInput>
+  __device__ __forceinline__ T* mapSlice(uint64_t blk, uint64_t pos, int eltN) {
+    ncclMultiBufMap const& m = this->mb();
+    int i = m.find(pos, 0);
+    if (pos + eltN > m.tab[i].prefix + m.tab[i].count) return nullptr;
+    int hint = i;
+    return m.template mapBlk<T, IsInput>(blk, pos, hint);
+  }
+
+  template <bool IsInput, int WordPerThread>
+  __device__ __forceinline__ void loadRegsBeginMulti(uint64_t (&regs)[WordPerThread], uint64_t blk, uint64_t pos,
+                                                     int eltN) {
+    constexpr int EltPer16B = 16 / sizeof(T);
+    int hint = 0;
+    NVCC_PRAGMA_UNROLL_AUTO
+    for (int g = 0; g < WordPerThread / 2; g++) {
+      int ix = g * WARP_SIZE - 4 * (g / 2) + wid - (g % 2) * (wid / 8);
+      if ((!flagThread || g % 2 == 0) && ix * EltPer16B < eltN) {
+        T const* p = this->mb().template mapBlk<T, IsInput>(blk, pos + ix * EltPer16B, hint);
+        int n = min(EltPer16B, eltN - ix * EltPer16B);
+        if (n == EltPer16B && reinterpret_cast<uintptr_t>(p) % 16 == 0) {
+          load128((uint64_t*)p, regs[2 * g + 0], regs[2 * g + 1]);
+        } else {
+          loadUnaligned16B(p, n, regs[2 * g + 0], regs[2 * g + 1]);
+        }
+      }
+    }
+  }
+
+  template <bool IsInput, int WordPerThread>
+  __device__ __forceinline__ void storeRegsMulti(uint64_t blk, uint64_t pos, uint64_t (&regs)[WordPerThread],
+                                                 int eltN) {
+    constexpr int EltPer16B = 16 / sizeof(T);
+    // Reverse Finish() register permutation.
+    NVCC_PRAGMA_UNROLL_AUTO
+    for (int g = 1; g < WordPerThread / 2; g += 2) {
+      if (flagThread) regs[2 * g - 1] = regs[2 * g];
+    }
+    int hint = 0;
+    NVCC_PRAGMA_UNROLL_AUTO
+    for (int g = 0; g < WordPerThread / 2; g++) {
+      int ix = g * WARP_SIZE - 4 * (g / 2) + wid - (g % 2) * (wid / 8);
+      if ((!flagThread || g % 2 == 0) && ix * EltPer16B < eltN) {
+        T* p = this->mb().template mapBlk<T, IsInput>(blk, pos + ix * EltPer16B, hint);
+        int n = min(EltPer16B, eltN - ix * EltPer16B);
+        if (n == EltPer16B && reinterpret_cast<uintptr_t>(p) % 16 == 0) {
+          store128((uint64_t*)p, regs[2 * g + 0], regs[2 * g + 1]);
+        } else {
+          storeUnaligned16B(p, n, regs[2 * g + 0], regs[2 * g + 1]);
+        }
+      }
     }
   }
 
@@ -308,16 +399,42 @@ class Primitives<T, RedOp, Fan, Direct, ProtoLL128, P2p, isNetOffload>
     nelem -= DataEltPerSlice * warp;
     srcPtr += DataEltPerSlice * warp;
     dstPtr += DataEltPerSlice * warp;
+    // MultiBuf: an op stays inside one rank block, so split the virtual index once.
+    uint64_t srcBlk = 0, srcPos = srcIx, dstBlk = 0, dstPos = dstIx;
+    if (MultiBuf && SrcBuf == Input) {
+      srcBlk = srcIx / this->mb().C;
+      srcPos = srcIx - srcBlk * this->mb().C;
+    }
+    if (MultiBuf && DstBuf == Input) {
+      dstBlk = dstIx / this->mb().C;
+      dstPos = dstIx - dstBlk * this->mb().C;
+    }
+    uint64_t eltOffset = DataEltPerSlice * warp;
     while (nelem > 0) {
       const int eltInSlice = min(nelem, DataEltPerSlice);
       uint64_t regs[NCCL_LL128_SHMEM_ELEMS_PER_THREAD];
-      if (SRC) loadRegsBegin(regs, srcPtr, eltInSlice);
+      // MultiBuf: a slice inside one buffer (the common case for large buffers) takes the
+      // contiguous path; only slices that straddle buffers are mapped per 16-byte unit.
+      T* srcMapped = nullptr;
+      T* dstMapped = nullptr;
+      if (MultiBuf && SRC) srcMapped = mapSlice<SrcBuf == Input>(srcBlk, srcPos + eltOffset, eltInSlice);
+      if (MultiBuf && DST) dstMapped = mapSlice<DstBuf == Input>(dstBlk, dstPos + eltOffset, eltInSlice);
+      if (SRC) {
+        if (!MultiBuf) loadRegsBegin(regs, srcPtr, eltInSlice);
+        else if (srcMapped) loadRegsBegin(regs, srcMapped, eltInSlice);
+        else loadRegsBeginMulti<SrcBuf == Input>(regs, srcBlk, srcPos + eltOffset, eltInSlice);
+      }
       recvReduceSendCopy<NCCL_LL128_SHMEM_ELEMS_PER_THREAD, RECV, SEND, SrcBuf, DstBuf>(regs, wireOffset, postOp);
-      if (DST) storeRegs(dstPtr, regs, eltInSlice);
+      if (DST) {
+        if (!MultiBuf) storeRegs(dstPtr, regs, eltInSlice);
+        else if (dstMapped) storeRegs(dstMapped, regs, eltInSlice);
+        else storeRegsMulti<DstBuf == Input>(dstBlk, dstPos + eltOffset, regs, eltInSlice);
+      }
 
       wireOffset += WireWordPerSlice * nwarps;
       srcPtr += DataEltPerSlice * nwarps;
       dstPtr += DataEltPerSlice * nwarps;
+      eltOffset += DataEltPerSlice * nwarps;
       nelem -= DataEltPerSlice * nwarps;
     }
 

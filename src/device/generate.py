@@ -107,7 +107,7 @@ algos_of_coll = {
   "AllReduce":     ["TREE","RING","COLLNET_DIRECT","COLLNET_CHAIN","NVLS","NVLS_TREE"],
   "Broadcast":     ["RING"],
   "Reduce":        ["RING"],
-  "ReduceScatter": ["RING","COLLNET_DIRECT","NVLS","PAT"],
+  "ReduceScatter": ["RING","COLLNET_DIRECT","NVLS","PAT","RING_MULTI"],
   "SendRecv":      [None]
 }
 
@@ -132,7 +132,10 @@ def required_cuda(coll, redop, ty, algo, proto):
   # kernels mapped to by coll="Nop" functions have coll="Generic"
   if coll in ("SendRecv", "Generic", "Nop"): return (cudart, arch)
 
-  if proto!="SIMPLE" and algo not in ("RING","TREE"): return None
+  if proto!="SIMPLE" and algo not in ("RING","TREE","RING_MULTI"): return None
+  # Fused grouped reduce-scatter (a device-function-only algorithm, see NCCL_ALGO_RING_MULTI):
+  # its buffer table needs the larger work storage of sm80+.
+  if algo=="RING_MULTI": arch = max(arch, 800)
 
   if coll in ("AllReduce","Reduce","ReduceScatter"):
     if redop=="SumPostDiv" and ty[0] not in ("i","u"): return None

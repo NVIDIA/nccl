@@ -112,8 +112,73 @@ struct FanSymmetric {
   }
 };
 
+// Address map for a fused reduce-scatter (MultiBuf primitives). The user input and output
+// are the virtual rank-major pack of the buffers in an ncclDevMultiBufEntry table: input
+// index x = s*C + p is rank block s, in-block position p. The table lives in shared memory.
+struct ncclMultiBufMap {
+  struct ncclDevMultiBufEntry const* tab;
+  int n;
+  uint64_t C; // elements per rank block: the sum of the buffers' counts
+  // Buffer holding in-block position p. hint is the buffer found last time; consecutive
+  // lookups almost always hit it or need only the short search.
+  __device__ __forceinline__ int find(uint64_t p, int hint) const {
+    if (tab[hint].prefix <= p && p < tab[hint].prefix + tab[hint].count) return hint;
+    int lo = 0, hi = n - 1;
+    while (lo < hi) {
+      int mid = (lo + hi + 1) >> 1;
+      if (tab[mid].prefix <= p) lo = mid;
+      else hi = mid - 1;
+    }
+    return lo;
+  }
+  // Address of in-block position p of rank block s (s is ignored for the output).
+  template <typename T, bool IsInput>
+  __device__ __forceinline__ T* mapBlk(uint64_t s, uint64_t p, int& hint) const {
+    int i = hint = find(p, hint);
+    T* base = (T*)(IsInput ? tab[i].sendbuff : tab[i].recvbuff);
+    return base + (IsInput ? s * tab[i].count : 0) + (p - tab[i].prefix);
+  }
+  // Address of virtual index x, and the number of elements left in that buffer's piece.
+  template <typename T, bool IsInput>
+  __device__ __forceinline__ T* map(uint64_t x, int& hint, uint64_t& left) const {
+    uint64_t s = 0, p = x;
+    if (IsInput) {
+      s = x / C;
+      p = x - s * C;
+    }
+    int i = hint = find(p, hint);
+    left = tab[i].prefix + tab[i].count - p;
+    T* base = (T*)(IsInput ? tab[i].sendbuff : tab[i].recvbuff);
+    return base + (IsInput ? s * tab[i].count : 0) + (p - tab[i].prefix);
+  }
+};
+
+// Base of the Primitives classes holding their ncclMultiBufMap. Only MultiBuf=1 stores one, so
+// other primitives keep their size. With MultiBuf=0, mb() only appears in code that is dead.
+template <int MultiBuf>
+struct ncclMultiBufHolder {
+  ncclMultiBufMap mbMap;
+  __device__ __forceinline__ ncclMultiBufMap& mb() {
+    return mbMap;
+  }
+  __device__ void setMultiBuf(struct ncclDevMultiBufEntry const* tab, int n, uint64_t C) {
+    mbMap.tab = tab;
+    mbMap.n = n;
+    mbMap.C = C;
+  }
+};
+template <>
+struct ncclMultiBufHolder<0> {
+  __device__ __forceinline__ ncclMultiBufMap mb() const {
+    return ncclMultiBufMap{};
+  }
+  __device__ void setMultiBuf(struct ncclDevMultiBufEntry const* tab, int n, uint64_t C) {}
+};
+
 // The primitives class. Specialized per protocol in the other headers.
-template <typename T, typename RedOp, typename Fan, int Direct, typename Proto, int P2p, bool isNetOffload = false>
+// MultiBuf=1 addresses user memory through an ncclMultiBufMap (Simple, LL and LL128 only).
+template <typename T, typename RedOp, typename Fan, int Direct, typename Proto, int P2p, bool isNetOffload = false,
+          int MultiBuf = 0>
 class Primitives;
 
 // Used by LL & LL128 to implement direct members in the naive way.

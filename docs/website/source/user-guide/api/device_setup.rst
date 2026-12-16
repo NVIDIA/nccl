@@ -388,6 +388,9 @@ ncclGinType_t
       Multi-Path Reliable Connection (MRC) GPUDirect Async (GDA) GIN type. Requires the MRC
       GIN plugin for NCCL (``libnccl-gin-mrc.so``) - see the
       `MRC NCCL plugin <https://github.com/microsoft/mrc-nccl-plugin>`_ for details.
+      The MRC GIN backend is compiled out of NCCL by default, therefore, prebuilt NCCL
+      packages do not support it. To use MRC, you must build NCCL yourself
+      with ``-DNCCL_GIN_MRC_ENABLE=1``. Available since NCCL 2.33.
 
 .. _device_api_gin_connection_type:
 

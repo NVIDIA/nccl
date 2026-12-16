@@ -46,11 +46,11 @@
 #endif
 
 #ifndef NCCL_GIN_MRC_ENABLE
-#if CUDA_VERSION >= 13000 && __CUDA_ARCH__ >= 1000
-#define NCCL_GIN_MRC_ENABLE 1
-#else
 #define NCCL_GIN_MRC_ENABLE 0
 #endif
+#if NCCL_GIN_MRC_ENABLE && !(CUDA_VERSION >= 13000 && __CUDA_ARCH__ >= 1000)
+#undef NCCL_GIN_MRC_ENABLE
+#define NCCL_GIN_MRC_ENABLE 0
 #endif
 
 enum ncclGinOptFlags {

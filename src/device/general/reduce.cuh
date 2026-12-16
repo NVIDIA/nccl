@@ -34,7 +34,7 @@ __device__ __forceinline__ void ncclGenkRun_Reduce_Ring_Body(ncclGenkDevWorkArgs
     FlowOps{}, comm, flowConfig, sendPeers, nPeers, recvPeers, nPeers, channelId, nWorkerWarps, flowShmem);
   flow.setSimpleTwoSliceMinBytes(ncclGenkRingChainTwoSliceMinBytes);
   int const minChunkElts = args->minChunkPayloadBytes / sizeof(T);
-  constexpr int maxChunkElts = ProtocolTraits::RingChunkPayloadBytes / sizeof(T);
+  constexpr int maxChunkElts = ProtocolTraits::RingChainChunkPayloadBytes / sizeof(T);
 
   handler.forEachWorkWithRoot<T>([&] __device__(int root, int block, int nBlocks, size_t nElts, size_t /*nAllElts*/,
                                                 ncclSymPtr<T> input, ncclSymPtr<T> output, uint64_t redOpArg) {

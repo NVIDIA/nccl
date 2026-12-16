@@ -36,6 +36,7 @@ struct ncclGenkProtocolTraits<ncclFlowProtocolSimple> {
   static constexpr size_t RingChannelWireBytes = ncclGenkRingSimpleChannelSize;
   static constexpr size_t TreePairWireBytes = ncclGenkTreeSimplePairSize;
   static constexpr size_t RingChunkPayloadBytes = ncclGenkRingSimpleChannelSize / RingFifoSlices * SlicesPerRingChunk;
+  static constexpr size_t RingChainChunkPayloadBytes = RingChunkPayloadBytes;
   static constexpr size_t TreeChunkPayloadBytes =
     ncclGenkTreeSimplePairSize / (ncclGenkTreeFifoSlices * ncclGenkTreeConnectionsPerPair);
 
@@ -65,6 +66,7 @@ struct ncclGenkProtocolTraits<ncclFlowProtocolLL> {
   static constexpr size_t RingChannelWireBytes = ncclGenkRingLLChannelWireBytes;
   static constexpr size_t TreePairWireBytes = ncclGenkTreeLLPairWireBytes;
   static constexpr size_t RingChunkPayloadBytes = ncclGenkRingLLChunkPayloadBytes;
+  static constexpr size_t RingChainChunkPayloadBytes = RingChunkPayloadBytes;
   static constexpr size_t TreeChunkPayloadBytes = ncclGenkTreeLLChunkPayloadBytes;
 
   NCCL_DEVICE_INLINE static int treeReduceWorkerWarps(int nWorkerWarps) {
@@ -92,6 +94,9 @@ struct ncclGenkProtocolTraits<ncclFlowProtocolLL128> {
   static constexpr size_t RingChannelWireBytes = ncclGenkRingLL128ChannelWireBytes;
   static constexpr size_t TreePairWireBytes = ncclGenkTreeLL128PairWireBytes;
   static constexpr size_t RingChunkPayloadBytes = ncclGenkRingLL128ChunkPayloadBytes;
+  // Broadcast and Reduce pass a chunk down the whole ring, so the time of a message grows with the chunk size
+  // times the number of hops: they keep the payload of a 256 KiB slot.
+  static constexpr size_t RingChainChunkPayloadBytes = ncclGenkTreeLL128ChunkPayloadBytes;
   static constexpr size_t TreeChunkPayloadBytes = ncclGenkTreeLL128ChunkPayloadBytes;
 
   NCCL_DEVICE_INLINE static int treeReduceWorkerWarps(int nWorkerWarps) {

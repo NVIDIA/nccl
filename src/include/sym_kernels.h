@@ -50,12 +50,14 @@ constexpr size_t ncclGenkRingLLChannelWireBytes =
   NCCL_LL_LINES_PER_THREAD * ncclSymkMaxThreads * ncclFlowFifoSlots * sizeof(ncclLLFifoLine);
 constexpr size_t ncclGenkTreeLLPairWireBytes = NCCL_LL_LINES_PER_THREAD * ncclSymkMaxThreads * ncclFlowFifoSlots *
                                                ncclGenkTreeConnectionsPerPair * sizeof(ncclLLFifoLine);
-// Ring and Tree use the same LL128 wire slot size.
+// A 256 KiB Ring chunk needs a 320 KiB LL128 wire slot (15 of 16 words carry data); Tree chunks are smaller.
 constexpr size_t ncclGenkLL128SlotSize = 256 << 10;
+constexpr size_t ncclGenkRingLL128SlotSize = 320 << 10;
 constexpr size_t ncclGenkRingLL128ChunkPayloadBytes =
+  ncclGenkRingLL128SlotSize * NCCL_LL128_DATAELEMS / NCCL_LL128_LINEELEMS;
+constexpr size_t ncclGenkTreeLL128ChunkPayloadBytes =
   ncclGenkLL128SlotSize * NCCL_LL128_DATAELEMS / NCCL_LL128_LINEELEMS;
-constexpr size_t ncclGenkTreeLL128ChunkPayloadBytes = ncclGenkRingLL128ChunkPayloadBytes;
-constexpr size_t ncclGenkRingLL128ChannelWireBytes = ncclGenkLL128SlotSize * ncclFlowFifoSlots;
+constexpr size_t ncclGenkRingLL128ChannelWireBytes = ncclGenkRingLL128SlotSize * ncclFlowFifoSlots;
 constexpr size_t ncclGenkTreeLL128PairWireBytes =
   ncclGenkLL128SlotSize * ncclFlowFifoSlots * ncclGenkTreeConnectionsPerPair;
 

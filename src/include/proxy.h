@@ -365,6 +365,9 @@ struct ncclProxyState {
   struct ncclSocket* listenSock;
   struct ncclIpcSocket ipcSock;
   int stop;
+#if defined(NCCL_OS_LINUX)
+  int stopFd = -1;
+#endif
   ncclResult_t asyncResult;
 
   // Used by main thread

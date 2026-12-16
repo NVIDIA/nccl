@@ -23,7 +23,13 @@ static float ringMaxBusBw(struct ncclTuningInput_t* const inputs, struct ncclTun
   return (comm->nNodes > 1 ? interBw : intraBw) * graph->nChannels * graph->nCtasPerChannel;
 }
 
+static bool isRingSharded(struct ncclTuningInput_t* const inputs) {
+  return (inputs->func == ncclFuncAllReduce || inputs->func == ncclFuncAllGather ||
+          inputs->func == ncclFuncReduceScatter);
+}
+
 static float getIntraLatScaling(struct ncclTuningInput_t* const inputs, struct ncclTuningResult_t* tuning) {
+  if (!isRingSharded(inputs)) return 1.0;
   ncclTuningLatFactor lf;
 
   ncclTuningPlatformGetIntraLatFactor(inputs->comm, tuning->algo, tuning->proto, &lf);
@@ -35,6 +41,7 @@ static float getIntraLatScaling(struct ncclTuningInput_t* const inputs, struct n
 }
 
 static float getInterLatScaling(struct ncclTuningInput_t* const inputs, struct ncclTuningResult_t* tuning) {
+  if (!isRingSharded(inputs)) return 1.0;
   ncclTuningLatFactor lf;
 
   ncclTuningPlatformGetInterLatFactor(inputs->comm, tuning->algo, tuning->proto, &lf);
@@ -68,13 +75,16 @@ static ncclResult_t ncclTuningPipelineRingGetAlgoStep(struct ncclTuningInput_t* 
   *intra = {nSteps - nInterSteps, intraRtt, intraBw * 1000};
   *inter = {nInterSteps, interRtt, interBw * 1000};
 
-  ncclTuningMinFifoTimeData mftd;
-  ncclTuningPlatformMinFifoTime(inputs->comm, tuning->algo, tuning->proto, &mftd);
-  if (tuning->nChannels < mftd.CTAsaturationPoint)
-    pipeline->minFifoStepTime = mftd.minFifoTime + (mftd.saturatedFifoTime - mftd.minFifoTime) *
-                                                     ((float)tuning->nChannels / mftd.CTAsaturationPoint);
-  else pipeline->minFifoStepTime = mftd.saturatedFifoTime * ((float)tuning->nChannels / mftd.CTAsaturationPoint);
-
+  if (isRingSharded(inputs)) {
+    ncclTuningMinFifoTimeData mftd;
+    ncclTuningPlatformMinFifoTime(inputs->comm, tuning->algo, tuning->proto, &mftd);
+    if (tuning->nChannels < mftd.CTAsaturationPoint)
+      pipeline->minFifoStepTime = mftd.minFifoTime + (mftd.saturatedFifoTime - mftd.minFifoTime) *
+                                                       ((float)tuning->nChannels / mftd.CTAsaturationPoint);
+    else pipeline->minFifoStepTime = mftd.saturatedFifoTime * ((float)tuning->nChannels / mftd.CTAsaturationPoint);
+  } else {
+    pipeline->minFifoStepTime = 0.;
+  }
   return ncclSuccess;
 }
 
@@ -91,8 +101,7 @@ static inline ncclResult_t ncclTuningPipelineRingComputePipeline(struct ncclTuni
 
   size_t chunkWorkSize = pipeline->channelSize;
 
-  if (tuning->algo == NCCL_ALGO_RING && (inputs->func == ncclFuncAllReduce || inputs->func == ncclFuncAllGather ||
-                                         inputs->func == ncclFuncReduceScatter)) {
+  if (tuning->algo == NCCL_ALGO_RING && isRingSharded(inputs)) {
     size_t elementSize = ncclTypeSize(inputs->datatype);
 
     size_t elements = DIVUP(pipeline->channelSize, elementSize);
@@ -111,7 +120,8 @@ static inline ncclResult_t ncclTuningPipelineRingComputePipeline(struct ncclTuni
   if (pipeline->fifoStepsNeeded < NCCL_STEPS) pipeline->fifoStepsNeeded = 0;
 
   // LL and LL128 behave like a full pipeline in 1 domains
-  if (inputs->comm->nNodes == 1 && (tuning->proto == NCCL_PROTO_LL || tuning->proto == NCCL_PROTO_LL128)) {
+  if (inputs->comm->nNodes == 1 && (tuning->proto == NCCL_PROTO_LL || tuning->proto == NCCL_PROTO_LL128) &&
+      isRingSharded(inputs)) {
     pipeline->sliceSize = std::min(pipeline->sliceSize, (size_t)ncclProtoGrainSize(tuning->proto));
   }
 
@@ -126,9 +136,7 @@ static inline ncclResult_t ncclTuningPipelineRingComputePipeline(struct ncclTuni
     pipeline->nSlices -= 1; // ghost slice accounting
 
   // maxMode assumes per-rank shards move as independent pipelines; Broadcast/Reduce are a single true pipeline.
-  if (tuning->proto == NCCL_PROTO_SIMPLE &&
-      (inputs->func == ncclFuncAllReduce || inputs->func == ncclFuncAllGather || inputs->func == ncclFuncReduceScatter))
-    pipeline->maxMode = true;
+  if (tuning->proto == NCCL_PROTO_SIMPLE && isRingSharded(inputs)) pipeline->maxMode = true;
 
   return ncclSuccess;
 }

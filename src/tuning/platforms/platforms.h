@@ -77,6 +77,9 @@ static ncclResult_t ncclTuningPlatformGetInterLatFactor(const struct ncclComm* c
 
 static ncclResult_t ncclTuningPlatformEnqueueTuningConstants(struct ncclTuningInput_t* const input,
                                                              struct ncclTuningResult_t* const result) {
+  if (RUBIN_AND_LATER(input->comm->minCompCap)) {
+    NCCLCHECK(ncclTuningRubinEnqueueTuningConstants(input, result));
+  }
   return ncclSuccess;
 }
 

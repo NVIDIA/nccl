@@ -204,4 +204,17 @@ static ncclResult_t ncclTuningRubinNVLSCostConstants(const struct ncclComm* /*co
   return ncclSuccess;
 }
 
+static ncclResult_t ncclTuningRubinEnqueueTuningConstants(struct ncclTuningInput_t* const input,
+                                                          struct ncclTuningResult_t* const result) {
+  int algo = result->algo;
+  int proto = result->proto;
+  if (result->symKernelId != ncclSymkKernelId_Count && ((ncclGenkKernelMask() >> result->symKernelId & 1) != 0)) {
+    NCCLCHECK(ncclGenkGetAlgorithmProtocol((enum ncclSymkKernelId)result->symKernelId, &algo, &proto));
+  }
+  if (algo == NCCL_ALGO_RING && proto == NCCL_PROTO_SIMPLE &&
+      (input->func == ncclFuncReduce || input->func == ncclFuncBroadcast)) {
+    input->tuningConstants.hwLatencies[NCCL_HW_NVLINK][algo][proto] += 170;
+  }
+  return ncclSuccess;
+}
 #endif // NCCL_TUNING_PLATFORM_RUBIN_H_

@@ -1387,6 +1387,9 @@ static ncclResult_t sendProxyProgress(struct ncclProxyState* proxyState, struct 
   if (args->state == ncclProxyOpProgress) {
     int p = args->protocol;
     int maxDepth = std::min(NCCL_STEPS, NCCL_SHARED_STEPS / args->nsubs);
+    // P2P sends fan out over many peers: advance each sub one stage per pass to spread progress across them.
+    // Collective connections have few peers and deep pipelines, so they complete all stages in one pass.
+    bool p2p = args->pattern == ncclPatternSend;
     for (int s = 0; s < args->nsubs; s++) {
       struct ncclProxySubArgs* sub = args->subs + s;
       int postedStepId = sub->posted;
@@ -1418,6 +1421,7 @@ static ncclResult_t sendProxyProgress(struct ncclProxyState* proxyState, struct 
         }
         ncclProfilerRecordProxyStepEventState(s, args, postedStepId, ncclProfilerProxyStepSendGPUWait);
         args->idle = 0;
+        if (p2p) continue;
       }
       // Check whether we received data from the GPU and send it to the network
       if (sub->transmitted < sub->posted && sub->transmitted < sub->done + NCCL_STEPS) {
@@ -1491,6 +1495,7 @@ static ncclResult_t sendProxyProgress(struct ncclProxyState* proxyState, struct 
               sub->transmitted += args->sliceSteps;
               ncclProfilerRecordProxyStepEventState(s, args, transmittedStepId, ncclProfilerProxyStepSendWait);
               args->idle = 0;
+              if (p2p) continue;
             }
           }
         }

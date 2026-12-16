@@ -388,6 +388,7 @@ struct alignas(32) ncclIbNetCommBase {
   // Track necessary remDevInfo here
   int nRemDevs;
   bool remOooRq;
+  int32_t remTag;
   bool localOooRq;
   int recvMatchingScheme;
   int nDataQps;
@@ -755,7 +756,9 @@ ncclResult_t ncclIbGetProperties(int dev, ncclNetProperties_t* props);
 ncclResult_t ncclIbGetPhysProperties(int dev, ncclNetProperties_t* props);
 ncclResult_t ncclIbListen(void* ctx, int dev, void* opaqueHandle, void** listenComm);
 ncclResult_t ncclIbConnectImpl(void* ctx, int dev, void* opaqueHandle, void** sendComm,
-                               ncclNetDeviceHandle_t** sendDevComm, int nQpsPerDev, int envTrafficClass);
+                               ncclNetDeviceHandle_t** sendDevComm, int nQpsPerDev, int envTrafficClass,
+                               int32_t connTag = -1);
+ncclResult_t ncclIbConnectAbort(void* sendComm);
 ncclResult_t ncclIbConnect(void* ctx, int dev, void* opaqueHandle, void** sendComm,
                            ncclNetDeviceHandle_t** sendDevComm);
 ncclResult_t ncclIbAcceptImpl(void* listenComm, void** recvComm, ncclNetDeviceHandle_t** recvDevComm, int nQpsPerDev);

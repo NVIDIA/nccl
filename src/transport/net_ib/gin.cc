@@ -581,6 +581,105 @@ static ncclResult_t ncclRmaIbProxyCommitWrs(struct ncclRmaIbProxyCtx* ctx, int n
 
 ncclResult_t ncclRmaIbProxyDestroyContext(void* rmaCtx);
 
+static bool ncclRmaIbProxyPeerWanted(ncclRmaConfig_t* config, int rank, int peer) {
+  return peer == rank || (config->peerArrayCount > 0 &&
+                          bsearch(&peer, config->peerArray, config->peerArrayCount, sizeof(int), compareInts));
+}
+
+static ncclResult_t ncclRmaIbProxyConnectPeers(struct ncclGinIbCollComm* cComm, ncclRmaConfig_t* config, void* lComm,
+                                               char* handles, struct ncclRmaIbProxyCtx* rmaProxyCtx) {
+  ncclResult_t ret = ncclSuccess;
+  static const int MAX_ACTIVE_CONNECTS = 64;
+  const int nranks = cComm->nranks, nCtx = config->nContexts;
+  const int trafficClass = ncclParamGinIbTc() != NCCL_PARAM_VAL_AUTO ? ncclParamGinIbTc() : ncclParamIbTc();
+  int nActive = 0;
+  int next = 0;
+  int nConns = 0;
+  int nConnDone = 0;
+  int nAcceptDone = 0;
+  struct {
+    int peer, ctx;
+    char handle[NCCL_NET_HANDLE_MAXSIZE];
+  } active[MAX_ACTIVE_CONNECTS];
+
+  // Calculate the number of expected connections
+  for (int p = 0; p < nranks; p++) {
+    if (ncclRmaIbProxyPeerWanted(config, cComm->rank, p)) {
+      nConns += nCtx;
+    }
+  }
+
+  while (nConnDone < nConns || nAcceptDone < nConns) {
+    // Start connects (staggered over targets) while there is room in the window.
+    while (nActive < MAX_ACTIVE_CONNECTS && next < nranks * nCtx) {
+      int ctx = next / nranks;
+      int peer = (cComm->rank + next % nranks) % nranks;
+      next++;
+
+      if (!ncclRmaIbProxyPeerWanted(config, cComm->rank, peer)) {
+        continue;
+      }
+
+      active[nActive].peer = peer;
+      active[nActive].ctx = ctx;
+      memcpy(active[nActive].handle, handles + NCCL_NET_HANDLE_MAXSIZE * peer, NCCL_NET_HANDLE_MAXSIZE);
+      nActive++;
+    }
+
+    for (int a = 0; a < nActive;) {
+      void** sendComm = &rmaProxyCtx[active[a].ctx].fullSendComm[active[a].peer];
+      // *sendComm is set while the connect is in progress; ncclSuccess means it completed.
+      ncclResult_t connRet = ncclIbConnectImpl(cComm->ctx, cComm->dev, active[a].handle, sendComm, NULL,
+                                               /*nQpsPerDev*/ 1, trafficClass, cComm->rank * nCtx + active[a].ctx);
+      if (connRet != ncclSuccess && connRet != ncclInProgress) {
+        ret = connRet;
+        goto fail;
+      }
+      if (connRet == ncclSuccess) {
+        active[a] = active[--nActive];
+        nConnDone++;
+      } else {
+        a++;
+      }
+    }
+
+    if (nAcceptDone < nConns) {
+      void* recvComm = NULL;
+      NCCLCHECKGOTO(ncclIbAcceptImpl(lComm, &recvComm, NULL, /*nQpsPerDev*/ 1), ret, fail);
+      if (recvComm != NULL) {
+        uint32_t tag = (uint32_t)((struct ncclIbRecvComm*)recvComm)->base.remTag;
+        uint32_t srcRank = tag / nCtx;
+        uint32_t ctx_idx = tag % nCtx;
+        if (srcRank >= (uint32_t)nranks || !ncclRmaIbProxyPeerWanted(config, cComm->rank, srcRank) ||
+            rmaProxyCtx[ctx_idx].fullRecvComm[srcRank]) {
+          WARN("NET/IB/GIN: rank %d accepted an unexpected proxy connection (tag %u)", cComm->rank, tag);
+          ncclNetIb.closeRecv(recvComm);
+          ret = ncclInternalError;
+          goto fail;
+        }
+        rmaProxyCtx[ctx_idx].fullRecvComm[srcRank] = recvComm;
+        nAcceptDone++;
+      }
+    }
+
+    if (ncclGinIbAborted(cComm->abortFlag)) {
+      INFO(NCCL_NET, "NET/IB/GIN: proxy context connect aborted on rank %d/%d", cComm->rank, nranks);
+      ret = ncclInternalError;
+      goto fail;
+    }
+  }
+
+  return ncclGinIbP2PBarrier(cComm);
+
+fail:
+  for (int a = 0; a < nActive; a++) {
+    void** sendComm = &rmaProxyCtx[active[a].ctx].fullSendComm[active[a].peer];
+    ncclIbConnectAbort(*sendComm);
+    *sendComm = NULL;
+  }
+  return ret;
+}
+
 ncclResult_t ncclRmaIbProxyCreateContext(void* collComm, ncclRmaConfig_t* config, void** rmaCtx) {
   ncclResult_t ret = ncclSuccess;
   struct ncclGinIbCollComm* cComm = (struct ncclGinIbCollComm*)collComm;
@@ -620,45 +719,8 @@ ncclResult_t ncclRmaIbProxyCreateContext(void* collComm, ncclRmaConfig_t* config
     NCCLCHECKGOTO(ncclIbMalloc((void**)&gc->fullRecvComm, sizeof(void*) * nranks), ret, end);
     gc->rank = cComm->rank;
     gc->wrBatchsize = (int)wrBatchsize;
-
-    // iterate through all ranks and barrier on each round to handle non-uniform peer counts across ranks.
-    for (int i = 0; i < nranks; i++) {
-      int connectPeer = (cComm->rank + i) % nranks;
-      int acceptPeer = (cComm->rank - i + nranks) % nranks;
-
-      // Always connect to self. The self-QP in self-recvComm is used in iFlush.
-      bool wantConnect = (connectPeer == cComm->rank);
-      bool wantAccept = (acceptPeer == cComm->rank);
-
-      if (config->peerArrayCount > 0) {
-        wantConnect |= (bool)bsearch(&connectPeer, config->peerArray, config->peerArrayCount, sizeof(int), compareInts);
-        wantAccept |= (bool)bsearch(&acceptPeer, config->peerArray, config->peerArrayCount, sizeof(int), compareInts);
-      }
-
-      // gc->fullSendComm[connectPeer] is set while the connect is in progress
-      bool sendDone;
-      sendDone = !wantConnect;
-      do {
-        if (!sendDone) {
-          ret = ncclIbConnectImpl(cComm->ctx, cComm->dev, handles + NCCL_NET_HANDLE_MAXSIZE * connectPeer,
-                                  &gc->fullSendComm[connectPeer], NULL, /*nQpsPerDev*/ 1,
-                                  ncclParamGinIbTc() != NCCL_PARAM_VAL_AUTO ? ncclParamGinIbTc() : ncclParamIbTc());
-          if (ret != ncclSuccess && ret != ncclInProgress) goto end;
-          sendDone = (ret == ncclSuccess);
-        }
-        if (wantAccept && gc->fullRecvComm[acceptPeer] == NULL) {
-          NCCLCHECKGOTO(ncclIbAcceptImpl(lComm, &gc->fullRecvComm[acceptPeer], NULL, /*nQpsPerDev*/ 1), ret, end);
-        }
-        if (ncclGinIbAborted(cComm->abortFlag)) {
-          INFO(NCCL_NET, "NET/IB/GIN: proxy context connect aborted on rank %d/%d (peers %d/%d)", cComm->rank, nranks,
-               connectPeer, acceptPeer);
-          ret = ncclInternalError;
-          goto end;
-        }
-      } while (!sendDone || (wantAccept && gc->fullRecvComm[acceptPeer] == NULL));
-      NCCLCHECKGOTO(ncclGinIbP2PBarrier(cComm), ret, end);
-    }
   }
+  NCCLCHECKGOTO(ncclRmaIbProxyConnectPeers(cComm, config, lComm, handles, rmaProxyCtx), ret, end);
 
 end:
   free(handles);

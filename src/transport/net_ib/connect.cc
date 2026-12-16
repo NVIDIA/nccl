@@ -71,6 +71,7 @@ extern int64_t ncclParamIbOooRq();
 
 struct ncclIbDevExtraProps {
   bool oooRq;
+  int32_t tag;
 };
 
 struct ncclIbHandle {
@@ -110,11 +111,17 @@ ncclResult_t ncclIbInitCommDevBase(int ibDevN, struct ncclIbNetCommDevBase* base
 }
 
 ncclResult_t ncclIbDestroyBase(struct ncclIbNetCommDevBase* base) {
-  NCCLCHECK(wrap_ibv_destroy_cq(base->cq));
+  if (base->cq != NULL) {
+    NCCLCHECK(wrap_ibv_destroy_cq(base->cq));
+    base->cq = NULL;
+  }
 
-  std::lock_guard<std::mutex> lock(ncclIbDevs[base->ibDevN].mutex);
-  if (0 == --ncclIbDevs[base->ibDevN].pdRefs) {
-    NCCLCHECK(wrap_ibv_dealloc_pd(ncclIbDevs[base->ibDevN].pd));
+  if (base->pd != NULL) {
+    std::lock_guard<std::mutex> lock(ncclIbDevs[base->ibDevN].mutex);
+    if (0 == --ncclIbDevs[base->ibDevN].pdRefs) {
+      NCCLCHECK(wrap_ibv_dealloc_pd(ncclIbDevs[base->ibDevN].pd));
+    }
+    base->pd = NULL;
   }
   return ncclSuccess;
 }
@@ -853,7 +860,8 @@ void ncclIbSetTrafficClass(void* ctx, int trafficClass) {
 }
 
 ncclResult_t ncclIbConnectImpl(void* ctx, int dev, void* opaqueHandle, void** sendComm,
-                               ncclNetDeviceHandle_t** /*sendDevComm*/, int nQpsPerDev, int envTrafficClass) {
+                               ncclNetDeviceHandle_t** /*sendDevComm*/, int nQpsPerDev, int envTrafficClass,
+                               int32_t connTag) {
   ncclResult_t ret = ncclSuccess;
   struct ncclIbHandle* handle = (struct ncclIbHandle*)opaqueHandle;
 
@@ -913,6 +921,8 @@ ib_connect_check:
   memcpy(stage->buffer, &mergedDev->vProps, sizeof(ncclNetVDeviceProps_t));
 
   struct ncclIbDevExtraProps exProps;
+  memset(&exProps, 0, sizeof(exProps));
+  exProps.tag = connTag;
   exProps.oooRq = true;
   for (int i = 0; i < mergedDev->vProps.ndevs; i++) {
     int ibDevN = mergedDev->vProps.devs[i];
@@ -1153,6 +1163,11 @@ fail:
   stage->buffer = NULL;
   stage->state = ncclIbCommStateStart;
   return ret;
+}
+
+ncclResult_t ncclIbConnectAbort(void* sendComm) {
+  // The comm holds the connect state while the connect is in progress; closing it also releases that state.
+  return ncclIbCloseSend(sendComm);
 }
 
 ncclResult_t ncclIbConnect(void* ctx, int dev, void* opaqueHandle, void** sendComm,
@@ -1501,6 +1516,7 @@ ib_recv_dev_list:
 
   memcpy(&exProps, (char*)stage->buffer + sizeof(ncclNetVDeviceProps_t), sizeof(exProps));
   rComm->base.remOooRq = exProps.oooRq;
+  rComm->base.remTag = exProps.tag;
 
   // Reduce the physical device list and store in the connection base
   struct ncclIbMergedDev* mergedDev;

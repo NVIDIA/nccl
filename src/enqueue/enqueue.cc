@@ -3447,6 +3447,7 @@ static ncclResult_t rawTaskAppend(struct ncclComm* comm, struct ncclInfo* info) 
     t->coll.opDev = opDev;
     t->coll.stream = info->stream;
     t->coll.algMask = algMask;
+    t->coll.aggIsolate = ncclCollConfigNeedAggIsolate(&info->collConfig);
     if (info->coll == ncclFuncBroadcast && rawBcastCanMerge(comm, info)) {
       ncclIntruQueueEnqueue(&(*rtq->bcastQueue)[info->root], t);
     } else {

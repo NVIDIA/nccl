@@ -234,8 +234,7 @@ static ncclResult_t symSchedEnqueueKernelTask(struct ncclComm* comm, struct nccl
   bool isUngroupedKernel = ((1ull << symKernelId) & (ncclSymkLLKernelMask() | ncclSymkCftAGKernelMask())) != 0;
   // A task with per-call CTA bounds, algorithm selection, launch-completion event or a non-default
   // CTA policy also gets its own group, so its configuration applies to its launch only.
-  bool isolate =
-    ncclCollConfigNeedAggIsolate(&taskInfo->raw->collConfig) || taskInfo->tuningIn.CTAPolicy != comm->config.CTAPolicy;
+  bool isolate = raw->aggIsolate || taskInfo->tuningIn.CTAPolicy != comm->config.CTAPolicy;
   key.groupSeq = (isUngroupedKernel || isolate) ? ++streamPlan->groupSeq : 0;
 
   auto inserted = streamPlan->kernelTaskGroup.emplace(key, ncclSymSchedTaskQueue{});

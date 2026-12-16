@@ -39,6 +39,8 @@ struct ncclRawTaskColl {
   struct ncclDevRedOpFull opDev;
   cudaStream_t stream;
   ncclTuningMask algMask;
+  // Resolve while caller-owned config strings are valid, before the API returns.
+  bool aggIsolate;
 };
 
 // Per-root contribution stored when merging broadcasts into an AllGatherV.

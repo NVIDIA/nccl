@@ -66,7 +66,7 @@ static ncclResult_t fillCollTaskFromRaw(struct ncclComm* comm, struct ncclTaskTu
   const ncclCollConfig_t* cfg = &tInfo->raw->collConfig;
   bool ctaPolicyEnvOverridden = ncclGetEnvCtaPolicy() != NCCL_CONFIG_UNDEF_INT;
   task->CTAPolicy = ncclCollConfigResolveCTAPolicy(cfg->CTAPolicy, comm->config.CTAPolicy, ctaPolicyEnvOverridden);
-  task->aggIsolate = ncclCollConfigNeedAggIsolate(cfg) || task->CTAPolicy != comm->config.CTAPolicy;
+  task->aggIsolate = raw->aggIsolate || task->CTAPolicy != comm->config.CTAPolicy;
   NCCL_CONFIG_SET(task, minCTAs, ncclParamMinCTAs(), cfg->minCTAs, comm->config.minCTAs, 1, MAXCHANNELS);
   NCCL_CONFIG_SET(task, maxCTAs, ncclParamMaxCTAs(),
                   (std::min(cfg->maxCTAs, comm->config.maxCTAs)) /* clamp config's maxCTAs by comm's */,

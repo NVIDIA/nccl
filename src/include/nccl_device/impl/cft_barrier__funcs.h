@@ -57,11 +57,8 @@ NCCL_DEVICE_INLINE void ncclCftBarrierSession<Coop>::arrive(Coop, cuda::memory_o
     ncclMemFence(coop, nccl::utility::releaseOrderOf(order), producer, consumer, ncclMemFenceScope::Sys);
 
     // Push generic proxy shared memory updates to point of consistency for fabric proxy access
-    if (!(order == cuda::memory_order_release && producer == ncclMemProxyType::Generic &&
-          consumer == ncclMemProxyType::Fabric)) {
-      ncclMemFence(coop, cuda::memory_order_release, ncclMemProxyType::Generic, ncclMemProxyType::Fabric,
-                   ncclMemFenceScope::Cta);
-    }
+    ncclMemFence(coop, cuda::memory_order_release, ncclMemProxyType::Generic, ncclMemProxyType::Fabric,
+                 ncclMemFenceScope::Cta);
 
     ncclCftLeId leId;
     size_t leOffset;

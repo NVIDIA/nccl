@@ -436,10 +436,10 @@ class _NcclIrBarrierSession(_NativeStructMemoryMixin):
 class _NcclGinRequestT(_NativeStructMemoryMixin):
     """Opaque ``ncclGinRequest_t`` storage declared in ``nccl_device/core.h``."""
 
-    _nbytes = 16
+    _nbytes = 32
     _memory_alignment = 8
 
-    opaque: _array_type(cutlass.Uint64, 2)
+    opaque: _array_type(cutlass.Uint64, 4)
 
 
 @cute.native_struct

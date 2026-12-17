@@ -305,6 +305,49 @@ static ncclResult_t prepareTaskTuningInfo(struct ncclComm* comm, struct ncclRawT
   return ncclSuccess;
 }
 
+bool ncclTaskTuningIsolated(const struct ncclComm* comm, const struct ncclTaskTuningInfo* tInfo) {
+  return tInfo->raw->coll.aggIsolate || tInfo->tuningIn.CTAPolicy != comm->config.CTAPolicy;
+}
+
+bool ncclTaskTuningAggregateCompLess(const struct ncclTaskTuningInfo* a, const struct ncclTaskTuningInfo* b) {
+  const ncclTuningInput_t& x = a->tuningIn;
+  const ncclTuningInput_t& y = b->tuningIn;
+  if (x.func != y.func) return x.func < y.func;
+  if (x.devRedOp != y.devRedOp) return x.devRedOp < y.devRedOp;
+  if (x.datatype != y.datatype) return x.datatype < y.datatype;
+  return x.nBytes < y.nBytes;
+}
+
+size_t ncclTaskTuningAggregate(const struct ncclTaskTuningInfo* const* tasks, size_t nTasks,
+                               ncclTuningInput_t* aggregate) {
+  const ncclTuningInput_t& head = tasks[0]->tuningIn;
+  size_t n = 1;
+
+  // The fields that are not combined below come from the smallest collective.
+  *aggregate = head;
+  while (n < nTasks) {
+    const ncclTuningInput_t& in = tasks[n]->tuningIn;
+    if (in.func != head.func || in.devRedOp != head.devRedOp || in.datatype != head.datatype ||
+        in.nBytes >= 4 * head.nBytes) {
+      break;
+    }
+    aggregate->count += in.count;
+    aggregate->nBytes += in.nBytes;
+    aggregate->countMax = std::max(aggregate->countMax, in.countMax);
+    // The tuning of the aggregate goes to all its collectives, so each of them has to allow it, and
+    // it may rely on registered buffers and on CollNet only when all of them have them. CollNet
+    // support depends on the host reduction, and several of them share a device reduction.
+    aggregate->tuningMask &= in.tuningMask;
+    aggregate->regBuff = aggregate->regBuff && in.regBuff;
+    aggregate->collNetSupport = aggregate->collNetSupport && in.collNetSupport;
+    n++;
+  }
+  aggregate->nWorks = (int)n;
+  // inPlace describes the buffers of a single collective.
+  if (n > 1) aggregate->inPlace = 0;
+  return n;
+}
+
 ncclResult_t ncclTaskPreTuning(struct ncclComm* comm, struct ncclRawTaskQueue* rtq,
                                struct ncclTaskTuningInfoQueue* tiq) {
   struct ncclRawTask* raw;

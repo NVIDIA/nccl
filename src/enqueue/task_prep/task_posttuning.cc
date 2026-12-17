@@ -396,7 +396,7 @@ static void fuseLegacySymTasks(struct ncclComm* comm,
     struct ncclTaskColl* head = ncclIntruQueueDequeue(tasks);
     struct ncclIntruQueue<struct ncclTaskColl, &ncclTaskColl::next> launch;
     struct ncclIntruQueue<struct ncclTaskColl, &ncclTaskColl::next> others;
-    int sumChannels = head->nMaxChannels;
+    int nChannels = head->nMaxChannels;
     int nWarps = head->nWarps;
 
     ncclIntruQueueConstruct(&launch);
@@ -424,7 +424,7 @@ static void fuseLegacySymTasks(struct ncclComm* comm,
           task->eActivationMask &= head->eActivationMask | ~ncclProfileKernelPhase;
           task->isSymLast = 0;
           ncclIntruQueueEnqueue(&launch, task);
-          sumChannels += task->nMaxChannels;
+          nChannels = std::max(nChannels, (int)task->nMaxChannels);
           nWarps = std::max(nWarps, (int)task->nWarps);
         } else {
           ncclIntruQueueEnqueue(&others, task);
@@ -436,11 +436,12 @@ static void fuseLegacySymTasks(struct ncclComm* comm,
     }
 
     if (launch.nElems > 1) {
-      // Each task was tuned alone. The launch gets the channels its tasks would use in separate
-      // launches, within the channels GenK has resources for (see ncclGenkInitDevComm), and the
-      // largest thread count, which every task of the same kernel can run with. Every task
-      // carries them, as the profiler reports each task's thread count.
-      int const nChannels = std::min(sumChannels, std::min(comm->nChannels, comm->config.maxCTAs));
+      // The tasks share the channels of the launch. Tasks tuned as one aggregate each carry the
+      // channel count tuned for all of them, so the launch takes the largest count of its tasks,
+      // within the channels GenK has resources for (see ncclGenkInitDevComm), and the largest
+      // thread count, which every task of the same kernel can run with. Every task carries them,
+      // as the profiler reports each task's thread count.
+      nChannels = std::min(nChannels, std::min(comm->nChannels, comm->config.maxCTAs));
       for (struct ncclTaskColl* task = ncclIntruQueueHead(&launch); task != nullptr; task = task->next) {
         task->nMaxChannels = nChannels;
         task->nWarps = nWarps;

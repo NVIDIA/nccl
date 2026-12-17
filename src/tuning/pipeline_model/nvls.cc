@@ -91,6 +91,8 @@ static int ncclTuningPipelineNVLSIsValid(struct ncclTuningInput_t* const inputs,
   if (inputs->func != ncclFuncAllReduce && inputs->comm->graphs[tuning->algo].nChannels > NCCL_MAX_NVLS_ARITY) return 0;
   if (inputs->func != ncclFuncAllReduce && inputs->comm->localRanks > NCCL_MAX_NVLS_ARITY) return 0;
   if (!inputs->collNetSupport && inputs->comm->nNodes > 1) return 0;
+  // As in tuning/nvls.cc: PreMulSum has not been tested on multi-node NVLS (with CollNet), so it is left off there.
+  if (inputs->devRedOp == ncclDevPreMulSum && inputs->comm->nNodes > 1) return 0;
 
   return 1;
 }

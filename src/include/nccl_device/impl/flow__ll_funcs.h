@@ -16,13 +16,14 @@
 NCCL_DEVICE_INLINE uint64_t ncclFlowLLLoad(ncclLLFifoLine* src, uint32_t flag, uint32_t* abortFlag) {
   uint32_t data1, flag1, data2, flag2;
   uint32_t spins = 0;
-  do {
+  while (true) {
     asm volatile("ld.volatile.global.v4.u32 {%0,%1,%2,%3}, [%4];"
                  : "=r"(data1), "=r"(flag1), "=r"(data2), "=r"(flag2)
                  : "l"(&src->i4)
                  : "memory");
+    if (flag1 == flag && flag2 == flag) break;
     if (nccl::utility::testAbort(abortFlag, spins)) break;
-  } while (flag1 != flag || flag2 != flag);
+  }
   return data1 + ((uint64_t)data2 << 32);
 }
 
@@ -154,8 +155,8 @@ NCCL_DEVICE_INLINE void ncclFlowBase<Backend, SlicesPerChunk, MaxPeers>::process
   assert(0 < nDst + chunkSendPeers);
 
   if (isWorker) {
-    constexpr int SendSlots = (MaxPeers == 1) ? NCCL_FLOW_MAX_PEERS : ((Send && MaxSend > 0) ? MaxSend : 1);
-    constexpr int RecvSlots = (MaxPeers == 1) ? NCCL_FLOW_MAX_PEERS : ((Recv && MaxRecv > 0) ? MaxRecv : 1);
+    constexpr int SendSlots = (Send && MaxSend > 0) ? MaxSend : 1;
+    constexpr int RecvSlots = (Recv && MaxRecv > 0) ? MaxRecv : 1;
     void* sendBuf[SendSlots];
     void* recvBuf[RecvSlots];
     uint32_t sendFlag[SendSlots], recvFlag[RecvSlots];
@@ -169,26 +170,26 @@ NCCL_DEVICE_INLINE void ncclFlowBase<Backend, SlicesPerChunk, MaxPeers>::process
     }
     workers.sync();
     if NCCL_IF_CONSTEXPR (Send) {
-      if (MaxPeers > 1 && MaxSend == 1) {
+      if NCCL_IF_CONSTEXPR (MaxSend == 1) {
         if (chunkSendPeers > 0) {
           sendBuf[0] = shmem.sendBuf[0];
           sendFlag[0] = (uint32_t)shmem.sendFlag[0];
         }
       } else {
-        for (int peer = 0; peer < chunkSendPeers && (MaxPeers == 1 || peer < SendSlots); peer++) {
+        for (int peer = 0; peer < chunkSendPeers && peer < SendSlots; peer++) {
           sendBuf[peer] = shmem.sendBuf[peer];
           sendFlag[peer] = (uint32_t)shmem.sendFlag[peer];
         }
       }
     }
     if NCCL_IF_CONSTEXPR (Recv) {
-      if (MaxPeers > 1 && MaxRecv == 1) {
+      if NCCL_IF_CONSTEXPR (MaxRecv == 1) {
         if (chunkRecvPeers > 0) {
           recvBuf[0] = shmem.recvBuf[0];
           recvFlag[0] = (uint32_t)shmem.recvFlag[0];
         }
       } else {
-        for (int peer = 0; peer < chunkRecvPeers && (MaxPeers == 1 || peer < RecvSlots); peer++) {
+        for (int peer = 0; peer < chunkRecvPeers && peer < RecvSlots; peer++) {
           recvBuf[peer] = shmem.recvBuf[peer];
           recvFlag[peer] = (uint32_t)shmem.recvFlag[peer];
         }
@@ -213,34 +214,43 @@ NCCL_DEVICE_INLINE void ncclFlowBase<Backend, SlicesPerChunk, MaxPeers>::process
       int const lineElts = EltPerLine < remainingElts ? EltPerLine : remainingElts;
       uint64_t data;
       bool dataValid = (nSrc != 0);
+      ncclFlowLLDataLoader<T> loader;
       if (dataValid) {
-        ncclFlowLLDataLoader<T> loader;
         loader.begin(src, lineElts, srcMisalign4);
         src += eltIncrement;
-        data = loader.finish();
       }
       if NCCL_IF_CONSTEXPR (Recv) {
-        if (MaxPeers > 1 && MaxRecv == 1) {
+        if NCCL_IF_CONSTEXPR (MaxRecv == 1) {
           if (chunkRecvPeers > 0) {
             uint64_t const peerData = ncclFlowLLLoad((ncclLLFifoLine*)recvBuf[0] + line, recvFlag[0], abortFlag);
-            data = dataValid ? backend.operations.reducePacked(redOp, peerData, data) : peerData;
+            data = dataValid ? backend.operations.reducePacked(redOp, peerData, loader.finish()) : peerData;
             dataValid = true;
+          } else if (dataValid) {
+            data = loader.finish();
           }
         } else {
-          for (int peer = 0; peer < chunkRecvPeers && (MaxPeers == 1 || peer < RecvSlots); peer++) {
+          bool needFinish = dataValid;
+          for (int peer = 0; peer < chunkRecvPeers && peer < RecvSlots; peer++) {
             uint64_t const peerData = ncclFlowLLLoad((ncclLLFifoLine*)recvBuf[peer] + line, recvFlag[peer], abortFlag);
+            if (needFinish) {
+              data = loader.finish();
+              needFinish = false;
+            }
             data = dataValid ? backend.operations.reducePacked(redOp, peerData, data) : peerData;
             dataValid = true;
           }
+          if (needFinish) data = loader.finish();
         }
+      } else if (dataValid) {
+        data = loader.finish();
       }
       if NCCL_IF_CONSTEXPR (Send) {
-        if (MaxPeers > 1 && MaxSend == 1) {
+        if NCCL_IF_CONSTEXPR (MaxSend == 1) {
           if (chunkSendPeers > 0) {
             ncclFlowLLStore((ncclLLFifoLine*)sendBuf[0] + line, data, sendFlag[0]);
           }
         } else {
-          for (int peer = 0; peer < chunkSendPeers && (MaxPeers == 1 || peer < SendSlots); peer++) {
+          for (int peer = 0; peer < chunkSendPeers && peer < SendSlots; peer++) {
             ncclFlowLLStore((ncclLLFifoLine*)sendBuf[peer] + line, data, sendFlag[peer]);
           }
         }
@@ -252,14 +262,14 @@ NCCL_DEVICE_INLINE void ncclFlowBase<Backend, SlicesPerChunk, MaxPeers>::process
     }
 
     if NCCL_IF_CONSTEXPR (Send) {
-      if (MaxPeers > 1 && MaxSend == 1) {
+      if NCCL_IF_CONSTEXPR (MaxSend == 1) {
         if (chunkSendPeers > 0 && ncclFlowLLNeedsCleanup(sendFlag[0], nSlices)) {
           for (int cleanLine = line; cleanLine < sliceLines; cleanLine += workers.size()) {
             ncclFlowLLStore((ncclLLFifoLine*)sendBuf[0] + cleanLine, 0, sendFlag[0]);
           }
         }
       } else {
-        for (int peer = 0; peer < chunkSendPeers && (MaxPeers == 1 || peer < SendSlots); peer++) {
+        for (int peer = 0; peer < chunkSendPeers && peer < SendSlots; peer++) {
           if (ncclFlowLLNeedsCleanup(sendFlag[peer], nSlices)) {
             for (int cleanLine = line; cleanLine < sliceLines; cleanLine += workers.size()) {
               ncclFlowLLStore((ncclLLFifoLine*)sendBuf[peer] + cleanLine, 0, sendFlag[peer]);

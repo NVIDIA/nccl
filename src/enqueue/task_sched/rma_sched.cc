@@ -1035,8 +1035,6 @@ fail:
   goto exit;
 }
 
-// A capture-local side stream avoids pulling eager work or another graph into
-// an unfinished capture. The event join makes it safe to destroy after recording.
 static ncclResult_t rmaPlanLaunch(struct ncclComm* comm, struct ncclRmaSchedStreamPlan* streamPlan) {
   ncclResult_t ret = ncclSuccess;
   int nRmaCtx = comm->config.numRmaCtx;
@@ -1054,11 +1052,11 @@ static ncclResult_t rmaPlanLaunch(struct ncclComm* comm, struct ncclRmaSchedStre
   }
   if (nProxy == 0 && nCe == 0) return ncclSuccess;
 
-  // Match the legacy transport overlap for puts and waits. Captured CE waits
-  // also send acknowledgments, which must not be held up by a network wait.
+  // Captured CE waits send acknowledgments needed by subsequent puts.
   if (nProxy > 0 && nCe > 0) {
     ceStream = comm->rmaState.rmaCeState.ceStream;
     if (streamPlan->captured) {
+      // A stream remains in its capture until cudaStreamEndCapture.
       CUDACHECKGOTO(cudaStreamCreateWithFlags(&captureCeStream, cudaStreamNonBlocking), ret, fail);
       ceStream = captureCeStream;
     }
@@ -1097,7 +1095,7 @@ exit:
   }
   return ret;
 fail:
-  // Preserve the launch error while making a best effort to rejoin the branch.
+  // Cleanup must preserve the launch error.
   if (forked) {
     CUDACHECKIGNORE(cudaEventRecord(ceEvent, ceStream));
     CUDACHECKIGNORE(cudaStreamWaitEvent(stream, ceEvent, 0));

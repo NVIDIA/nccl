@@ -254,6 +254,14 @@ struct ncclTaskColl {
   uint8_t channelLo;
   uint8_t channelHi;
 
+  // Fused grouped reduce-scatter (see ncclPrepareTasks): this task runs its nFusedMembers
+  // member tasks, linked through fusedNext, as one reduce-scatter. fusedTable is the
+  // buffer table work node built for them.
+  struct ncclTaskColl* fusedMembers;
+  struct ncclTaskColl* fusedNext;
+  int nFusedMembers;
+  struct ncclWorkList* fusedTable;
+
   // Per-collective config related members
   bool aggIsolate; // Whether task needs to be isolated from aggregation because of config options.
                    // Config options related to resource and algorithm usually need the isolation.
@@ -367,6 +375,7 @@ struct ncclKernelPlan {
   bool isSymColl;
   bool isCeColl;
   bool isRma;
+  bool hasFusedTable; // a fused reduce-scatter's table is in the work storage
   enum ncclDevWorkStorageType workStorageType;
   bool kernelSpecialized;
   int kernelDynSmem; // only for symmetric kernels

@@ -16,9 +16,9 @@ enum primsMode {
 };
 
 template <typename T, typename RedOp, typename Fan, int Direct, int SlicePerChunk, int StepPerSlice, int Unroll,
-          int P2p, int MultimemSrcs, int MultimemDsts, bool isNetOffload>
+          int P2p, int MultimemSrcs, int MultimemDsts, bool isNetOffload, int MultiBuf>
 class Primitives<T, RedOp, Fan, Direct, ProtoSimple<SlicePerChunk, StepPerSlice, Unroll, MultimemSrcs, MultimemDsts>,
-                 P2p, isNetOffload> {
+                 P2p, isNetOffload, MultiBuf> : public ncclMultiBufHolder<MultiBuf> {
   static constexpr int MaxRecv = Fan::MaxRecv, MaxSend = Fan::MaxSend;
   static constexpr int Input = 0, Output = 1;
   static constexpr int RoleInput = 0x01, RoleOutput = 0x02, RoleWaitRecv = 0x04, RoleWaitSend = 0x08,
@@ -45,6 +45,38 @@ class Primitives<T, RedOp, Fan, Direct, ProtoSimple<SlicePerChunk, StepPerSlice,
   uint32_t connStepSize; // Connection step size in elements
   void* netDeviceHandle;
   uint64_t accSize;
+
+  // MultiBuf: a slice of the virtual pack can span several user buffers. Run one reduceCopy
+  // per piece. The connection side of the slice stays contiguous, so the slice still costs a
+  // single wait/post.
+  template <int Recv, int Send, int Src, int Dst, int SrcBuf, int DstBuf, int PreOpSrcs>
+  __device__ __forceinline__ void multiBufReduceCopy(intptr_t srcIx, intptr_t dstIx, int nelem, bool postOp) {
+    void** srcs = ncclShmem.groups[group].srcs;
+    void** dsts = ncclShmem.groups[group].dsts;
+    int nSrcs = Recv * fan.nrecv() + Src;
+    int nDsts = Send * fan.nsend() + Dst;
+    int srcHint = 0, dstHint = 0;
+    for (int done = 0; done < nelem;) {
+      uint64_t len = nelem - done, left;
+      T* srcPtr = nullptr;
+      T* dstPtr = nullptr;
+      if (Src) {
+        srcPtr = this->mb().template map<T, SrcBuf == Input>(srcIx + done, srcHint, left);
+        len = min(len, left);
+      }
+      if (Dst) {
+        dstPtr = this->mb().template map<T, DstBuf == Input>(dstIx + done, dstHint, left);
+        len = min(len, left);
+      }
+      reduceCopy<Unroll, RedOp, T, MultimemSrcs, Recv + Src, Recv * MaxRecv + Src, MultimemDsts, Send + Dst,
+                 Send * MaxSend + Dst, PreOpSrcs>(
+        tid, nworkers, ncclShmem.groups[group].redOpArgs, postOp, nSrcs,
+        [=] __device__(int i) -> void* { return (Src && i == 0) ? (void*)srcPtr : (void*)((T*)srcs[i] + done); }, nDsts,
+        [=] __device__(int i) -> void* { return (Dst && i == 0) ? (void*)dstPtr : (void*)((T*)dsts[i] + done); },
+        (int)len);
+      done += (int)len;
+    }
+  }
 
   // Don't use barrier 0 as it's used by the final sync
   __device__ void barrier() {
@@ -257,7 +289,10 @@ class Primitives<T, RedOp, Fan, Direct, ProtoSimple<SlicePerChunk, StepPerSlice,
                                                                           ncclShmem.groups[group].dsts, workSize);
         } else if (ncclShmem.groups[group].srcs[0] && ncclShmem.groups[group].dsts[0]) {
           constexpr int PreOpSrcs = SrcBuf != Input ? 0 : 1;
-          if (Send && Dst && ncclShmem.groups[group].dsts[1] == nullptr) {
+          if (MultiBuf && (Src || Dst)) {
+            multiBufReduceCopy<Recv, Send, Src, Dst, SrcBuf, DstBuf, PreOpSrcs>(srcIx + offset, dstIx + offset,
+                                                                                workSize, postOp);
+          } else if (Send && Dst && ncclShmem.groups[group].dsts[1] == nullptr) {
             // this case should only be directCopySend() with registered buffers and send to net peer
             reduceCopy<Unroll, RedOp, T, 0, Recv + Src, Recv * MaxRecv + Src, 0, 1, 1, PreOpSrcs>(
               tid, nworkers, ncclShmem.groups[group].redOpArgs, postOp, Recv * fan.nrecv() + Src,

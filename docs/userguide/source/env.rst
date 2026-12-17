@@ -1698,6 +1698,45 @@ Value accepted
 ^^^^^^^^^^^^^^
 0 or 1. Default value is 0 (disabled).
 
+
+.. _NCCL_GROUP_FUSE_REDUCESCATTER:
+
+NCCL_GROUP_FUSE_REDUCESCATTER
+-----------------------------
+(since 2.33)
+
+Fuse grouped ring ReduceScatter operations. Inside ``ncclGroupStart``/``ncclGroupEnd``, NCCL already
+plans ReduceScatter calls of similar size together, with one algorithm choice for their combined
+size, but runs each as its own ring pass, and calls sharing a channel run one pass after another.
+When enabled, such calls run as a single ring ReduceScatter over a virtual rank-major pack of their
+buffers: the ring's per-step latency is paid once for all of them, with no extra copy. This mostly
+helps many small or medium ReduceScatters per group at large rank counts, as issued by sharded data
+parallel training (for example ``reduce_scatter_tensor_coalesced`` in PyTorch).
+
+Calls are fused only when the Ring algorithm is selected for them, the reduction operation is a
+built-in one, every buffer's per-rank size is a multiple of 16 bytes and at most
+:ref:`NCCL_GROUP_FUSE_MAX_BYTES`, buffers are not registered windows, and all GPUs have compute
+capability 8.0 or later. Calls are also left separate when they would not share channels anyway.
+Results are deterministic, but as with any change of the execution plan they may differ in the last
+bits from the unfused calls (see :ref:`determinism-plan`).
+
+Value accepted
+^^^^^^^^^^^^^^
+0 or 1. Default value is 0 (disabled).
+
+.. _NCCL_GROUP_FUSE_MAX_BYTES:
+
+NCCL_GROUP_FUSE_MAX_BYTES
+-------------------------
+(since 2.33)
+
+Largest per-rank output size, in bytes, of a ReduceScatter that :ref:`NCCL_GROUP_FUSE_REDUCESCATTER`
+may fuse. Larger calls run unfused.
+
+Value accepted
+^^^^^^^^^^^^^^
+Integer value. Default value is 4194304 (4 MiB).
+
 NCCL_WIN_ENABLE
 ---------------------
 (since 2.27)

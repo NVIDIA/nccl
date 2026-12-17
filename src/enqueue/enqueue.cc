@@ -33,6 +33,8 @@
 NCCL_PARAM(L1SharedMemoryCarveout, "L1_SHARED_MEMORY_CARVEOUT", 0);
 NCCL_PARAM(AllgathervEnable, "ALLGATHERV_ENABLE", 1);
 NCCL_PARAM(EnqueueRearchEnable, "ENQUEUE_REARCH_ENABLE", 0);
+NCCL_PARAM(GroupFuseReduceScatter, "GROUP_FUSE_REDUCESCATTER", 0);
+NCCL_PARAM(GroupFuseMaxBytes, "GROUP_FUSE_MAX_BYTES", 4 << 20);
 NCCL_PARAM(SymCeThreshold, "SYM_CE_THRESHOLD", 8 * 1024 * 1024);
 NCCL_PARAM(P2pPerChannelRegNetBw, "P2P_PER_CHANNEL_REG_NET_BW", /*GB/s*/ -1); // -1 = full network bw
 
@@ -250,8 +252,10 @@ static void finishPlan(struct ncclComm* comm, struct ncclKernelPlan* plan) {
   if (plan->isSymColl) return;
   plan->threadPerBlock = std::max(plan->threadPerBlock, NCCL_MIN_NTHREADS);
 
-  // If we can fit everything into the kernel args we do so.
-  if (sizeof(ncclDevKernelArgs) + batchBytes + workBytes <= comm->workArgsBytes) {
+  // If we can fit everything into the kernel args we do so. Plans with a fused reduce-scatter
+  // table stay in the fifo or persistent buffer: the kernel reads the table through a generic
+  // pointer, and kernel parameter space is not generically addressable.
+  if (!plan->hasFusedTable && sizeof(ncclDevKernelArgs) + batchBytes + workBytes <= comm->workArgsBytes) {
     plan->workStorageType = ncclDevWorkStorageTypeArgs;
   }
   plan->kernelArgsSize = sizeof(struct ncclDevKernelArgs) + batchBytes;
@@ -359,6 +363,155 @@ bool ncclTestBudget(struct ncclKernelPlanBudget* budget, int nWorkBatches, ssize
   return ok;
 }
 
+// Grouped reduce-scatter fusion. ncclPrepareTasks already plans a run of grouped collectives of
+// similar size with one algorithm choice for their combined size, but schedules them as separate
+// tasks: each runs its own ring pass, and a channel runs its tasks one after another. A run of
+// ring reduce-scatters can instead execute as one reduce-scatter over a virtual rank-major pack of
+// their buffers (ncclDevMultiBufEntry), paying the ring's per-step latency once for all of them.
+//
+// Every rank must fuse exactly the same tasks, so the decision only uses values that are the same
+// on all ranks: function, operation, datatype, counts, the chosen algorithm and the comm. Per-rank
+// properties such as buffer alignment, in-place use or registration are handled by the kernel.
+#define NCCL_GROUP_FUSE_MAX_BUFFERS 64
+
+static int groupFuseMaxBuffers(struct ncclComm* comm) {
+  // The kernel stages the buffer table in the work storage above the area collective batches
+  // use, which only exists from sm80 on.
+  if (!ncclParamGroupFuseReduceScatter() || comm->minCompCap < 80) return 0;
+  int room = (ncclMaxDevWorkBatchBytes(800) - NCCL_MAX_DEV_WORK_BATCH_BYTES) / sizeof(struct ncclDevMultiBufEntry);
+  return std::min(room, NCCL_GROUP_FUSE_MAX_BUFFERS);
+}
+
+static bool groupFuseEligible(struct ncclTaskColl const* agg, struct ncclTaskColl const* task) {
+  size_t bytes = task->count * ncclTypeSize(task->datatype);
+  // Builtin operations only: a user-created PreMulSum carries a per-task scalar.
+  return task->func == ncclFuncReduceScatter && agg->algorithm == NCCL_ALGO_RING && task->opHost < ncclNumOps &&
+         bytes % 16 == 0 && bytes <= (size_t)ncclParamGroupFuseMaxBytes() && task->sendWin == nullptr &&
+         task->recvWin == nullptr && !task->aggIsolate;
+}
+
+// Whether scheduleCollTasksToPlan() would run two or more of these (unfused) tasks on one channel.
+// Tasks sharing a channel run one ring pass after another, which is the cost fusion removes; when
+// every channel runs at most one of them, they already finish in one parallel pass. This replays the
+// scheduler's channel layout for the tasks on their own.
+static bool groupFuseTasksShareChannel(struct ncclComm* comm, struct ncclTaskColl* head) {
+  int const maxChannels = ncclCommNMaxChannels(comm, 0, 0);
+  size_t traffic = 0;
+  int nChannels = 0;
+  for (struct ncclTaskColl* m = head; m != nullptr; m = m->fusedNext) {
+    traffic += std::max(ncclMinTrafficPerChannel, m->trafficBytes);
+    nChannels = std::min(nChannels + m->nMaxChannels, maxChannels);
+  }
+  size_t trafficPerChannel = ncclCollTrafficPerChannel(traffic, nChannels);
+  uint8_t tasksOnChannel[MAXCHANNELS] = {};
+  int channelId = 0;
+  size_t currentTraffic = 0;
+  for (struct ncclTaskColl* m = head; m != nullptr; m = m->fusedNext) {
+    size_t elementSize = ncclTypeSize(m->datatype);
+    int trafficPerByte = ncclFuncTrafficPerByte(m->func, comm->nRanks) * (m->protocol == NCCL_PROTO_LL ? 4 : 1);
+    struct ncclCollChannelLayout layout = ncclComputeCollChannelLayout(
+      m->count, elementSize, trafficPerByte, trafficPerChannel, currentTraffic, channelId, maxChannels);
+    channelId += layout.channelOffset;
+    for (int c = channelId; c < channelId + layout.nChannels && c < MAXCHANNELS; c++) {
+      if (++tasksOnChannel[c] > 1) return true;
+    }
+    size_t trafficPerElement = elementSize * trafficPerByte;
+    if (layout.countHi != 0) {
+      channelId += layout.nChannels - 1;
+      currentTraffic = layout.cellsHi * layout.elementsPerCell * trafficPerElement;
+    } else if (layout.nMidChannels != 0) {
+      channelId += layout.nChannels;
+      currentTraffic = 0;
+    } else {
+      currentTraffic += layout.cellsLo * layout.elementsPerCell * trafficPerElement;
+    }
+    if (currentTraffic >= trafficPerChannel && channelId + 1 != maxChannels) {
+      channelId += 1;
+      currentTraffic = 0;
+    }
+  }
+  return false;
+}
+
+// Turn the collected member list into one fused task, or leave the members as separate tasks when
+// fusing cannot help (see groupFuseTasksShareChannel). The run's algorithm and protocol were chosen
+// for many pipelined tasks, so the fused task is tuned again as the single collective it is; it is
+// only kept if that still selects Ring.
+static ncclResult_t groupFuseFlush(struct ncclComm* comm, struct ncclTaskColl** head, struct ncclTaskColl** tail,
+                                   int* n, int collNetSupport, int nvlsSupport,
+                                   struct ncclIntruQueue<struct ncclTaskColl, &ncclTaskColl::next>* bin) {
+  if (*n == 0) return ncclSuccess;
+  struct ncclTaskColl* fused = nullptr;
+  if (*n > 1 && groupFuseTasksShareChannel(comm, *head)) {
+    fused = ncclMemoryPoolAlloc<struct ncclTaskColl>(&comm->memPool_ncclTaskColl, &comm->memPermanent);
+    *fused = **head;
+    fused->next = nullptr;
+    fused->count = 0;
+    fused->nCleanupQueueElts = 0;
+    fused->sendNetHandles = fused->recvNetHandles = fused->srecvNetHandles = nullptr;
+    for (struct ncclTaskColl* m = *head; m != nullptr; m = m->fusedNext) {
+      fused->count += m->count;
+      fused->nCleanupQueueElts += m->nCleanupQueueElts;
+      if (m->launchCompletionEvent != nullptr) fused->launchCompletionEvent = m->launchCompletionEvent;
+    }
+    NCCLCHECK(ncclGetAlgoInfo(comm, fused, collNetSupport, nvlsSupport, /*numPipeOps=*/1, /*simInfo=*/nullptr));
+    if (fused->algorithm != NCCL_ALGO_RING) {
+      ncclMemoryPoolFree(&comm->memPool_ncclTaskColl, fused);
+      fused = nullptr;
+    }
+  }
+  if (fused == nullptr) {
+    for (struct ncclTaskColl* m = *head; m != nullptr;) {
+      struct ncclTaskColl* next = m->fusedNext;
+      m->fusedNext = nullptr;
+      ncclIntruQueueEnqueue(bin, m);
+      m = next;
+    }
+  } else {
+    fused->trafficBytes =
+      fused->count * ncclTypeSize(fused->datatype) * ncclFuncTrafficPerByte(fused->func, comm->nRanks);
+    if (fused->protocol == NCCL_PROTO_LL) fused->trafficBytes *= 4;
+    fused->devFuncId =
+      ncclDevFuncId(fused->func, fused->opDev.op, fused->datatype, NCCL_ALGO_RING_MULTI, fused->protocol);
+    fused->isCollnet = fused->isNvls = 0;
+    fused->fusedMembers = *head;
+    fused->fusedNext = nullptr;
+    fused->nFusedMembers = *n;
+    ncclIntruQueueEnqueue(bin, fused);
+    comm->planner.nTasksColl -= *n - 1;
+    if (comm->rank == 0) {
+      INFO(NCCL_TUNING, "%s: fused %d grouped tasks, %zu elements per rank, into one %s/%s pass",
+           ncclFuncToString(fused->func), *n, fused->count, ncclAlgoToString(fused->algorithm),
+           ncclProtoToString(fused->protocol));
+    }
+  }
+  *head = *tail = nullptr;
+  *n = 0;
+  return ncclSuccess;
+}
+
+// The buffer table of a fused task, as a work storage blob.
+static struct ncclWorkList* groupFuseBuildTable(struct ncclComm* comm, struct ncclTaskColl* task) {
+  struct ncclWorkList* node =
+    ncclMemoryStackAllocInlineArray<ncclWorkList, ncclDevMultiBufEntry>(&comm->memScoped, task->nFusedMembers);
+  node->workType = ncclDevWorkTypeBlob;
+  node->size = task->nFusedMembers * sizeof(struct ncclDevMultiBufEntry);
+  struct ncclDevMultiBufEntry* e = (struct ncclDevMultiBufEntry*)(node + 1);
+  uint64_t prefix = 0;
+  for (struct ncclTaskColl* m = task->fusedMembers; m != nullptr; m = m->fusedNext, e++) {
+    e->sendbuff = (void*)m->sendbuff;
+    e->recvbuff = m->recvbuff;
+    e->prefix = prefix;
+    e->count = m->count;
+    prefix += m->count;
+  }
+  return node;
+}
+
+static size_t groupFuseTableBytes(struct ncclTaskColl const* task) {
+  return task->fusedTable != nullptr ? task->fusedTable->size : 0;
+}
+
 ncclResult_t ncclTasksRegAndEnqueue(struct ncclComm* comm) {
   struct ncclKernelPlanner* planner = &comm->planner;
   struct ncclTaskColl* task;
@@ -375,7 +528,10 @@ ncclResult_t ncclTasksRegAndEnqueue(struct ncclComm* comm) {
       workNode = ncclIntruQueueDequeue(&planner->tmpCollWorkQueue);
       goto next;
     }
-    ncclRegisterCollBuffers(comm, task, regBufSend, regBufRecv, &planner->collCleanupQueue, &regNeedConnect);
+    // A fused task never uses registered buffers: registration is a per-rank property.
+    if (task->nFusedMembers == 0) {
+      ncclRegisterCollBuffers(comm, task, regBufSend, regBufRecv, &planner->collCleanupQueue, &regNeedConnect);
+    }
 
     devWork.sendbuff = (void*)task->sendbuff;
     devWork.recvbuff = (void*)task->recvbuff;
@@ -393,6 +549,11 @@ ncclResult_t ncclTasksRegAndEnqueue(struct ncclComm* comm) {
     devWork.profilerEnabled = ncclProfilerPluginLoaded() && (task->eActivationMask & ncclProfileKernelCh);
     if (task->regBufType & NCCL_NET_REG_BUFFER) devWork.netRegUsed = 1;
     if (task->regBufType & (NCCL_IPC_REG_BUFFER | NCCL_NVLS_REG_BUFFER)) devWork.regUsed = 1;
+    if (task->nFusedMembers != 0) {
+      devWork.multiBuf = 1;
+      devWork.root = task->nFusedMembers;
+      task->fusedTable = groupFuseBuildTable(comm, task); // its offset is set when scheduled
+    }
 
     if (task->regBufType & NCCL_NVLS_REG_BUFFER) {
       struct ncclDevWorkCollReg workReg = {};
@@ -546,7 +707,11 @@ ncclResult_t ncclPrepareTasks(struct ncclComm* comm, bool* algoNeedConnect, bool
         isCollnet = 1;
         break;
       }
-      // Update the aggregated tasks with the computed values.
+      // Update the aggregated tasks with the computed values, collecting fusable ones.
+      int fuseMax = (isCollnet || isNvls) ? 0 : groupFuseMaxBuffers(comm);
+      struct ncclTaskColl* fuseHead = nullptr;
+      struct ncclTaskColl* fuseTail = nullptr;
+      int nFuse = 0;
       do {
         struct ncclTaskColl* next = aggBeg->next;
         aggBeg->algorithm = agg.algorithm;
@@ -557,9 +722,22 @@ ncclResult_t ncclPrepareTasks(struct ncclComm* comm, bool* algoNeedConnect, bool
         aggBeg->devFuncId = agg.devFuncId;
         aggBeg->isCollnet = isCollnet;
         aggBeg->isNvls = isNvls;
-        ncclIntruQueueEnqueue(&collBins[isCollnet][isNvls], aggBeg);
+        if (fuseMax >= 2 && groupFuseEligible(&agg, aggBeg)) {
+          aggBeg->fusedNext = nullptr;
+          if (fuseTail != nullptr) fuseTail->fusedNext = aggBeg;
+          else fuseHead = aggBeg;
+          fuseTail = aggBeg;
+          if (++nFuse == fuseMax) {
+            NCCLCHECK(groupFuseFlush(comm, &fuseHead, &fuseTail, &nFuse, collNetSupport, nvlsTransportEnabled,
+                                     &collBins[isCollnet][isNvls]));
+          }
+        } else {
+          ncclIntruQueueEnqueue(&collBins[isCollnet][isNvls], aggBeg);
+        }
         aggBeg = next;
       } while (aggBeg != aggEnd);
+      NCCLCHECK(groupFuseFlush(comm, &fuseHead, &fuseTail, &nFuse, collNetSupport, nvlsTransportEnabled,
+                               &collBins[isCollnet][isNvls]));
     } while (aggBeg != nullptr);
   }
 
@@ -674,7 +852,7 @@ static ncclResult_t scheduleCollTasksToPlan(struct ncclComm* comm, struct ncclKe
     struct ncclWorkList* workNode = ncclIntruQueueHead(&planner->collWorkQueue);
     while (task != nullptr) {
       int nBatches = divUp(nPlanColls, 4); // Rough guess: 4 colls per batch.
-      if (!ncclTestBudget(budget, nBatches, workBytes + workNode->size)) goto plan_full;
+      if (!ncclTestBudget(budget, nBatches, workBytes + workNode->size + groupFuseTableBytes(task))) goto plan_full;
 
       // A per-call-configured collective is scheduled alone in its own plan so its
       // resource caps are realized exactly rather than blended into the plan's shared
@@ -683,7 +861,7 @@ static ncclResult_t scheduleCollTasksToPlan(struct ncclComm* comm, struct ncclKe
       if (taskAggIsolate && nPlanColls > 0) goto plan_full; // leave it to start a fresh plan
 
       nPlanColls += 1;
-      workBytes += workNode->size;
+      workBytes += workNode->size + groupFuseTableBytes(task);
       int kind = 2 * task->isCollnet + task->isNvls;
       trafficBytes[kind] += std::max(ncclMinTrafficPerChannel, task->trafficBytes);
       // minCTAs/maxCTAs are resolved (env > per-call > comm) at task-append time, so they are
@@ -772,7 +950,8 @@ static ncclResult_t scheduleCollTasksToPlan(struct ncclComm* comm, struct ncclKe
       task->nChannels = (uint8_t)nChannels;
 
       // Ensure room for worst case of one new batch per channel
-      if (!ncclTestBudget(budget, plan->nWorkBatches + nChannels, plan->workBytes + workNode->size)) {
+      if (!ncclTestBudget(budget, plan->nWorkBatches + nChannels,
+                          plan->workBytes + workNode->size + groupFuseTableBytes(task))) {
         return ncclSuccess;
       }
 
@@ -932,6 +1111,14 @@ static ncclResult_t scheduleCollTasksToPlan(struct ncclComm* comm, struct ncclKe
     ncclIntruQueueEnqueue(&plan->collTaskQueue, task);
     ncclIntruQueueEnqueue(&plan->workQueue, workNode);
     plan->workBytes += workNode->size;
+    if (task->fusedTable != nullptr) {
+      // The table follows the work struct. Record its plan-relative offset; uploadWork() makes
+      // it relative to the work storage like the batch offsets.
+      devWork->sendbuffOffset = plan->workBytes;
+      ncclIntruQueueEnqueue(&plan->workQueue, task->fusedTable);
+      plan->workBytes += task->fusedTable->size;
+      plan->hasFusedTable = true;
+    }
   }
   return ncclSuccess;
 }
@@ -1459,6 +1646,13 @@ static ncclResult_t uploadWork(struct ncclComm* comm, struct ncclKernelPlan* pla
   for (int b = 0; b < plan->nWorkBatches; b++) {
     batchZero[b].offsetBase += fifoCursor;
   }
+  if (plan->hasFusedTable) {
+    for (struct ncclWorkList* w = ncclIntruQueueHead(&plan->workQueue); w != nullptr; w = w->next) {
+      if (w->workType != ncclDevWorkTypeColl) continue;
+      struct ncclDevWorkColl* coll = (struct ncclDevWorkColl*)(w + 1);
+      if (coll->multiBuf) coll->sendbuffOffset += fifoCursor;
+    }
+  }
 
   // Write the channel-shared work structs.
   struct ncclWorkList* workNode = ncclIntruQueueHead(&plan->workQueue);
@@ -1649,6 +1843,14 @@ static ncclResult_t reclaimPlan(struct ncclComm* comm, struct ncclCommCallback* 
   struct ncclTaskColl* ct = ncclIntruQueueHead(&plan->collTaskQueue);
   while (ct != nullptr) {
     struct ncclTaskColl* ct1 = ct->next;
+    for (struct ncclTaskColl* m = ct->fusedMembers; m != nullptr;) {
+      struct ncclTaskColl* m1 = m->fusedNext;
+      free(m->sendNetHandles);
+      free(m->recvNetHandles);
+      free(m->srecvNetHandles);
+      ncclMemoryPoolFree(&comm->memPool_ncclTaskColl, m);
+      m = m1;
+    }
     free(ct->sendNetHandles);
     free(ct->recvNetHandles);
     free(ct->srecvNetHandles);

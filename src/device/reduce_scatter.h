@@ -10,7 +10,35 @@
 #include "primitives.h"
 
 namespace {
-template <typename T, typename RedOp, typename Proto>
+// Fused reduce-scatter: copy the buffer table from the work storage into the part of
+// ncclShmem.workStorage that collective batches never use (they are capped at
+// NCCL_MAX_DEV_WORK_BATCH_BYTES). The host only fuses when it fits, and keeps such plans
+// out of kernel-argument storage. The table can wrap around the end of the work fifo, so
+// it is copied in 16-byte pieces, each masked like the work structs themselves.
+__device__ __forceinline__ struct ncclDevMultiBufEntry* loadMultiBufTable(int tid, int nthreads,
+                                                                          struct ncclDevWorkColl* work) {
+  struct ncclDevMultiBufEntry* tab =
+    (struct ncclDevMultiBufEntry*)(ncclShmem.workStorage + NCCL_MAX_DEV_WORK_BATCH_BYTES);
+  int n = work->root;
+  if (NCCL_MAX_DEV_WORK_BATCH_BYTES + n * sizeof(struct ncclDevMultiBufEntry) > sizeof(ncclShmem.workStorage)) {
+    __trap();
+  }
+  auto sync = [&]() {
+    if (nthreads == WARP_SIZE) __syncwarp();
+    else barrier_sync(15, nthreads);
+  };
+  sync(); // The previous work in this batch may still be reading its table.
+  int nPacks = n * (sizeof(struct ncclDevMultiBufEntry) / 16);
+  for (int i = tid; i < nPacks; i += nthreads) {
+    char const* src =
+      (char const*)ncclShmem.args.workBuf + ((uint32_t(work->sendbuffOffset) + 16 * i) & ncclShmem.args.workMask);
+    ((ulonglong2*)tab)[i] = *(ulonglong2 const*)src;
+  }
+  sync();
+  return tab;
+}
+
+template <typename T, typename RedOp, typename Proto, int MultiBuf = 0>
 __device__ __forceinline__ void runRing(int tid, int nthreads, struct ncclDevWorkColl* work) {
   ncclRing* ring = &ncclShmem.channel.ring;
   int const* ringRanks = ring->userRanks;
@@ -28,8 +56,10 @@ __device__ __forceinline__ void runRing(int tid, int nthreads, struct ncclDevWor
   // Coverity reports that the callee treats &ring->next as an array.  However, due to the use of
   // FanSymmetric<1>, only the first element is ever accessed, so it's fine.
   // coverity[callee_ptr_arith:FALSE]
-  Primitives<T, RedOp, FanSymmetric<1>, 0, Proto, 0> prims(tid, nthreads, &ring->prev, &ring->next, work->sendbuff,
-                                                           work->recvbuff, work->redOpArg);
+  struct ncclDevMultiBufEntry* tab = MultiBuf ? loadMultiBufTable(tid, nthreads, work) : nullptr;
+  Primitives<T, RedOp, FanSymmetric<1>, 0, Proto, 0, false, MultiBuf> prims(
+    tid, nthreads, &ring->prev, &ring->next, work->sendbuff, work->recvbuff, work->redOpArg);
+  if (MultiBuf) prims.setMultiBuf(tab, work->root, count);
 
   for (size_t elemOffset = 0; elemOffset < channelCount; elemOffset += chunkCount) {
     nelem = min(chunkCount, channelCount - elemOffset);
@@ -75,6 +105,30 @@ template <typename T, typename RedOp>
 struct RunWorkColl<ncclFuncReduceScatter, T, RedOp, NCCL_ALGO_RING, NCCL_PROTO_LL128> {
   __device__ __forceinline__ void run(int tid, int nthreads, struct ncclDevWorkColl* work) {
     runRing<T, RedOp, ProtoLL128>(tid, nthreads, work);
+  }
+};
+
+// Fused grouped reduce-scatter: separate device functions, so the plain ring functions keep their
+// code and stack frames.
+template <typename T, typename RedOp>
+struct RunWorkColl<ncclFuncReduceScatter, T, RedOp, NCCL_ALGO_RING_MULTI, NCCL_PROTO_SIMPLE> {
+  __device__ __forceinline__ void run(int tid, int nthreads, struct ncclDevWorkColl* work) {
+    using Proto = ProtoSimple<REDUCESCATTER_CHUNKSTEPS / REDUCESCATTER_SLICESTEPS, REDUCESCATTER_SLICESTEPS>;
+    runRing<T, RedOp, Proto, 1>(tid, nthreads, work);
+  }
+};
+
+template <typename T, typename RedOp>
+struct RunWorkColl<ncclFuncReduceScatter, T, RedOp, NCCL_ALGO_RING_MULTI, NCCL_PROTO_LL> {
+  __device__ __forceinline__ void run(int tid, int nthreads, struct ncclDevWorkColl* work) {
+    runRing<T, RedOp, ProtoLL, 1>(tid, nthreads, work);
+  }
+};
+
+template <typename T, typename RedOp>
+struct RunWorkColl<ncclFuncReduceScatter, T, RedOp, NCCL_ALGO_RING_MULTI, NCCL_PROTO_LL128> {
+  __device__ __forceinline__ void run(int tid, int nthreads, struct ncclDevWorkColl* work) {
+    runRing<T, RedOp, ProtoLL128, 1>(tid, nthreads, work);
   }
 };
 

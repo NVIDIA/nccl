@@ -1352,8 +1352,10 @@ ncclResult_t ncclProfilerStartTaskEvents(struct ncclKernelPlan* plan) {
     // Captured callbacks may not run on every rank.
     if (!plan->persistent) {
       for (struct ncclTaskColl* ct = ncclIntruQueueHead(&plan->collTaskQueue); ct != nullptr; ct = ct->next) {
-        // RAS also uses these counters when no profiler plugin is loaded.
-        COMPILER_ATOMIC_FETCH_ADD(&plan->comm->seqNumber[ct->func], 1ULL, std::memory_order_relaxed);
+        // RAS also uses these counters when no profiler plugin is loaded. A fused task counts
+        // once per user call it runs.
+        uint64_t calls = ct->nFusedMembers != 0 ? ct->nFusedMembers : 1;
+        COMPILER_ATOMIC_FETCH_ADD(&plan->comm->seqNumber[ct->func], calls, std::memory_order_relaxed);
       }
     }
     return ncclSuccess;
@@ -1361,43 +1363,50 @@ ncclResult_t ncclProfilerStartTaskEvents(struct ncclKernelPlan* plan) {
   TIME_START_EVENT(taskStart);
   struct ncclTaskColl* ct = ncclIntruQueueHead(&plan->collTaskQueue);
   while (ct) {
-    int enable = ct->eActivationMask & profilerEventGate(ncclProfileColl);
-    if (enable) {
-      ncclProfilerEventDescr_t eDescr = {0};
-      eDescr.type = ncclProfileColl;
-      eDescr.rank = plan->comm->rank;
-      eDescr.coll.seqNumber = plan->comm->seqNumber[ct->func];
-      eDescr.coll.func = ncclFuncToString(ct->func);
-      eDescr.coll.sendBuff = ct->sendbuff;
-      eDescr.coll.recvBuff = ct->recvbuff;
-      eDescr.coll.count = ct->count;
-      eDescr.coll.root = ct->root;
-      eDescr.coll.datatype = ncclDatatypeToString(ct->datatype);
-      eDescr.coll.nChannels = ct->nChannels;
-      eDescr.coll.nWarps = ct->nWarps;
-      eDescr.coll.isSymColl = plan->isSymColl;
-      if (plan->isSymColl) {
-        const char* variant = ncclSymkKernelIdToString(static_cast<int>(ct->devFuncId));
-        eDescr.coll.kernelVariant = variant;
-        const char* underscore = strchr(variant, '_');
-        eDescr.coll.algo = underscore ? underscore + 1 : variant;
-        eDescr.coll.proto = "";
-      } else {
-        eDescr.coll.algo = ncclAlgoToString(ct->algorithm);
-        eDescr.coll.proto = ncclProtoToString(ct->protocol);
-        eDescr.coll.kernelVariant = nullptr;
+    // A fused task reports one Coll event per user call (member) it runs, each with that
+    // call's buffers and parent API event. Its proxy and kernel events attach to the first
+    // member's event.
+    struct ncclTaskColl* mt = ct->nFusedMembers != 0 ? ct->fusedMembers : ct;
+    for (; mt != nullptr; mt = ct->nFusedMembers != 0 ? mt->fusedNext : nullptr) {
+      int enable = mt->eActivationMask & profilerEventGate(ncclProfileColl);
+      if (enable) {
+        ncclProfilerEventDescr_t eDescr = {0};
+        eDescr.type = ncclProfileColl;
+        eDescr.rank = plan->comm->rank;
+        eDescr.coll.seqNumber = plan->comm->seqNumber[ct->func];
+        eDescr.coll.func = ncclFuncToString(ct->func);
+        eDescr.coll.sendBuff = mt->sendbuff;
+        eDescr.coll.recvBuff = mt->recvbuff;
+        eDescr.coll.count = mt->count;
+        eDescr.coll.root = ct->root;
+        eDescr.coll.datatype = ncclDatatypeToString(ct->datatype);
+        eDescr.coll.nChannels = ct->nChannels;
+        eDescr.coll.nWarps = ct->nWarps;
+        eDescr.coll.isSymColl = plan->isSymColl;
+        if (plan->isSymColl) {
+          const char* variant = ncclSymkKernelIdToString(static_cast<int>(ct->devFuncId));
+          eDescr.coll.kernelVariant = variant;
+          const char* underscore = strchr(variant, '_');
+          eDescr.coll.algo = underscore ? underscore + 1 : variant;
+          eDescr.coll.proto = "";
+        } else {
+          eDescr.coll.algo = ncclAlgoToString(ct->algorithm);
+          eDescr.coll.proto = ncclProtoToString(ct->protocol);
+          eDescr.coll.kernelVariant = nullptr;
+        }
+        eDescr.coll.userTag = mt->profilerTag;
+        profilerStart(plan->comm->profilerContext, &mt->eventHandle, &eDescr, &mt->collApiEventHandle,
+                      &plan->groupEventHandle);
       }
-      eDescr.coll.userTag = ct->profilerTag;
-      profilerStart(plan->comm->profilerContext, &ct->eventHandle, &eDescr, &ct->collApiEventHandle,
-                    &plan->groupEventHandle);
-    }
     // Start callbacks must see the sequence number before this increment.
     // Captured callbacks may not run on every rank; KernelCh is the
     // exception because it forces proxy events on all ranks.
-    if (!plan->persistent || ((profilerLive(&plan->groupEventHandle) || profilerLive(&ct->collApiEventHandle)) &&
-                              (ct->eActivationMask & ncclProfileKernelCh))) {
-      COMPILER_ATOMIC_FETCH_ADD(&plan->comm->seqNumber[ct->func], 1ULL, std::memory_order_relaxed);
+      if (!plan->persistent || ((profilerLive(&plan->groupEventHandle) || profilerLive(&mt->collApiEventHandle)) &&
+                                (mt->eActivationMask & ncclProfileKernelCh))) {
+        COMPILER_ATOMIC_FETCH_ADD(&plan->comm->seqNumber[ct->func], 1ULL, std::memory_order_relaxed);
+      }
     }
+    if (ct->nFusedMembers != 0) ct->eventHandle = ct->fusedMembers->eventHandle;
     ct = ct->next;
   }
   struct ncclTaskP2p* pt = ncclIntruQueueHead(&plan->p2pTaskQueue);
@@ -1430,7 +1439,12 @@ ncclResult_t ncclProfilerStopTaskEvents(struct ncclKernelPlan* plan) {
   TIME_START_EVENT(taskStop);
   struct ncclTaskColl* ct = ncclIntruQueueHead(&plan->collTaskQueue);
   while (ct) {
-    profilerStop(&ct->eventHandle);
+    if (ct->nFusedMembers != 0) {
+      for (struct ncclTaskColl* mt = ct->fusedMembers; mt != nullptr; mt = mt->fusedNext)
+        profilerStop(&mt->eventHandle);
+    } else {
+      profilerStop(&ct->eventHandle);
+    }
     ct = ct->next;
   }
   struct ncclTaskP2p* pt = ncclIntruQueueHead(&plan->p2pTaskQueue);

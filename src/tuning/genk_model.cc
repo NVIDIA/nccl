@@ -18,12 +18,15 @@ static constexpr int genkMinChunkPayloadBytes[][NCCL_NUM_PROTOCOLS] = {
   {4 << 10, 16 << 10, 32 << 10}   // Ring {LL, LL128, Simple}
 };
 
-static constexpr int genkMinBytesPerThread[NCCL_NUM_PROTOCOLS] = {8, 15, 16};
+static constexpr int genkMinBytesPerThread[NCCL_NUM_PROTOCOLS] = {8, 60, 16};
 
 static ncclResult_t ncclTuningGenkGetChannels(struct ncclTuningInput_t* const input,
                                               struct ncclTuningResult_t* const result) {
   int nc = input->comm->nChannels;
-  int nt = (result->algo == NCCL_ALGO_TREE && result->proto == NCCL_PROTO_LL) ?
+  int const nParts = result->algo == NCCL_ALGO_TREE ? ncclGenkTreeParts : 1;
+  int nt = result->proto == NCCL_PROTO_LL128 ?
+             (NCCL_LL128_MAX_NTHREADS - nParts * NCCL_FLOW_LL128_SIGNAL_WARPS_PER_PART * WARP_SIZE) :
+           (result->algo == NCCL_ALGO_TREE && result->proto == NCCL_PROTO_LL) ?
              (NCCL_MAX_NTHREADS - ncclGenkTreeParts * WARP_SIZE) :
              ncclSymkMaxThreads;
   result->minChunkPayloadBytes = genkMinChunkPayloadBytes[result->algo][result->proto];
@@ -49,7 +52,7 @@ static ncclResult_t ncclTuningGenkGetChannels(struct ncclTuningInput_t* const in
 
   // Once channel parallelism is exhausted, reduce workers for small chunks.
   size_t const bytesPerThread = (size_t)genkMinBytesPerThread[result->proto] * chunkMultiplicity;
-  if (result->algo == NCCL_ALGO_TREE && result->proto == NCCL_PROTO_LL) {
+  if (result->algo == NCCL_ALGO_TREE && (result->proto == NCCL_PROTO_LL || result->proto == NCCL_PROTO_LL128)) {
     // Size by the broadcast part, which gets the fewest workers (see treeReduceWorkerWarps).
     while (nt > 2 * ncclGenkTreeParts * WARP_SIZE) {
       int const nextWarps = (nt - WARP_SIZE) / WARP_SIZE;

@@ -3529,9 +3529,12 @@ static ncclResult_t taskAppend(struct ncclComm* comm, struct ncclInfo* info) {
   cudaEvent_t launchCompletionEvent =
     info->count == 0 ? nullptr : ncclCollConfigGetLaunchCompletionEvent(&info->collConfig);
 
-  if (ncclCommEnqueueRearch(comm) && info->stream != cudaStreamPerThread) {
+  bool isSendRecv = info->coll == ncclFuncSend || info->coll == ncclFuncRecv;
+  bool legacySendRecv = isSendRecv && comm->enqueuePath == ncclEnqueuePathPending && !ncclCudaLaunchBlocking;
+
+  if (ncclCommEnqueueRearch(comm) && !legacySendRecv && info->stream != cudaStreamPerThread) {
     NCCLCHECK(rawTaskAppend(comm, info));
-  } else if (info->coll == ncclFuncSend || info->coll == ncclFuncRecv) {
+  } else if (isSendRecv) {
     NCCLCHECK(p2pTaskAppend(comm, info, info->coll, collAPI, (void*)info->recvbuff, info->count, info->datatype,
                             info->root, true));
   } else if (info->coll == ncclFuncPutSignal || info->coll == ncclFuncSignal || info->coll == ncclFuncWaitSignal) {

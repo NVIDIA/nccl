@@ -15,6 +15,27 @@
 #include "../utility.h"
 
 #ifdef __CUDACC__
+template <typename T>
+NCCL_DEVICE_INLINE T* ncclLsaFlowLocalPtr(ncclDevComm const& comm, ncclSymPtr<T> ptr) {
+  if (ptr.window == comm.resourceWindow) {
+    char* const base = (char*)comm.resourceWindow_inlined.lsaFlatBase;
+    uint32_t const stride4G = comm.resourceWindow_inlined.stride4G;
+    return (T*)(nccl::utility::add4G(base, comm.lsaRank * stride4G) + ptr.offset);
+  }
+  return ptr.localPtr();
+}
+
+template <typename T>
+NCCL_DEVICE_INLINE T* ncclLsaFlowPeerPtr(ncclDevComm const& comm, ncclSymPtr<T> ptr, int peer) {
+  int const lsaPeer = peer - (comm.rank - comm.lsaRank);
+  if (ptr.window == comm.resourceWindow && (unsigned)lsaPeer < (unsigned)comm.lsaSize) {
+    char* const base = (char*)comm.resourceWindow_inlined.lsaFlatBase;
+    uint32_t const stride4G = comm.resourceWindow_inlined.stride4G;
+    return (T*)(nccl::utility::add4G(base, lsaPeer * stride4G) + ptr.offset);
+  }
+  return ptr.peerPtr(peer);
+}
+
 NCCL_DEVICE_INLINE uint64_t ncclLsaFlowLoadSignal(uint64_t* ptr) {
   uint64_t value;
   asm volatile("ld.volatile.global.u64 %0, [%1];" : "=l"(value) : "l"(__cvta_generic_to_global(ptr)) : "memory");
@@ -44,15 +65,15 @@ NCCL_DEVICE_INLINE ncclLsaFlowConn<Protocol>::ncclLsaFlowConn(ncclDevComm const&
                                                               ncclSymPtr<ncclFlowConnState> peerState, int peer,
                                                               int nSlices, size_t stepSize, int type, bool recvPost)
   : nSlices(nSlices), sliceSteps(ncclFlowFifoSlots / nSlices), stepSize(stepSize), type(type),
-    abortFlag(comm.abortFlag), state(localState.localPtr()), step(0), llStep(0), signalValue(0), cache(0) {
+    abortFlag(comm.abortFlag), state(ncclLsaFlowLocalPtr(comm, localState)), step(0), llStep(0), signalValue(0), cache(0) {
   if (type != ncclFlowTypeNone) {
-    fifo = type == ncclFlowTypeSend ? peerFifo.peerPtr(peer) : localFifo.localPtr();
+    fifo = type == ncclFlowTypeSend ? ncclLsaFlowPeerPtr(comm, peerFifo, peer) : ncclLsaFlowLocalPtr(comm, localFifo);
 
     // Recv -> Local tail, Send -> Local head
     localSignal = &state->signal[type];
 
     // Recv -> Remote head, Send -> Remote tail
-    peerSignal = &peerState.peerPtr(peer)->signal[1 - type];
+    peerSignal = &ncclLsaFlowPeerPtr(comm, peerState, peer)->signal[1 - type];
 
     // Resume on a slice boundary if the preceding protocol used a different FIFO depth.
     uint64_t const savedStep = state->step[type];

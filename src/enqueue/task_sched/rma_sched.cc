@@ -937,12 +937,11 @@ static ncclResult_t rmaSchedCePutLaunch(struct ncclComm* comm, struct ncclRmaSch
 
 static ncclResult_t rmaSchedCeWaitLaunch(
   struct ncclComm* comm, int ctx, struct ncclIntruQueue<struct ncclTaskTuningInfo, &ncclTaskTuningInfo::next>* queue,
-  struct ncclRmaSchedStreamPlan* streamPlan) {
+  struct ncclRmaSchedStreamPlan* streamPlan, cudaStream_t stream) {
   ncclResult_t ret = ncclSuccess;
   CUstreamBatchMemOpParams* batchParams = nullptr;
   struct ncclCeBatchOpsParams ceParams = {};
   int nElems = queue->nElems;
-  cudaStream_t stream = streamPlan->stream;
   bool captured = streamPlan->captured;
 
   if (nElems == 0) return ncclSuccess;
@@ -1036,11 +1035,18 @@ fail:
   goto exit;
 }
 
-static ncclResult_t rmaPutLaunch(struct ncclComm* comm, struct ncclRmaSchedStreamPlan* streamPlan) {
+// A capture-local side stream avoids pulling eager work or another graph into
+// an unfinished capture. The event join makes it safe to destroy after recording.
+static ncclResult_t rmaPlanLaunch(struct ncclComm* comm, struct ncclRmaSchedStreamPlan* streamPlan) {
   ncclResult_t ret = ncclSuccess;
   int nRmaCtx = comm->config.numRmaCtx;
   int nProxy = 0;
   int nCe = 0;
+  cudaStream_t stream = streamPlan->stream;
+  cudaStream_t ceStream = stream;
+  cudaStream_t captureCeStream = nullptr;
+  cudaEvent_t ceEvent = comm->rmaState.rmaCeState.ceEvent;
+  bool forked = false;
 
   for (int ctx = 0; ctx < nRmaCtx; ctx++) {
     nProxy += streamPlan->ctxPlans[ctx].proxy.nElems;
@@ -1048,54 +1054,55 @@ static ncclResult_t rmaPutLaunch(struct ncclComm* comm, struct ncclRmaSchedStrea
   }
   if (nProxy == 0 && nCe == 0) return ncclSuccess;
 
-  // Proxy and CE puts in one group run together. A captured launch stays on the
-  // captured stream so both sides are recorded in the graph. An eager launch
-  // forks CE onto its own stream, matching ncclRmaPut.
-  if (nProxy > 0 && nCe > 0 && !streamPlan->captured) {
-    cudaStream_t ceStream = comm->rmaState.rmaCeState.ceStream;
-    cudaEvent_t ceEvent = comm->rmaState.rmaCeState.ceEvent;
-    CUDACHECKGOTO(cudaEventRecord(ceEvent, streamPlan->stream), ret, fail);
+  // Match the legacy transport overlap for puts and waits. Captured CE waits
+  // also send acknowledgments, which must not be held up by a network wait.
+  if (nProxy > 0 && nCe > 0) {
+    ceStream = comm->rmaState.rmaCeState.ceStream;
+    if (streamPlan->captured) {
+      CUDACHECKGOTO(cudaStreamCreateWithFlags(&captureCeStream, cudaStreamNonBlocking), ret, fail);
+      ceStream = captureCeStream;
+    }
+    CUDACHECKGOTO(cudaEventRecord(ceEvent, stream), ret, fail);
     CUDACHECKGOTO(cudaStreamWaitEvent(ceStream, ceEvent, 0), ret, fail);
-    NCCLCHECKGOTO(rmaSchedProxyPutLaunch(comm, streamPlan), ret, fail);
-    NCCLCHECKGOTO(rmaSchedCePutLaunch(comm, streamPlan, ceStream), ret, fail);
-    CUDACHECKGOTO(cudaEventRecord(ceEvent, ceStream), ret, fail);
-    CUDACHECKGOTO(cudaStreamWaitEvent(streamPlan->stream, ceEvent, 0), ret, fail);
+    forked = true;
+  }
+
+  if (streamPlan->func == ncclFuncWaitSignal) {
+    for (int ctx = 0; ctx < nRmaCtx; ctx++) {
+      struct ncclRmaSchedCtxPlan* ctxPlan = &streamPlan->ctxPlans[ctx];
+      if (ctxPlan->proxy.nElems > 0) {
+        NCCLCHECKGOTO(rmaSchedProxyWaitLaunch(comm, ctx, &ctxPlan->proxy, streamPlan), ret, fail);
+      }
+      if (ctxPlan->ce.nElems > 0) {
+        NCCLCHECKGOTO(rmaSchedCeWaitLaunch(comm, ctx, &ctxPlan->ce, streamPlan, ceStream), ret, fail);
+      }
+    }
   } else {
     if (nProxy > 0) NCCLCHECKGOTO(rmaSchedProxyPutLaunch(comm, streamPlan), ret, fail);
-    if (nCe > 0) NCCLCHECKGOTO(rmaSchedCePutLaunch(comm, streamPlan, streamPlan->stream), ret, fail);
+    if (nCe > 0) NCCLCHECKGOTO(rmaSchedCePutLaunch(comm, streamPlan, ceStream), ret, fail);
   }
 
+  if (forked) {
+    CUDACHECKGOTO(cudaEventRecord(ceEvent, ceStream), ret, fail);
+    CUDACHECKGOTO(cudaStreamWaitEvent(stream, ceEvent, 0), ret, fail);
+    forked = false;
+  }
 exit:
+  if (captureCeStream != nullptr) {
+    cudaError_t err = cudaStreamDestroy(captureCeStream);
+    if (ret == ncclSuccess && err != cudaSuccess) {
+      WARN("RMA CE stream destruction failed: %s", cudaGetErrorString(err));
+      ret = ncclUnhandledCudaError;
+    }
+  }
   return ret;
 fail:
+  // Preserve the launch error while making a best effort to rejoin the branch.
+  if (forked) {
+    CUDACHECKIGNORE(cudaEventRecord(ceEvent, ceStream));
+    CUDACHECKIGNORE(cudaStreamWaitEvent(stream, ceEvent, 0));
+  }
   goto exit;
-}
-
-static ncclResult_t rmaWaitSignalLaunch(struct ncclComm* comm, struct ncclRmaSchedStreamPlan* streamPlan) {
-  int nRmaCtx = comm->config.numRmaCtx;
-
-  for (int ctx = 0; ctx < nRmaCtx; ctx++) {
-    struct ncclRmaSchedCtxPlan* ctxPlan = &streamPlan->ctxPlans[ctx];
-
-    if (ctxPlan->ce.nElems + ctxPlan->proxy.nElems == 0) continue;
-
-    if (ctxPlan->proxy.nElems > 0) {
-      NCCLCHECK(rmaSchedProxyWaitLaunch(comm, ctx, &ctxPlan->proxy, streamPlan));
-    }
-    if (ctxPlan->ce.nElems > 0) {
-      NCCLCHECK(rmaSchedCeWaitLaunch(comm, ctx, &ctxPlan->ce, streamPlan));
-    }
-  }
-  return ncclSuccess;
-}
-
-static ncclResult_t rmaPlanLaunch(struct ncclComm* comm, struct ncclRmaSchedStreamPlan* streamPlan) {
-  if (streamPlan->func == ncclFuncWaitSignal) {
-    NCCLCHECK(rmaWaitSignalLaunch(comm, streamPlan));
-  } else {
-    NCCLCHECK(rmaPutLaunch(comm, streamPlan));
-  }
-  return ncclSuccess;
 }
 
 // CUDA user-object destructors run on an internal thread and cannot call CUDA.

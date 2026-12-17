@@ -3448,6 +3448,9 @@ static ncclResult_t rawTaskAppend(struct ncclComm* comm, struct ncclInfo* info) 
     t->coll.stream = info->stream;
     t->coll.algMask = algMask;
     t->coll.aggIsolate = ncclCollConfigNeedAggIsolate(&info->collConfig);
+    // Caller-owned; not valid after the API returns.
+    t->collConfig.algSelection = NCCL_CONFIG_UNDEF_PTR;
+    t->collConfig.ext = nullptr;
     if (info->coll == ncclFuncBroadcast && rawBcastCanMerge(comm, info)) {
       ncclIntruQueueEnqueue(&(*rtq->bcastQueue)[info->root], t);
     } else {

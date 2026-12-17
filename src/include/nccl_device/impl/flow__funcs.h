@@ -146,7 +146,7 @@ NCCL_DEVICE_INLINE void ncclFlowBase<Backend, SlicesPerChunk, MaxPeers>::process
 template <ncclFlowProtocol Protocol>
 NCCL_DEVICE_INLINE void ncclFlowConnection<0, Protocol>::construct(
   ncclDevComm const& comm, ncclFlowConfig<0> const& config, int peer, int localIndex, int peerIndex, int maxPeers,
-  int channelId, int nParts, int type, bool /*waitRole*/, bool recvPost) {
+  int channelId, int nParts, int type, bool waitRole, bool recvPost) {
   int const nSlices = config.nSlices;
   assert(config.channelSize % (ncclFlowFifoSlots * nParts * maxPeers) == 0);
   size_t const stepSize = config.channelSize / (ncclFlowFifoSlots * nParts * maxPeers);
@@ -158,7 +158,7 @@ NCCL_DEVICE_INLINE void ncclFlowConnection<0, Protocol>::construct(
   ::new (&storage.lsa)
     ncclLsaFlowConn<Protocol>(comm, config.recvBuffer + localFifoOffset, config.recvBuffer + peerFifoOffset,
                               config.connState + stateBase + localIndex, config.connState + stateBase + peerIndex, peer,
-                              nSlices, stepSize, type, recvPost);
+                              nSlices, stepSize, type, recvPost, waitRole);
 }
 
 template <ncclFlowProtocol Protocol>
@@ -247,7 +247,7 @@ NCCL_DEVICE_INLINE void ncclFlowConnection<GinBackendMask, Protocol>::construct(
   } else {
     ::new (&storage.lsa)
       ncclLsaFlowConn<Protocol>(comm, localFifo, peerFifo, state, config.connState + stateBase + peerIndex, peer,
-                                nSlices, stepSize, type, recvPost);
+                                nSlices, stepSize, type, recvPost, waitRole);
   }
 }
 

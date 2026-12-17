@@ -65,7 +65,8 @@ NCCL_DEVICE_INLINE ncclLsaFlowConn<Protocol>::ncclLsaFlowConn(ncclDevComm const&
                                                               ncclSymPtr<ncclFlowConnState> peerState, int peer,
                                                               int nSlices, size_t stepSize, int type, bool recvPost)
   : nSlices(nSlices), sliceSteps(ncclFlowFifoSlots / nSlices), stepSize(stepSize), type(type),
-    abortFlag(comm.abortFlag), state(ncclLsaFlowLocalPtr(comm, localState)), step(0), llStep(0), signalValue(0), cache(0) {
+    abortFlag(comm.abortFlag), state(ncclLsaFlowLocalPtr(comm, localState)), fifo(nullptr), step(0), llStep(0),
+    signalValue(0), cache(0), localSignal(nullptr), peerSignal(nullptr) {
   if (type != ncclFlowTypeNone) {
     fifo = type == ncclFlowTypeSend ? ncclLsaFlowPeerPtr(comm, peerFifo, peer) : ncclLsaFlowLocalPtr(comm, localFifo);
 
@@ -78,7 +79,7 @@ NCCL_DEVICE_INLINE ncclLsaFlowConn<Protocol>::ncclLsaFlowConn(ncclDevComm const&
     // Resume on a slice boundary if the preceding protocol used a different FIFO depth.
     uint64_t const savedStep = state->step[type];
     step = nccl::utility::alignUp(savedStep, (uint64_t)sliceSteps);
-    llStep = state->llStep[type];
+    if (Protocol == ncclFlowProtocolLL) llStep = state->llStep[type];
     signalValue = state->signalValue[type];
 
     // Publish skipped credits even when below the usual batch size.
@@ -87,10 +88,41 @@ NCCL_DEVICE_INLINE ncclLsaFlowConn<Protocol>::ncclLsaFlowConn(ncclDevComm const&
 }
 
 template <ncclFlowProtocol Protocol>
+NCCL_DEVICE_INLINE ncclLsaFlowConn<Protocol>::ncclLsaFlowConn(
+  ncclDevComm const& comm, ncclSymPtr<char> localFifo, ncclSymPtr<char> peerFifo,
+  ncclSymPtr<ncclFlowConnState> localState, ncclSymPtr<ncclFlowConnState> peerState, int peer, int nSlices,
+  size_t stepSize, int type, bool recvPost, bool waitRole)
+  : nSlices(nSlices), sliceSteps(ncclFlowFifoSlots / nSlices), stepSize(stepSize), type(type),
+    abortFlag(comm.abortFlag), state(ncclLsaFlowLocalPtr(comm, localState)), fifo(nullptr), step(0), llStep(0),
+    signalValue(0), cache(0), localSignal(nullptr), peerSignal(nullptr) {
+  if (type != ncclFlowTypeNone) {
+    if (waitRole) {
+      fifo = type == ncclFlowTypeSend ? ncclLsaFlowPeerPtr(comm, peerFifo, peer) : ncclLsaFlowLocalPtr(comm, localFifo);
+      // Recv -> Local tail, Send -> Local head
+      if (Protocol == ncclFlowProtocolSimple || type == ncclFlowTypeSend) localSignal = &state->signal[type];
+    } else if (Protocol == ncclFlowProtocolSimple || recvPost) {
+      // Recv -> Remote head, Send -> Remote tail
+      peerSignal = &ncclLsaFlowPeerPtr(comm, peerState, peer)->signal[1 - type];
+    }
+
+    // Resume on a slice boundary if the preceding protocol used a different FIFO depth.
+    uint64_t const savedStep = state->step[type];
+    step = nccl::utility::alignUp(savedStep, (uint64_t)sliceSteps);
+    if (Protocol == ncclFlowProtocolLL) llStep = state->llStep[type];
+
+    // Publish skipped credits even when below the usual batch size.
+    if (recvPost) {
+      signalValue = state->signalValue[type];
+      postRecv(step != savedStep);
+    }
+  }
+}
+
+template <ncclFlowProtocol Protocol>
 NCCL_DEVICE_INLINE void ncclLsaFlowConn<Protocol>::close() {
   state->step[type] = step;
-  state->llStep[type] = llStep;
-  state->signalValue[type] = signalValue;
+  if (Protocol == ncclFlowProtocolLL) state->llStep[type] = llStep;
+  if (type == ncclFlowTypeRecv) state->signalValue[type] = signalValue;
 }
 
 // Wait for credit and return the next writable slice in the peer's FIFO.

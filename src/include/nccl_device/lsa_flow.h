@@ -38,6 +38,12 @@ struct ncclLsaFlowConn {
                                      ncclSymPtr<ncclFlowConnState> localState, ncclSymPtr<ncclFlowConnState> peerState,
                                      int peer, int nSlices, size_t stepSize, int type, bool recvPost);
 
+  // The same connection for a thread that only waits on it (waitRole) or only posts to it: resolves the pointers
+  // and loads the state of that role alone. Such a thread must not call the other role's methods.
+  NCCL_DEVICE_INLINE ncclLsaFlowConn(ncclDevComm const& comm, ncclSymPtr<char> localFifo, ncclSymPtr<char> peerFifo,
+                                     ncclSymPtr<ncclFlowConnState> localState, ncclSymPtr<ncclFlowConnState> peerState,
+                                     int peer, int nSlices, size_t stepSize, int type, bool recvPost, bool waitRole);
+
   NCCL_DEVICE_INLINE void close();
   NCCL_DEVICE_INLINE void* waitSend();
   NCCL_DEVICE_INLINE void postSend(size_t bytes);

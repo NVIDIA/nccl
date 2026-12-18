@@ -164,9 +164,11 @@ struct PutValuePayloadEncoder {
  * Put is specialized; Get and PutValue take the GPU path. Do not mix THREAD and
  * CTA/GPU posting on one QP without a flush in between. */
 
-NCCL_DEVICE_INLINE static void postPutThread(nccl_ofi_gin_gdaki_dev_endpoint_handle* ep, uint16_t ah, uint16_t qpn,
-                                             uint32_t qkey, uint64_t dstAddr, uint32_t dstRkey,
-                                             const RdmaSgeEncoder& sge, uint32_t optFlags) {
+/* Returns false once the WQE is posted. Returns true if the comm was aborted
+ * while waiting for SQ credit; nothing is posted in that case. */
+NCCL_DEVICE_INLINE static bool postPutThread(uint32_t* abortFlag, nccl_ofi_gin_gdaki_dev_endpoint_handle* ep,
+                                             uint16_t ah, uint16_t qpn, uint32_t qkey, uint64_t dstAddr,
+                                             uint32_t dstRkey, const RdmaSgeEncoder& sge, uint32_t optFlags) {
   efa_cuda_qp* qp = (efa_cuda_qp*)ep->qp;
   const uint32_t slot = qp->sq.wq.pc;
   const uint32_t next = slot + 1u;
@@ -175,9 +177,15 @@ NCCL_DEVICE_INLINE static void postPutThread(nccl_ofi_gin_gdaki_dev_endpoint_han
    * (cuda::atomic_ref on a generic pointer adds an LDL + NANOSLEEP fallback). */
   const uint64_t cntr = (uint64_t)__cvta_generic_to_global(ep->local_cntr_value);
   uint64_t done;
-  do {
+  /* testAbort() bumps abortSteps on every call and loads *abortFlag only every
+   * 10000th call, keeping the flag load off the spin. */
+  uint32_t abortSteps = 0;
+  while (true) {
     asm volatile("ld.relaxed.sys.global.u64 %0, [%1];" : "=l"(done) : "l"(cntr));
-  } while (((next - (uint32_t)done) & EFA_CNTR_MASK) > ep->sq_size);
+    if (((next - (uint32_t)done) & EFA_CNTR_MASK) <= ep->sq_size) break;
+    /* A failed WQE stops the counter for good; only an abort ends this wait. */
+    if (nccl::utility::testAbort(abortFlag, abortSteps)) return true;
+  }
   qp->sq.wq.pc = next;
 
   const uint32_t sq_idx = slot & qp->sq.wq.queue_mask;
@@ -204,6 +212,7 @@ NCCL_DEVICE_INLINE static void postPutThread(nccl_ofi_gin_gdaki_dev_endpoint_han
     ep->submitted_count += (uint64_t)(next - qp->sq.wq.wqes_posted);
     qp->sq.wq.wqes_posted = next;
   }
+  return false;
 }
 
 /* ── postRdmaOp: shared post path for Put, PutValue and Get ──────── */
@@ -215,7 +224,12 @@ NCCL_DEVICE_INLINE static void postPutThread(nccl_ofi_gin_gdaki_dev_endpoint_han
  * (via the poster's [total_slots*nranks] target table).
  *
  * PayloadEncoder runs after this lane's SQ slot is known and either attaches
- * a local SGE or writes inline data into the WQE. */
+ * a local SGE or writes inline data into the WQE.
+ *
+ * Every wait in the post path polls abortFlag (ncclGinCtx::abortFlag). Returns
+ * false once the whole op is posted. Returns true if the comm was aborted; the
+ * op may then be only partly posted, and the caller must stop posting and
+ * return. */
 template <bool threadMode>
 struct PostRdmaOpModeTag {};
 
@@ -223,18 +237,20 @@ struct PostRdmaOpModeTag {};
  * encoder behind an overload boundary. This keeps Get and PutValue well-formed
  * when NCCL_IF_CONSTEXPR falls back to `if` with CUDA 12. */
 template <ncclGinResourceSharingMode mode, efaGdaRdmaOp op>
-NCCL_DEVICE_INLINE static void postRdmaOpImpl(PostRdmaOpModeTag<true>, nccl_ofi_gin_gdaki_dev_endpoint_handle* ep,
-                                              uint16_t ah, uint16_t qpn, uint32_t qkey, uint64_t dstAddr,
-                                              uint32_t dstRkey, const RdmaSgeEncoder& sge, uint32_t optFlags) {
+NCCL_DEVICE_INLINE static bool postRdmaOpImpl(PostRdmaOpModeTag<true>, uint32_t* abortFlag,
+                                              nccl_ofi_gin_gdaki_dev_endpoint_handle* ep, uint16_t ah, uint16_t qpn,
+                                              uint32_t qkey, uint64_t dstAddr, uint32_t dstRkey,
+                                              const RdmaSgeEncoder& sge, uint32_t optFlags) {
   static_assert(mode == NCCL_GIN_RESOURCE_SHARING_THREAD, "EFA GDA THREAD tag requires THREAD sharing");
   static_assert(op == EFA_GDA_RDMA_WRITE, "EFA GDA THREAD mode specializes Put only");
-  postPutThread(ep, ah, qpn, qkey, dstAddr, dstRkey, sge, optFlags);
+  return postPutThread(abortFlag, ep, ah, qpn, qkey, dstAddr, dstRkey, sge, optFlags);
 }
 
 template <ncclGinResourceSharingMode mode, efaGdaRdmaOp op, typename PayloadEncoder>
-NCCL_DEVICE_INLINE static void postRdmaOpImpl(PostRdmaOpModeTag<false>, nccl_ofi_gin_gdaki_dev_endpoint_handle* ep,
-                                              uint16_t ah, uint16_t qpn, uint32_t qkey, uint64_t dstAddr,
-                                              uint32_t dstRkey, PayloadEncoder payloadEncoder, uint32_t optFlags) {
+NCCL_DEVICE_INLINE static bool postRdmaOpImpl(PostRdmaOpModeTag<false>, uint32_t* abortFlag,
+                                              nccl_ofi_gin_gdaki_dev_endpoint_handle* ep, uint16_t ah, uint16_t qpn,
+                                              uint32_t qkey, uint64_t dstAddr, uint32_t dstRkey,
+                                              PayloadEncoder payloadEncoder, uint32_t optFlags) {
   efa_cuda_qp* qp = (efa_cuda_qp*)ep->qp;
   uint64_t* submitted_count_ptr = &ep->submitted_count;
   uint64_t* local_cntr_ptr = ep->local_cntr_value;
@@ -332,7 +348,9 @@ NCCL_DEVICE_INLINE static void postRdmaOpImpl(PostRdmaOpModeTag<false>, nccl_ofi
     uint32_t chunk_base = base + (uint32_t)chunk_start;
     uint32_t chunk_next = chunk_base + (uint32_t)chunk_size;
 
+    bool aborted = false;
     if (is_leader) {
+      uint32_t abortSteps = 0;
       /* Backpressure: keep the number of written-but-un-rung WQEs within
        * max_batch (the hard EFA staging limit). The un-rung depth this chunk
        * would reach is chunk_next - db_rung.
@@ -358,6 +376,10 @@ NCCL_DEVICE_INLINE static void postRdmaOpImpl(PostRdmaOpModeTag<false>, nccl_ofi
             ringDoorbell<mode>(qp, submitted_count_ptr, dbrung_ref, db_rung, chunk_base);
           }
         }
+        if (nccl::utility::testAbort(abortFlag, abortSteps)) {
+          aborted = true;
+          break;
+        }
       }
       /* SQ ring-overflow backpressure on the chunk's high-water slot.
        * Poll the NIC FI_WRITE counter with system-scope relaxed loads.
@@ -368,12 +390,13 @@ NCCL_DEVICE_INLINE static void postRdmaOpImpl(PostRdmaOpModeTag<false>, nccl_ofi
        * widened subtraction would underflow once either side wraps.
        * The true in-flight depth is bounded by sq_size (4096) « 2^31,
        * so the masked difference is exact. */
-      while (((chunk_next - (uint32_t)hwCounterLoad<cuda::memory_order_relaxed>(local_cntr_ptr)) & EFA_CNTR_MASK) >
-             sq_size_val) {
-        /* spin */
+      while (!aborted && ((chunk_next - (uint32_t)hwCounterLoad<cuda::memory_order_relaxed>(local_cntr_ptr)) &
+                          EFA_CNTR_MASK) > sq_size_val) {
+        if (nccl::utility::testAbort(abortFlag, abortSteps)) aborted = true;
       }
     }
     group.sync();   /* members wait for leader's backpressure before writing */
+    if (group.shfl((int)aborted, 0)) return true;   /* leader's abort decision, group-uniform */
 
     /* Members in this window write their own WQE into their slot. */
     if (my_idx >= chunk_start && my_idx < chunk_start + chunk_size) {
@@ -405,10 +428,16 @@ NCCL_DEVICE_INLINE static void postRdmaOpImpl(PostRdmaOpModeTag<false>, nccl_ofi
 
     if (is_leader) {
       /* Doorbell-order rendezvous: take the turn in strict slot order. */
+      uint32_t abortSteps = 0;
       while (base_ref.load(cuda::memory_order_relaxed) != chunk_base) {
-        /* spin */
+        if (nccl::utility::testAbort(abortFlag, abortSteps)) {
+          aborted = true;
+          break;
+        }
       }
-
+    }
+    /* On abort, skip the ring and the handoff: this group never held the turn. */
+    if (is_leader && !aborted) {
       /* Ring unless aggregating. Force a ring if deferring would leave
        * more than max_batch un-rung WQEs (db_rung is the last rung slot),
        * so the EFA staging limit is never exceeded. When we do ring, ring
@@ -432,15 +461,17 @@ NCCL_DEVICE_INLINE static void postRdmaOpImpl(PostRdmaOpModeTag<false>, nccl_ofi
       base_ref.store(chunk_next, cuda::memory_order_release);   /* hand off to next group */
     }
     group.sync();   /* chunk fully posted before the next chunk */
+    if (group.shfl((int)aborted, 0)) return true;
   }
+  return false;
 }
 
 template <ncclGinResourceSharingMode mode, efaGdaRdmaOp op = EFA_GDA_RDMA_WRITE, typename PayloadEncoder>
-NCCL_DEVICE_INLINE static void postRdmaOp(nccl_ofi_gin_gdaki_dev_endpoint_handle* ep, uint16_t ah, uint16_t qpn,
-                                          uint32_t qkey, uint64_t dstAddr, uint32_t dstRkey,
+NCCL_DEVICE_INLINE static bool postRdmaOp(uint32_t* abortFlag, nccl_ofi_gin_gdaki_dev_endpoint_handle* ep, uint16_t ah,
+                                          uint16_t qpn, uint32_t qkey, uint64_t dstAddr, uint32_t dstRkey,
                                           PayloadEncoder payloadEncoder, uint32_t optFlags = ncclGinOptFlagsDefault) {
-  postRdmaOpImpl<mode, op>(PostRdmaOpModeTag<mode == NCCL_GIN_RESOURCE_SHARING_THREAD>{}, ep, ah, qpn, qkey, dstAddr,
-                           dstRkey, payloadEncoder, optFlags);
+  return postRdmaOpImpl<mode, op>(PostRdmaOpModeTag<mode == NCCL_GIN_RESOURCE_SHARING_THREAD>{}, abortFlag, ep, ah, qpn,
+                                  qkey, dstAddr, dstRkey, payloadEncoder, optFlags);
 }
 
 /* ── putImplMode: mode-templated Put implementation ─────────────── */
@@ -619,8 +650,9 @@ NCCL_DEVICE_INLINE static void putImplMode(ncclGinCtx ctx, Coop coop, int peer, 
         const uint16_t dQpn = dev->data.target_remote_qpns[dataIdx];
         const uint32_t dQkey = dev->data.target_qkey[dataIdx];
         for (size_t i = 0; i < nLeading; i++) {
-          postRdmaOp<mode>(&dev->data, dAh, dQpn, dQkey, absDstAddr + i * cap, dstRkey,
-                           RdmaSgeEncoder{absSrcAddr + i * cap, srcLkey, (uint32_t)cap}, ncclGinOptFlagsDefault);
+          if (postRdmaOp<mode>(ctx.abortFlag, &dev->data, dAh, dQpn, dQkey, absDstAddr + i * cap, dstRkey,
+                               RdmaSgeEncoder{absSrcAddr + i * cap, srcLkey, (uint32_t)cap}, ncclGinOptFlagsDefault))
+            goto abort;
         }
         /* EFA SRD is unordered: the tail landing does not imply the leading
          * chunks landed. So when the tail announces completion (signal or
@@ -640,10 +672,12 @@ NCCL_DEVICE_INLINE static void putImplMode(ncclGinCtx ctx, Coop coop, int peer, 
          * though it also waits on concurrent posters' writes. */
         if (isIndexed || hasCounter) {
           cuda::atomic_ref<uint64_t, ncclGinScope<mode>> submitted_ref(dev->data.submitted_count);
+          uint32_t abortSteps = 0;
           while (((((uint32_t)submitted_ref.load(cuda::memory_order_relaxed)) -
                    (uint32_t)hwCounterLoad(dev->data.local_cntr_value)) &
                   EFA_CNTR_MASK) != 0) {
             /* spin: leading chunks in flight */
+            if (nccl::utility::testAbort(ctx.abortFlag, abortSteps)) goto abort;
           }
         }
         absSrcAddr += nLeading * cap;
@@ -657,8 +691,9 @@ NCCL_DEVICE_INLINE static void putImplMode(ncclGinCtx ctx, Coop coop, int peer, 
        * addressed to the resolved target so the receiver's FI_REMOTE_WRITE
        * fires once. absSrcAddr/absDstAddr/writeBytes already point at the
        * payload or the scratch region per the hasPayload branch above. */
-      postRdmaOp<mode>(main_ep, main_ah, main_qpn, main_qkey, absDstAddr, dstRkey,
-                       RdmaSgeEncoder{absSrcAddr, srcLkey, writeBytes}, optFlags);
+      if (postRdmaOp<mode>(ctx.abortFlag, main_ep, main_ah, main_qpn, main_qkey, absDstAddr, dstRkey,
+                           RdmaSgeEncoder{absSrcAddr, srcLkey, writeBytes}, optFlags))
+        goto abort;
 
       /* Remaining (signalCount - 1) signal increments: 0-byte writes to
        * the peer scratch region on the DATA endpoint, so the caller's
@@ -666,12 +701,14 @@ NCCL_DEVICE_INLINE static void putImplMode(ncclGinCtx ctx, Coop coop, int peer, 
        * signalCount > 1, which implies an INDEXED Add (and thus a
        * signal endpoint target). */
       for (uint32_t k = 1u; k < signalCount; k++) {
-        postRdmaOp<mode>(&dev->data, dataSigAh, dataSigQpn, dataSigQkey, dev->scratch_remote_addrs[peer],
-                         dev->scratch_remote_rkeys[peer],
-                         RdmaSgeEncoder{dev->scratch_local_addr, dev->scratch_lkey, 0u}, optFlags);
+        if (postRdmaOp<mode>(ctx.abortFlag, &dev->data, dataSigAh, dataSigQpn, dataSigQkey,
+                             dev->scratch_remote_addrs[peer], dev->scratch_remote_rkeys[peer],
+                             RdmaSgeEncoder{dev->scratch_local_addr, dev->scratch_lkey, 0u}, optFlags))
+          goto abort;
       }
     }
   }
+abort: /* stop posting, but every coop thread still reaches coop.sync() */
   (void)hasDescriptor;
   (void)descriptor;
   (void)required;
@@ -753,8 +790,9 @@ NCCL_DEVICE_INLINE static void getImplMode(ncclGinCtx ctx, Coop coop, int peer, 
     uint64_t localAddr = absLocalAddr;
     do {
       const size_t chunk = (remaining > cap) ? cap : remaining;
-      postRdmaOp<mode, EFA_GDA_RDMA_READ>(&dev->data, ah, qpn, qkey, remoteAddr, remoteRkey,
-                                          RdmaSgeEncoder{localAddr, localLkey, (uint32_t)chunk}, optFlags);
+      if (postRdmaOp<mode, EFA_GDA_RDMA_READ>(ctx.abortFlag, &dev->data, ah, qpn, qkey, remoteAddr, remoteRkey,
+                                              RdmaSgeEncoder{localAddr, localLkey, (uint32_t)chunk}, optFlags))
+        break; /* aborted */
       remoteAddr += chunk;
       localAddr += chunk;
       remaining -= chunk;
@@ -830,17 +868,21 @@ NCCL_DEVICE_INLINE static void putValueImplMode(ncclGinCtx ctx, Coop coop, int p
     uint32_t dstRkey = dstMh->peers[peer].rkey;
 
     PutValuePayloadEncoder<T> payloadEncoder(srcVal);
-    postRdmaOp<mode>(ep, ah, qpn, qkey, absDstAddr, dstRkey, payloadEncoder, ncclGinOptFlagsDefault);
+    if (postRdmaOp<mode>(ctx.abortFlag, ep, ah, qpn, qkey, absDstAddr, dstRkey, payloadEncoder, ncclGinOptFlagsDefault))
+      goto abort;
 
     /* Remaining (signalCount - 1) signal increments: 0-byte writes to
      * the peer scratch region on the DATA endpoint. The loop body is empty
      * unless signalCount > 1, which implies an INDEXED Add (and thus a
      * signal endpoint target). */
     for (uint32_t k = 1u; k < signalCount; k++) {
-      postRdmaOp<mode>(ep, ah, qpn, qkey, dev->scratch_remote_addrs[peer], dev->scratch_remote_rkeys[peer],
-                       RdmaSgeEncoder{dev->scratch_local_addr, dev->scratch_lkey, 0u});
+      if (postRdmaOp<mode>(ctx.abortFlag, ep, ah, qpn, qkey, dev->scratch_remote_addrs[peer],
+                           dev->scratch_remote_rkeys[peer],
+                           RdmaSgeEncoder{dev->scratch_local_addr, dev->scratch_lkey, 0u}))
+        break; /* aborted */
     }
   }
+abort: /* stop posting, but every coop thread still reaches coop.sync() */
   (void)hasDescriptor;
   (void)descriptor;
   (void)required;
@@ -872,7 +914,7 @@ NCCL_DEVICE_INLINE static void putValueImpl(ncclGinCtx ctx, Coop coop, int peer,
 
 template <bool HasTimeout, ncclGinResourceSharingMode mode, typename Coop>
 NCCL_DEVICE_INLINE static ncclResult_t flushImplMode(ncclGinCtx ctx, Coop coop, cuda::memory_order ord,
-                                                     uint32_t* abortFlag, uint64_t timeoutCycles) {
+                                                     uint64_t timeoutCycles) {
   (void)ord;
   if NCCL_IF_CONSTEXPR (!HasTimeout) (void)timeoutCycles;
 
@@ -883,6 +925,8 @@ NCCL_DEVICE_INLINE static ncclResult_t flushImplMode(ncclGinCtx ctx, Coop coop, 
     uint64_t startCycle = 0;
     if NCCL_IF_CONSTEXPR (HasTimeout) startCycle = clock64();
     else (void)startCycle; // referenced only when HasTimeout is true
+    /* One abort-poll budget shared across all endpoints in this flush */
+    uint32_t abortSteps = 0;
 
     /* For each endpoint with outstanding work, spin on the NIC-written
      * FI_WRITE + FI_READ counter until it catches up with submitted_count.
@@ -893,9 +937,9 @@ NCCL_DEVICE_INLINE static ncclResult_t flushImplMode(ncclGinCtx ctx, Coop coop, 
      * the masked difference permanently non-zero. The HW counter is read
      * with system-scope acquire so the GPU bypasses caches and observes the
      * latest NIC update through PCIe-coherent memory. */
-    auto wait_for_endpoint = [ctx, abortFlag, startCycle, timeoutCycles](nccl_ofi_gin_gdaki_dev_endpoint_handle& ep,
-                                                                         const char* epName,
-                                                                         int epIdx) -> ncclResult_t {
+    auto wait_for_endpoint = [ctx, startCycle, timeoutCycles, &abortSteps](nccl_ofi_gin_gdaki_dev_endpoint_handle& ep,
+                                                                           const char* epName,
+                                                                           int epIdx) -> ncclResult_t {
       cuda::atomic_ref<uint64_t, ncclGinScope<mode>> target_ref(ep.submitted_count);
 
       /* Drain-to-zero: outstanding = (submitted - completed) reduced to
@@ -916,7 +960,7 @@ NCCL_DEVICE_INLINE static ncclResult_t flushImplMode(ncclGinCtx ctx, Coop coop, 
             return ncclTimeout;
           }
         }
-        if (abortFlag && *abortFlag) return ncclInProgress;
+        if (nccl::utility::testAbort(ctx.abortFlag, abortSteps)) return ncclInProgress;
       }
       return ncclSuccess;
     };
@@ -948,13 +992,13 @@ done:
 /* ── flushImpl: runtime mode dispatcher ───────────────────────────── */
 
 template <bool HasTimeout, typename Coop>
-NCCL_DEVICE_INLINE static ncclResult_t flushImpl(ncclGinCtx ctx, Coop coop, cuda::memory_order ord, uint32_t* abortFlag,
+NCCL_DEVICE_INLINE static ncclResult_t flushImpl(ncclGinCtx ctx, Coop coop, cuda::memory_order ord,
                                                  uint64_t timeoutCycles) {
   switch ((ncclGinResourceSharingMode)ctx.resourceSharingMode) {
   case NCCL_GIN_RESOURCE_SHARING_CTA:
-    return flushImplMode<HasTimeout, NCCL_GIN_RESOURCE_SHARING_CTA>(ctx, coop, ord, abortFlag, timeoutCycles);
+    return flushImplMode<HasTimeout, NCCL_GIN_RESOURCE_SHARING_CTA>(ctx, coop, ord, timeoutCycles);
   default:
-    return flushImplMode<HasTimeout, NCCL_GIN_RESOURCE_SHARING_GPU>(ctx, coop, ord, abortFlag, timeoutCycles);
+    return flushImplMode<HasTimeout, NCCL_GIN_RESOURCE_SHARING_GPU>(ctx, coop, ord, timeoutCycles);
   }
 }
 
@@ -1078,7 +1122,8 @@ struct ncclGinApi_Flush<NCCL_NET_DEVICE_GIN_EFA_GDA> {
                                       cuda::memory_order ord, uint32_t* abortFlag) {
     (void)hasDescriptor;
     (void)descriptor;
-    (void)nccl::gin::efa_gda::flushImpl<false>(ctx, coop, ord, abortFlag, 0);
+    (void)abortFlag; /* the backend polls ctx.abortFlag */
+    (void)nccl::gin::efa_gda::flushImpl<false>(ctx, coop, ord, 0);
   }
 
   template <typename Coop>
@@ -1087,7 +1132,8 @@ struct ncclGinApi_Flush<NCCL_NET_DEVICE_GIN_EFA_GDA> {
                                               uint32_t* abortFlag, uint64_t timeoutCycles) {
     (void)hasDescriptor;
     (void)descriptor;
-    return nccl::gin::efa_gda::flushImpl<true>(ctx, coop, ord, abortFlag, timeoutCycles);
+    (void)abortFlag; /* the backend polls ctx.abortFlag */
+    return nccl::gin::efa_gda::flushImpl<true>(ctx, coop, ord, timeoutCycles);
   };
 };
 

@@ -271,6 +271,9 @@ ncclResult_t ncclTuningCeModelSim(struct ncclTuningInput_t* const input, struct 
   case ncclCeMethodId_AllGather_HierRing:
     {
       if (local || comm->nNodes < 2 || comm->rmaState.rmaProxyState.numIntCtx < 1) return ncclSuccess;
+      if (ncclCeArchForComm(comm) != CE_ARCH_BLACKWELL && input->algSelection == 0 &&
+          method != ncclCeMethodId_AllGather_HierDirect)
+        return ncclSuccess;
       auto estimate =
         ncclHierCeAllGatherEstimate(comm, (ncclCeMethodId)method, input->nBytes, input->inPlace, input->captured);
       result->timeUs = estimate.timeUs;

@@ -1475,8 +1475,7 @@ static ncclResult_t ncclHierCeAllGatherDirect(struct ncclComm* comm, struct nccl
   // so whole peers land on contexts at full chunk width (ncclHierCollChunkCtx).
   // Both ranks build the same chunk plan, so sender and receiver agree on each
   // chunk's context (a signal raised on context c is awaited on context c).
-  // RailSync stays on the first internal context. Direct defaults to one
-  // context; an explicit context override can distribute chunks across more.
+  // RailSync stays on the first internal context.
   struct ncclRmaProxyState* rmaProxyState = &comm->rmaState.rmaProxyState;
   int baseCtx = comm->config.numRmaCtx;
   int railCtx = baseCtx;
@@ -1808,8 +1807,7 @@ static int ncclHierAllGatherPipeNumCtx(struct ncclRmaProxyState* rmaProxyState, 
 
 int ncclHierCeAllGatherNumCtx(struct ncclComm* comm, size_t perRankBytes, bool captured, ncclCeMethodId method) {
   struct ncclRmaProxyState* proxy = &comm->rmaState.rmaProxyState;
-  if (method == ncclCeMethodId_AllGather_HierDirect)
-    return ncclParamHierCeCollNumCtx() > 0 ? ncclHierCollNumCtx(proxy, perRankBytes, comm->nNodes - 1) : 1;
+  if (method == ncclCeMethodId_AllGather_HierDirect) return ncclHierCollNumCtx(proxy, perRankBytes, comm->nNodes - 1);
   if (method == ncclCeMethodId_AllGather_HierPipe) return ncclHierAllGatherPipeNumCtx(proxy, perRankBytes);
   return ncclHierCollRingNumCtx(proxy, perRankBytes, captured);
 }

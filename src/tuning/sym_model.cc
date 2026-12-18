@@ -136,13 +136,11 @@ ncclResult_t ncclTuningSymkModelSim(struct ncclTuningInput_t* const inputs, stru
       tuning->timeUs = -1.0f;
       return ncclSuccess;
     }
-    if (ncclTeamCftMultimem(inputs->comm).nRanks > 1 &&
-        ncclTeamCft(inputs->comm, NCCL_CFT_TEAM_HIER_MULTIMEM).nRanks > 1) {
+    const size_t ucRailCount = ncclTeamCft(inputs->comm, NCCL_CFT_TEAM_HIER_MULTIMEM).nRanks;
+    if (ncclTeamCftMultimem(inputs->comm).nRanks > 1 && ucRailCount > 1) {
       struct ncclDevrWindow* recvWin = inputs->symRecvWin;
       size_t bytesPerRank = inputs->count * ncclTypeSize(inputs->datatype);
-      // Independent local MC loads do not order in-place self-writes after the UC issuer's input reads.
-      if (inputs->inPlace || recvWin == nullptr || !(recvWin->winFlags & NCCL_WIN_CFT_COUNTED) ||
-          inputs->symRecvOffset > recvWin->size ||
+      if (recvWin == nullptr || !(recvWin->winFlags & NCCL_WIN_CFT_COUNTED) || inputs->symRecvOffset > recvWin->size ||
           bytesPerRank > (recvWin->size - inputs->symRecvOffset) / inputs->comm->nRanks) {
         tuning->valid = 0;
         tuning->timeUs = -1.0f;
@@ -152,7 +150,8 @@ ncclResult_t ncclTuningSymkModelSim(struct ncclTuningInput_t* const inputs, stru
       size_t padding = (size_t(0) - outputEnd) % ncclSymkAllGatherCftCounterAlign;
       size_t remainingBytes = recvWin->size - outputEnd;
       size_t chunkCount = divUp(bytesPerRank, size_t(ncclSymkAllGatherCftChunkBytes));
-      if (remainingBytes < padding || chunkCount > (remainingBytes - padding) / ncclSymkAllGatherCftCounterAlign) {
+      const size_t counterBytesPerChunk = ucRailCount * ncclSymkAllGatherCftCounterAlign;
+      if (remainingBytes < padding || chunkCount > (remainingBytes - padding) / counterBytesPerChunk) {
         tuning->valid = 0;
         tuning->timeUs = -1.0f;
         return ncclSuccess;

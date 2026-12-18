@@ -28,12 +28,13 @@ struct ncclSymkCftTeams {
 // Counter storage follows the receive payload; counted CFT requires every counter to be 256-byte aligned.
 struct ncclSymkCftCounterLayout {
   size_t baseOffset;
+  size_t railCount;
 
-  NCCL_DEVICE_INLINE explicit ncclSymkCftCounterLayout(size_t outputEndOffset)
-    : baseOffset(nccl::utility::alignUp(outputEndOffset, ncclSymkAllGatherCftCounterAlign)) {}
+  NCCL_DEVICE_INLINE ncclSymkCftCounterLayout(size_t outputEndOffset, size_t railCount)
+    : baseOffset(nccl::utility::alignUp(outputEndOffset, ncclSymkAllGatherCftCounterAlign)), railCount(railCount) {}
 
-  NCCL_DEVICE_INLINE size_t chunkOffset(size_t chunkIndex) const {
-    return baseOffset + chunkIndex * ncclSymkAllGatherCftCounterAlign;
+  NCCL_DEVICE_INLINE size_t sliceOffset(size_t chunkIndex, size_t sourceRail) const {
+    return baseOffset + (chunkIndex * railCount + sourceRail) * ncclSymkAllGatherCftCounterAlign;
   }
 };
 
@@ -113,17 +114,20 @@ __device__ __forceinline__ void ncclSymkRun_AllGather_RailA2A_Cft(ncclSymkDevWor
       return chunk;
     };
     const size_t outputEndOffset = output.offset + size_t(devComm.nRanks) * nAllBytes;
-    const ncclSymkCftCounterLayout counters(outputEndOffset);
+    const size_t ucRailCount = teams.ucTeam.nRanks;
+    const ncclSymkCftCounterLayout counters(outputEndOffset, ucRailCount);
     uint8_t* send = input.localPtr();
     uint8_t* recv = output.localPtr();
     uint8_t* recvWindowBase = (uint8_t*)ncclGetLocalPointer(output.window, 0);
     const bool inPlace = send == recv + teams.recvByteOffset(teams.ucTeam.rank, teams.mcTeam.rank, nAllBytes, 0);
 
     if (hasMcPeers && hasUcPeers) {
-      // Every chunk has a private completion counter, so no counter is recycled while the pipeline is active.
+      // Each source slice has its own completion counter.
       if (ctaCoop.thread_rank() == 0) {
         for (size_t chunk = block; chunk < chunkCount; chunk += nBlocks) {
-          *(uint64_t*)(recvWindowBase + counters.chunkOffset(chunkIndex(chunk))) = 0;
+          for (size_t rail = 0; rail < ucRailCount; rail++) {
+            *reinterpret_cast<uint64_t*>(recvWindowBase + counters.sliceOffset(chunkIndex(chunk), rail)) = 0;
+          }
         }
       }
       cftBarrier.sync(ctaCoop, cuda::memory_order_release, ncclMemProxyType::Generic, ncclMemProxyType::Fabric);
@@ -134,7 +138,6 @@ __device__ __forceinline__ void ncclSymkRun_AllGather_RailA2A_Cft(ncclSymkDevWor
     for (int slot = 0; slot < ncclSymkAllGatherCftHierBufferCount; slot++) {
       smemBuffer[slot] = reinterpret_cast<uint8_t*>(ctaSmem) + (slot % bufferCount) * chunkBytes;
     }
-    const size_t ucRailCount = teams.ucTeam.nRanks;
     const size_t ucChunkCount = chunkCount <= block ? 0 : divUp(chunkCount - block, size_t(nBlocks));
     const bool isUcIssuer = ctaCoop.thread_rank() == 0;
     const bool isMcIssuer = ctaCoop.thread_rank() == (hasUcPeers ? WARP_SIZE : 0);
@@ -166,15 +169,19 @@ __device__ __forceinline__ void ncclSymkRun_AllGather_RailA2A_Cft(ncclSymkDevWor
           const size_t recvByteOffset =
             teams.recvByteOffset(teams.ucTeam.rank, teams.mcTeam.rank, nAllBytes, ucByteOffset);
 
-          if (!hasMcPeers && !inPlace) {
+          if (!inPlace) {
             ncclTmaStoreAsync(threadCoop, recv + recvByteOffset, smemBuffer[ucSlot ^ 1], ucBytes);
           }
-          ncclSymkCftPutUcPeers(ucCft, threadCoop, teams, output.window, output.offset + recvByteOffset,
-                                counters.chunkOffset(ucTxChunk), devComm, smemBuffer[ucSlot ^ 1], ucBytes, hasMcPeers,
-                                ucTxBytes);
-        }
-
-        if (ucTxCount < ucCpCount) {
+          const size_t counterOffset = counters.sliceOffset(ucTxChunk, teams.ucTeam.rank);
+          ncclSymkCftPutUcPeers(ucCft, threadCoop, teams, output.window, output.offset + recvByteOffset, counterOffset,
+                                devComm, smemBuffer[ucSlot ^ 1], ucBytes, hasMcPeers, ucTxBytes);
+          if (hasMcPeers) {
+            // Count the local slice after its TMA store completes, or after its input read for in-place calls.
+            if (!inPlace) cuda::ptx::cp_async_bulk_wait_group(cuda::ptx::n32_t<0>());
+            uint64_t* counter = reinterpret_cast<uint64_t*>(recvWindowBase + counterOffset);
+            cuda::atomic_ref<uint64_t, cuda::thread_scope_system> receivedBytes{*counter};
+            receivedBytes.fetch_add(ucBytes, cuda::memory_order_release);
+          }
           ucCft.flushSmem(threadCoop);
           if (!hasMcPeers && !inPlace) ncclTmaStoreWait(threadCoop);
           ucTxCount++;
@@ -200,43 +207,34 @@ __device__ __forceinline__ void ncclSymkRun_AllGather_RailA2A_Cft(ncclSymkDevWor
       size_t mcTxBytes = 0;
       const size_t mcRailCount = ucRailCount;
       const size_t mcItemCount = ucChunkCount * mcRailCount;
-      size_t mcReadyCount = hasUcPeers ? 0 : mcItemCount;
       size_t mcCpCount = 0;
       size_t mcTxCount = 0;
       int mcSlot = 2;
 
-      // Each chunk starts with the local input, followed by the remote sources. Only remote loads need counted
-      // completion. Issue the next ready TMA load and the previous MC put before waiting and rotating slots 2-3.
+      // Poll the next source slice and send the previous one even if the next slice has not arrived.
       while (mcTxCount < mcItemCount) {
-        if (mcReadyCount < mcItemCount) {
-          if (mcReadyCount % mcRailCount == 0) {
-            // Local input is ready independently of incoming UC writes.
-            mcReadyCount++;
-          } else {
-            const size_t ucRxChunk = chunkIndex(block + (mcReadyCount / mcRailCount) * nBlocks);
-            const size_t ucRxByteOffset = ucRxChunk * chunkBytes;
-            const uint32_t ucRxBytes = uint32_t(min(count - ucRxByteOffset, chunkBytes));
-            uint64_t* counter = (uint64_t*)(recvWindowBase + counters.chunkOffset(ucRxChunk));
-            if (mcCft.waitCounted(threadCoop, cuda::memory_order_acquire, ncclMemProxyType::Generic, counter,
-                                  (ucRailCount - 1) * ucRxBytes, /*timeoutCycles=*/uint64_t(0)) == ncclSuccess) {
-              mcReadyCount += mcRailCount - 1;
-            }
-          }
-        }
-
-        if (mcCpCount < mcReadyCount) {
+        bool mcLoadIssued = false;
+        if (mcCpCount < mcItemCount) {
           const size_t mcCpChunk = chunkIndex(block + (mcCpCount / mcRailCount) * nBlocks);
           int mcCpRank = teams.ucTeam.rank + mcCpCount % mcRailCount;
           if (mcCpRank >= ucRailCount) mcCpRank -= ucRailCount;
           const size_t mcCpByteOffset = mcCpChunk * chunkBytes;
           const uint32_t mcCpBytes = uint32_t(min(count - mcCpByteOffset, chunkBytes));
-          uint8_t* mcCpSource = send + mcCpByteOffset;
-          if (mcCpRank != teams.ucTeam.rank) {
-            const size_t mcCpRecvByteOffset =
-              teams.recvByteOffset(mcCpRank, teams.mcTeam.rank, nAllBytes, mcCpByteOffset);
-            mcCpSource = recv + mcCpRecvByteOffset;
+          if (hasUcPeers) {
+            uint64_t* counter = reinterpret_cast<uint64_t*>(recvWindowBase + counters.sliceOffset(mcCpChunk, mcCpRank));
+            if (mcCft.waitCounted(threadCoop, cuda::memory_order_acquire, ncclMemProxyType::Generic, counter, mcCpBytes,
+                                  /*timeoutCycles=*/uint64_t(0)) == ncclSuccess) {
+              // Acquire the release add when the slice was produced by the local issuer.
+              cuda::atomic_thread_fence(cuda::memory_order_acquire, cuda::thread_scope_system);
+              const size_t recvByteOffset =
+                teams.recvByteOffset(mcCpRank, teams.mcTeam.rank, nAllBytes, mcCpByteOffset);
+              ncclTmaLoadAsync(threadCoop, copyState[mcSlot], smemBuffer[mcSlot], recv + recvByteOffset, mcCpBytes);
+              mcLoadIssued = true;
+            }
+          } else {
+            ncclTmaLoadAsync(threadCoop, copyState[mcSlot], smemBuffer[mcSlot], send + mcCpByteOffset, mcCpBytes);
+            mcLoadIssued = true;
           }
-          ncclTmaLoadAsync(threadCoop, copyState[mcSlot], smemBuffer[mcSlot], mcCpSource, mcCpBytes);
         }
 
         if (mcTxCount < mcCpCount) {
@@ -265,7 +263,7 @@ __device__ __forceinline__ void ncclSymkRun_AllGather_RailA2A_Cft(ncclSymkDevWor
           }
           mcTxCount++;
         }
-        if (mcCpCount < mcReadyCount) {
+        if (mcLoadIssued) {
           ncclTmaLoadWait(threadCoop, copyState[mcSlot]);
           mcCpCount++;
           mcSlot ^= 1;

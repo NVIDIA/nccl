@@ -366,6 +366,10 @@ public:
 // Need a power of two to ensure it divides by parallelFactor (which is also a power of two)
 #define NCCL_PAT_NWORKERS 512
 #define NCCL_PAT_MULTI_RPN_NWORKERS 256
+// One-RPN PAT block size: NCCL_PAT_NWORKERS workers plus one warp holding the algo thread (tid == NCCL_PAT_NWORKERS).
+#define NCCL_PAT_NTHREADS (NCCL_PAT_NWORKERS + WARP_SIZE)
+// PAT work includes the algorithm warp. Barrier 15 is reserved for workers only.
+#define NCCL_PAT_SYNC_NTHREADS_BARRIER_ID 14
 
 static constexpr int PatUsed = 0x1, PatSkipped = 0x2;
 

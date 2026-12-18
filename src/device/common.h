@@ -104,6 +104,12 @@ __device__ inline void barrier_sync_aligned(int name, int nThreads) {
   asm volatile("barrier.sync.aligned %0, %1;" ::"r"(name), "r"(nThreads) : "memory");
 }
 
+// In a grouped launch, a CTA can have 640 threads while only 544 execute one-RPN PAT.
+// Use a separate named barrier to wait for just the PAT threads instead of calling __syncthreads().
+__device__ __forceinline__ void syncPatThreadsInCta(int nthreads) {
+  barrier_sync(NCCL_PAT_SYNC_NTHREADS_BARRIER_ID, nthreads);
+}
+
 __device__ inline bool barrier_red_or(bool vote, int name) {
   int ans;
   asm volatile("{ .reg .pred p;"

@@ -96,14 +96,14 @@ struct RunWorkColl<ncclFuncReduceScatter, T, RedOp, NCCL_ALGO_PAT, NCCL_PROTO_SI
     const int nScatterWorkers = NCCL_MAX_NTHREADS - nworkers - WARP_SIZE;
     struct ncclPatShmem* shmem = (struct ncclPatShmem*)ncclScratchForWarp(0);
     uint64_t pollCount = 0;
-    __syncthreads(); // Don't start using shared mem until everyone arrives
+    syncPatThreadsInCta(nthreads); // Don't start using shared mem until all PAT threads arrive
     for (int i = tid; i < NCCL_SHMEM_PAT_STEPS; i += nthreads) {
       shmem->patSteps[i].flags = 0;
       shmem->patSteps[i].step = -1;
     }
     if (tid == 0) shmem->localAccSize = 0;
     if (tid == 0) shmem->parallelFactor = 0;
-    __syncthreads();
+    syncPatThreadsInCta(nthreads);
 
     if (work->isOneRPN) {
       if (tid == nworkers) {

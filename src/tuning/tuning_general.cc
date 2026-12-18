@@ -201,7 +201,11 @@ ncclResult_t ncclTuningGetChannels(struct ncclTuningInput_t* const input, struct
   }
   nt = nt / WARP_SIZE < 3 ? 3 * WARP_SIZE : nt;
   if (result->algo == NCCL_ALGO_TREE && forceMaxTreeThreads) nt = NCCL_MAX_NTHREADS;
-  if (result->algo == NCCL_ALGO_PAT) nt = NCCL_MAX_NTHREADS;
+  if (result->algo == NCCL_ALGO_PAT) {
+    // Multi-RPN PAT also runs NVLS gather/scatter workers and puts its algo thread on the last tid,
+    // so it needs the full block. One-RPN PAT only needs NCCL_PAT_NTHREADS.
+    nt = input->comm->isOneRPN ? NCCL_PAT_NTHREADS : NCCL_MAX_NTHREADS;
+  }
   if (result->maxChannels > 0 && result->maxChannels < nc) {
     nc = result->maxChannels;
   } else {

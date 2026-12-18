@@ -446,6 +446,9 @@ struct ncclSymkState {
   struct ncclSymkDevComm kcomm;
   struct ncclGenkDevComm genkComm;
   uint32_t alltoAllLLProvisionBytes;
+  uint64_t* cftCounters;
+  size_t cftCounterBytes;
+  size_t cftCounterOffset;
 };
 
 struct ncclSymkChannelWorkRange {
@@ -473,10 +476,14 @@ enum ncclDevProfilerMode : uint8_t {
 
 struct alignas(16) ncclSymkDevWorkArgs {
   struct ncclSymkDevComm kcomm;
-  int nMaxChannels;
-  int maxDynamicSmem;
+  uint16_t nMaxChannels;
   uint8_t profilerMode; // ncclDevProfilerMode bits; nonzero means profilerWorkCounters[nMaxChannels] follows
+  int maxDynamicSmem;
+  // CFT AllGather launches contain one work item.
+  uint64_t* cftCounters;
+  size_t cftCounterOffset;
 };
+static_assert(MAXCHANNELS <= UINT16_MAX);
 
 struct alignas(16) ncclGenkDevWorkArgs {
   struct ncclGenkDevComm kcomm;
@@ -555,6 +562,8 @@ ncclSymkKernelMask ncclSymkMask(struct ncclComm* comm, ncclFunc_t coll, int /*nc
                                 size_t nElts, bool symAligned16B = true, bool symInputAligned16B = true);
 
 ncclResult_t ncclSymkMakeDevWork(struct ncclComm* comm, struct ncclTaskColl* task, struct ncclSymkDevWork* outDevWork);
+ncclResult_t ncclSymkSetupCftCounters(struct ncclComm* comm, ncclSymkKernelId kernelId, size_t bytesPerRank,
+                                      struct ncclSymkDevWorkArgs* args);
 bool ncclSymkTmaAvailable(struct ncclComm* comm);
 bool ncclSymkTmaDeepEligible(struct ncclComm* comm, ncclSymkKernelId k, size_t nBytes, int nBlocks);
 

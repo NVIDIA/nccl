@@ -364,6 +364,8 @@ static ncclResult_t symSchedBuildKernelPlan(struct ncclComm* comm, struct ncclSy
     kernelPlan->kernelSymArgs = argsBuf;
     kernelPlan->profiler = nullptr;
 
+    NCCLCHECKGOTO(ncclSymkSetupCftCounters(comm, kernelId, headRaw->count * ncclTypeSize(datatype), argsBuf), ret,
+                  fail);
     argsBuf->nMaxChannels = totalChannels;
     argsBuf->maxDynamicSmem = maxDynamicSmem;
     // KernelCh-only launches leave the phase bit clear, so the profile variant skips the

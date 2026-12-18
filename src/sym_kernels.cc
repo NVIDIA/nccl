@@ -926,6 +926,55 @@ ncclResult_t ncclSymkMakeDevWork(struct ncclComm* comm, struct ncclTaskColl* tas
   return ncclSuccess;
 }
 
+ncclResult_t ncclSymkSetupCftCounters(struct ncclComm* comm, ncclSymkKernelId kernelId, size_t bytesPerRank,
+                                      struct ncclSymkDevWorkArgs* args) {
+  if (kernelId != ncclSymkKernelId_AllGather_RailA2A_Cft) return ncclSuccess;
+  size_t ucRailCount = ncclTeamCft(comm, NCCL_CFT_TEAM_HIER_MULTIMEM).nRanks;
+  if (ncclTeamCftMultimem(comm).nRanks == 1 || ucRailCount == 1) return ncclSuccess;
+
+#if CUDA_VERSION >= 13030
+  ncclResult_t ret = ncclSuccess;
+  size_t counterBytes =
+    divUp(bytesPerRank, size_t(ncclSymkAllGatherCftChunkBytes)) * ucRailCount * ncclSymkAllGatherCftCounterAlign;
+  struct ncclSymkState* symk = &comm->symkState;
+  struct ncclDevrState* devr = &comm->devrState;
+  void* counters = nullptr;
+  int64_t offset = 0;
+  cudaStreamCaptureMode captureMode = cudaStreamCaptureModeRelaxed;
+  if (counterBytes > symk->cftCounterBytes) {
+    counterBytes = alignUp(pow2Up(counterBytes), devr->granularity);
+    CUDACHECK(cudaThreadExchangeStreamCaptureMode(&captureMode));
+    NCCLCHECKGOTO(ncclCuMemAlloc(&counters, nullptr, ncclCuMemHandleType, counterBytes, comm->memManager,
+                                 ncclMemOffload, ncclMemPersistHint),
+                  ret, fail);
+    NCCLCHECKGOTO(ncclSpaceAlloc(&devr->bigSpace, std::min(ncclCftCountedMaxSize, devr->bigSize), counterBytes,
+                                 devr->granularity, &offset),
+                  ret, fail);
+    CUCHECKGOTO(cuLogicalEndpointBindAddr(devr->le[1].baseId + devr->cftSelf, (CUdevice)comm->cudaDev, offset, counters,
+                                          counterBytes, 0),
+                ret, fail_space);
+    // Endpoint teardown unbinds counters before communicator destructors free their backing.
+    ncclCommPushCudaFree(comm, counters);
+    symk->cftCounters = static_cast<uint64_t*>(counters);
+    symk->cftCounterBytes = counterBytes;
+    symk->cftCounterOffset = offset;
+    cudaThreadExchangeStreamCaptureMode(&captureMode);
+  }
+  args->cftCounters = symk->cftCounters;
+  args->cftCounterOffset = symk->cftCounterOffset;
+  return ncclSuccess;
+
+fail_space:
+  ncclSpaceFree(&devr->bigSpace, offset, counterBytes);
+fail:
+  if (counters != nullptr) NCCLCHECKIGNORE(ncclCudaFree(counters, comm->memManager), ret);
+  cudaThreadExchangeStreamCaptureMode(&captureMode);
+  return ret;
+#else
+  return ncclInvalidUsage;
+#endif
+}
+
 ncclResult_t ncclGetSymRegType(struct ncclDevrWindow* sendWin, struct ncclDevrWindow* recvWin,
                                ncclSymRegType_t* winRegType) {
   bool isSendSymmReg = false;

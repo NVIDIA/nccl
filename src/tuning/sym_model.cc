@@ -146,16 +146,6 @@ ncclResult_t ncclTuningSymkModelSim(struct ncclTuningInput_t* const inputs, stru
         tuning->timeUs = -1.0f;
         return ncclSuccess;
       }
-      size_t outputEnd = inputs->symRecvOffset + size_t(inputs->comm->nRanks) * bytesPerRank;
-      size_t padding = (size_t(0) - outputEnd) % ncclSymkAllGatherCftCounterAlign;
-      size_t remainingBytes = recvWin->size - outputEnd;
-      size_t chunkCount = divUp(bytesPerRank, size_t(ncclSymkAllGatherCftChunkBytes));
-      const size_t counterBytesPerChunk = ucRailCount * ncclSymkAllGatherCftCounterAlign;
-      if (remainingBytes < padding || chunkCount > (remainingBytes - padding) / counterBytesPerChunk) {
-        tuning->valid = 0;
-        tuning->timeUs = -1.0f;
-        return ncclSuccess;
-      }
     }
     int nUserCTAs = ncclSymkModelCtasEnvOverride();
     int maxBlocks = std::min(inputs->maxCTAs, ncclSymkMaxBlocks);

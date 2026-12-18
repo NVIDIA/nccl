@@ -18,6 +18,8 @@
 ////////////////////////////////////////////////////////////////////////////////
 // ncclDevr[_]: runtime implements for symmetric API.
 
+constexpr size_t ncclCftCountedMaxSize = size_t(256ULL << 30);
+
 struct ncclDevrMemory;
 
 // No public NCCL_WIN_REGISTER_* flag means all capabilities. Specifying one or more

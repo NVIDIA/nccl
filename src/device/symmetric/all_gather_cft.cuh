@@ -25,16 +25,14 @@ struct ncclSymkCftTeams {
   }
 };
 
-// Counter storage follows the receive payload; counted CFT requires every counter to be 256-byte aligned.
+// Counted CFT requires every counter to be 256-byte aligned.
 struct ncclSymkCftCounterLayout {
-  size_t baseOffset;
   size_t railCount;
 
-  NCCL_DEVICE_INLINE ncclSymkCftCounterLayout(size_t outputEndOffset, size_t railCount)
-    : baseOffset(nccl::utility::alignUp(outputEndOffset, ncclSymkAllGatherCftCounterAlign)), railCount(railCount) {}
+  NCCL_DEVICE_INLINE explicit ncclSymkCftCounterLayout(size_t railCount) : railCount(railCount) {}
 
   NCCL_DEVICE_INLINE size_t sliceOffset(size_t chunkIndex, size_t sourceRail) const {
-    return baseOffset + (chunkIndex * railCount + sourceRail) * ncclSymkAllGatherCftCounterAlign;
+    return (chunkIndex * railCount + sourceRail) * ncclSymkAllGatherCftCounterAlign;
   }
 };
 
@@ -59,9 +57,7 @@ static NCCL_DEVICE_INLINE void ncclSymkCftPutUcPeers(
       size_t leOffset;
       ncclGetCftLeInfo(recvwin, recvOffset, peer, teams.ucTeam, comm, &leId, &leOffset);
       if (counted) {
-        size_t counterLeOffset;
-        ncclGetCftLeInfo(recvwin, counterOffset, peer, teams.ucTeam, comm, &leId, &counterLeOffset);
-        ucCft.putCounted(coop, leId, leOffset, counterLeOffset, smemBuffer, bytes);
+        ucCft.putCounted(coop, leId, leOffset, counterOffset, smemBuffer, bytes);
       } else {
         ucCft.put(coop, leId, leOffset, smemBuffer, bytes);
       }
@@ -113,12 +109,12 @@ __device__ __forceinline__ void ncclSymkRun_AllGather_RailA2A_Cft(ncclSymkDevWor
       }
       return chunk;
     };
-    const size_t outputEndOffset = output.offset + size_t(devComm.nRanks) * nAllBytes;
     const size_t ucRailCount = teams.ucTeam.nRanks;
-    const ncclSymkCftCounterLayout counters(outputEndOffset, ucRailCount);
+    const ncclSymkCftCounterLayout counters(ucRailCount);
     uint8_t* send = input.localPtr();
     uint8_t* recv = output.localPtr();
-    uint8_t* recvWindowBase = (uint8_t*)ncclGetLocalPointer(output.window, 0);
+    uint8_t* counterBase = reinterpret_cast<uint8_t*>(args->cftCounters);
+    const size_t counterLeBase = args->cftCounterOffset;
     const bool inPlace = send == recv + teams.recvByteOffset(teams.ucTeam.rank, teams.mcTeam.rank, nAllBytes, 0);
 
     if (hasMcPeers && hasUcPeers) {
@@ -126,7 +122,7 @@ __device__ __forceinline__ void ncclSymkRun_AllGather_RailA2A_Cft(ncclSymkDevWor
       if (ctaCoop.thread_rank() == 0) {
         for (size_t chunk = block; chunk < chunkCount; chunk += nBlocks) {
           for (size_t rail = 0; rail < ucRailCount; rail++) {
-            *reinterpret_cast<uint64_t*>(recvWindowBase + counters.sliceOffset(chunkIndex(chunk), rail)) = 0;
+            *reinterpret_cast<uint64_t*>(counterBase + counters.sliceOffset(chunkIndex(chunk), rail)) = 0;
           }
         }
       }
@@ -173,12 +169,13 @@ __device__ __forceinline__ void ncclSymkRun_AllGather_RailA2A_Cft(ncclSymkDevWor
             ncclTmaStoreAsync(threadCoop, recv + recvByteOffset, smemBuffer[ucSlot ^ 1], ucBytes);
           }
           const size_t counterOffset = counters.sliceOffset(ucTxChunk, teams.ucTeam.rank);
-          ncclSymkCftPutUcPeers(ucCft, threadCoop, teams, output.window, output.offset + recvByteOffset, counterOffset,
-                                devComm, smemBuffer[ucSlot ^ 1], ucBytes, hasMcPeers, ucTxBytes);
+          ncclSymkCftPutUcPeers(ucCft, threadCoop, teams, output.window, output.offset + recvByteOffset,
+                                counterLeBase + counterOffset, devComm, smemBuffer[ucSlot ^ 1], ucBytes, hasMcPeers,
+                                ucTxBytes);
           if (hasMcPeers) {
             // Count the local slice after its TMA store completes, or after its input read for in-place calls.
             if (!inPlace) cuda::ptx::cp_async_bulk_wait_group(cuda::ptx::n32_t<0>());
-            uint64_t* counter = reinterpret_cast<uint64_t*>(recvWindowBase + counterOffset);
+            uint64_t* counter = reinterpret_cast<uint64_t*>(counterBase + counterOffset);
             cuda::atomic_ref<uint64_t, cuda::thread_scope_system> receivedBytes{*counter};
             receivedBytes.fetch_add(ucBytes, cuda::memory_order_release);
           }
@@ -221,7 +218,7 @@ __device__ __forceinline__ void ncclSymkRun_AllGather_RailA2A_Cft(ncclSymkDevWor
           const size_t mcCpByteOffset = mcCpChunk * chunkBytes;
           const uint32_t mcCpBytes = uint32_t(min(count - mcCpByteOffset, chunkBytes));
           if (hasUcPeers) {
-            uint64_t* counter = reinterpret_cast<uint64_t*>(recvWindowBase + counters.sliceOffset(mcCpChunk, mcCpRank));
+            uint64_t* counter = reinterpret_cast<uint64_t*>(counterBase + counters.sliceOffset(mcCpChunk, mcCpRank));
             if (mcCft.waitCounted(threadCoop, cuda::memory_order_acquire, ncclMemProxyType::Generic, counter, mcCpBytes,
                                   /*timeoutCycles=*/uint64_t(0)) == ncclSuccess) {
               // Acquire the release add when the slice was produced by the local issuer.

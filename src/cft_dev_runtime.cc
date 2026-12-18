@@ -195,7 +195,7 @@ ncclResult_t symTeamObtainUcLe(struct ncclComm* comm, struct ncclDevrTeam* t, st
   ncclTeam_t flatTeam = ncclTeamCft(comm);
   int importedCount = 0, bindCount = 0, releaseCount = 0;
   // Counted LEs are limited to 256GB in size
-  const size_t leSize = counted ? std::min(size_t(256ULL << 30), devr->bigSize) : devr->bigSize;
+  const size_t leSize = counted ? std::min(ncclCftCountedMaxSize, devr->bigSize) : devr->bigSize;
   ncclCftLeId leUcSelf = NCCL_LE_ID_INVALID;
   CUlogicalEndpointFabricHandle* leUcHandles = nullptr;
   int* cftRankList = nullptr;
@@ -291,7 +291,7 @@ ncclResult_t symTeamObtainMcLe(struct ncclComm* comm, struct ncclDevrTeam* t, st
   ncclCftLeId mcLeIdBase = NCCL_LE_ID_INVALID;
   int bindCount = 0, releaseCount = 0;
   // Counted LEs are limited to 256GB in size
-  const size_t leSize = counted ? std::min(size_t(256ULL << 30), devr->bigSize) : devr->bigSize;
+  const size_t leSize = counted ? std::min(ncclCftCountedMaxSize, devr->bigSize) : devr->bigSize;
 
   CUlogicalEndpointProp prop = {};
   prop.type = CU_LOGICAL_ENDPOINT_TYPE_MULTICAST;

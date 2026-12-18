@@ -819,7 +819,7 @@ static ncclResult_t symMemoryObtain(struct ncclComm* comm, CUmemGenericAllocatio
   bool ucBound = false;
   bool counted = winFlags & NCCL_WIN_CFT_COUNTED;
 
-  if (counted && size > (256ULL << 30)) {
+  if (counted && size > ncclCftCountedMaxSize) {
     WARN("Window size exceeded limit of 256GB for CFT Counted.");
     return ncclInvalidUsage;
   }

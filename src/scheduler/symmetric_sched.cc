@@ -89,10 +89,15 @@ static size_t symkMaxDevWorkArgsSize(int nChannels, int nWorks, bool profiler) {
                   ncclSymkDevWorkArgsSize<ncclGenkDevWorkArgs>(nChannels, nWorks, profiler));
 }
 
-static void setMinChunkPayloadBytes(struct ncclSymkDevWorkArgs* /*args*/, int /*minChunkPayloadBytes*/) {}
+static ncclResult_t setLaunchArgs(struct ncclComm* comm, struct ncclTaskColl* task, struct ncclSymkDevWorkArgs* args) {
+  return ncclSymkSetupCftCounters(comm, static_cast<ncclSymkKernelId>(task->devFuncId),
+                                  task->count * ncclTypeSize(task->datatype), args);
+}
 
-static void setMinChunkPayloadBytes(struct ncclGenkDevWorkArgs* args, int minChunkPayloadBytes) {
-  args->minChunkPayloadBytes = minChunkPayloadBytes;
+static ncclResult_t setLaunchArgs(struct ncclComm* /*comm*/, struct ncclTaskColl* task,
+                                  struct ncclGenkDevWorkArgs* args) {
+  args->minChunkPayloadBytes = task->minChunkPayloadBytes;
+  return ncclSuccess;
 }
 
 ncclResult_t ncclMakeSymmetricTaskList(struct ncclComm* comm, struct ncclTaskColl* task,
@@ -396,7 +401,7 @@ static ncclResult_t ncclSymmetricTaskSchedulerImpl(
   // phase stamps and their fence at runtime.
   argsBuf->profilerMode =
     profilerEnabled ? ncclProfilerDeviceMode(headTask->eActivationMask) : (uint8_t)ncclDevProfilerModeNone;
-  setMinChunkPayloadBytes(argsBuf, headTask->minChunkPayloadBytes);
+  NCCLCHECKGOTO(setLaunchArgs(comm, headTask, argsBuf), ret, fail);
 
   if (!isAlltoAllLLKernel) {
     remainCell = cellPerChannel = ncclSymkCellsPerChannel(totalCount, nMaxChannels, cellCount);
@@ -529,6 +534,7 @@ static ncclResult_t ncclSymmetricTaskSchedulerImpl(
 exit:
   return ret;
 fail:
+  free(argsBuf);
   goto exit;
 }
 

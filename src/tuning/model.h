@@ -42,20 +42,21 @@ inline float ncclTuningProtoBWFactor(int proto) {
 
 // bwPerCTA is the expected per CTA bandwidth of the algo/proto for the model.
 // This value is clamped to the tuning constant if one if defined and is positive and non-zero.
-inline float ncclTuningProtoBW(struct ncclComm* comm, int algo, int proto, float bwPerCTA) {
+inline float ncclTuningProtoBW(struct ncclComm* comm, ncclTunerConstants_t* tuningConstants, int algo, int proto,
+                               float bwPerCTA) {
   int index, compCapIndex;
   ncclTuningGetConstantsIndexes(comm, nullptr, &index);
   compCapIndex = ncclTuningGetCompCapIndex(comm);
   double (*constants)[NCCL_NUM_TUNING_SCALES] = nullptr;
   if (proto == NCCL_PROTO_LL && (algo == NCCL_ALGO_RING || algo == NCCL_ALGO_TREE)) {
-    constants = comm->tuningContext.tuningConstants.llMaxBws;
+    constants = tuningConstants->llMaxBws;
   } else if (proto == NCCL_PROTO_LL128) {
     switch (algo) {
     case NCCL_ALGO_RING:
-      constants = comm->tuningContext.tuningConstants.perChMaxRingLL128Bws;
+      constants = tuningConstants->perChMaxRingLL128Bws;
       break;
     case NCCL_ALGO_TREE:
-      constants = comm->tuningContext.tuningConstants.perChMaxTreeLL128Bws;
+      constants = tuningConstants->perChMaxTreeLL128Bws;
       break;
     default:
       constants = nullptr;
@@ -64,10 +65,10 @@ inline float ncclTuningProtoBW(struct ncclComm* comm, int algo, int proto, float
   } else if (proto == NCCL_PROTO_SIMPLE) {
     switch (algo) {
     case NCCL_ALGO_TREE:
-      constants = comm->tuningContext.tuningConstants.perChMaxTreeBws;
+      constants = tuningConstants->perChMaxTreeBws;
       break;
     case NCCL_ALGO_NVLS_TREE:
-      constants = comm->tuningContext.tuningConstants.perChMaxNVLSTreeBws;
+      constants = tuningConstants->perChMaxNVLSTreeBws;
       break;
     default:
       constants = nullptr;

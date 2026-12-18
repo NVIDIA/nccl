@@ -13,7 +13,8 @@
 #include "pipeline_model.h"
 #include "../platforms/platforms.h"
 
-static float computeNVLSMaxBusBw(struct ncclComm* comm, ncclFunc_t func, int algo, int proto) {
+static float computeNVLSMaxBusBw(struct ncclComm* comm, ncclTunerConstants_t* tuningConstants, ncclFunc_t func,
+                                 int algo, int proto) {
   const struct ncclTopoGraph* graph = &comm->graphs[algo];
   int compCapIndex = ncclTuningGetCompCapIndex(comm);
 
@@ -41,12 +42,12 @@ static float computeNVLSMaxBusBw(struct ncclComm* comm, ncclFunc_t func, int alg
 
   float totalBusBw = std::min({intraBw, interBw});
   float busBwPerCTA = totalBusBw / comm->nvlsChannels;
-  busBwPerCTA = ncclTuningProtoBW(comm, algo, proto, busBwPerCTA);
+  busBwPerCTA = ncclTuningProtoBW(comm, tuningConstants, algo, proto, busBwPerCTA);
   return busBwPerCTA * comm->nvlsChannels;
 }
 
 static float nvlsMaxBusBw(struct ncclTuningInput_t* const inputs, struct ncclTuningResult_t* tuning) {
-  return computeNVLSMaxBusBw(inputs->comm, inputs->func, tuning->algo, tuning->proto);
+  return computeNVLSMaxBusBw(inputs->comm, &inputs->tuningConstants, inputs->func, tuning->algo, tuning->proto);
 }
 
 static int getNVLSSteps(int coll) {
@@ -101,8 +102,7 @@ static ncclResult_t ncclTuningPipelineNvlsGetAlgoStep(struct ncclTuningInput_t* 
         graph->bwIntra, nvlsEfficiency[compCapIndex], compCapIndex, graph->nChannels, comm->channels[0].nvls.nHeads);
   int intraHw, interHw;
   ncclTuningGetHwIndexes(comm, algo, &intraHw, &interHw);
-  float intraRtt =
-    comm->tuningContext.tuningConstants.hwLatencies[intraHw][algo][proto] * getIntraLatScaling(inputs, tuning);
+  float intraRtt = inputs->tuningConstants.hwLatencies[intraHw][algo][proto] * getIntraLatScaling(inputs, tuning);
 
   int activeHeads = ncclTuningGetNVLSActiveHeads(inputs, tuning, pipeline);
 
@@ -140,8 +140,8 @@ static ncclResult_t ncclTuningPipelineNvlsTreeGetAlgoStep(struct ncclTuningInput
   float interBw = ncclTuningProtoBWFactor(proto) * graph->bwInter / tuning->nChannels;
   int intraHw, interHw;
   ncclTuningGetHwIndexes(comm, algo, &intraHw, &interHw);
-  float intraRtt = comm->tuningContext.tuningConstants.hwLatencies[intraHw][algo][proto];
-  float interRtt = comm->tuningContext.tuningConstants.hwLatencies[interHw][algo][proto];
+  float intraRtt = inputs->tuningConstants.hwLatencies[intraHw][algo][proto];
+  float interRtt = inputs->tuningConstants.hwLatencies[interHw][algo][proto];
 
   *intra = {nStepsNVLS, intraRtt * getIntraLatScaling(inputs, tuning), intraBw * 1000};
   *inter = {(int)(2 * log2i(comm->nNodes)), interRtt * getInterLatScaling(inputs, tuning),
@@ -261,7 +261,8 @@ ncclResult_t ncclTuningPipelineNvlsModelInit(struct ncclComm* comm, int id, int 
         }
       }
     }
-    comm->tuningContext.generalBandwidths[c][algo][proto] = computeNVLSMaxBusBw(comm, (ncclFunc_t)c, algo, proto);
+    comm->tuningContext.generalBandwidths[c][algo][proto] =
+      computeNVLSMaxBusBw(comm, &comm->tuningContext.tuningConstants, (ncclFunc_t)c, algo, proto);
   }
 
   internal->pipeline.getAlgoStep = ncclTuningPipelineNvlsGetAlgoStep;
@@ -312,7 +313,8 @@ ncclResult_t ncclTuningPipelineNvlsTreeModelInit(struct ncclComm* comm, int id, 
       enabled[c] = 0; // Hard disable
       continue;
     }
-    comm->tuningContext.generalBandwidths[c][algo][proto] = computeNVLSMaxBusBw(comm, (ncclFunc_t)c, algo, proto);
+    comm->tuningContext.generalBandwidths[c][algo][proto] =
+      computeNVLSMaxBusBw(comm, &comm->tuningContext.tuningConstants, (ncclFunc_t)c, algo, proto);
   }
 
   internal->pipeline.isValid = ncclTuningPipelineNVLSTreeIsValid;

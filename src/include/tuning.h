@@ -134,6 +134,8 @@ struct ncclTuningInput_t {
   // use OOB collectives in getCollInfo. Only the first getCollInfo call of the request gets it: retries and
   // fallbacks may not happen on every rank. Callers set it only when they guarantee it.
   int tunerOobAllowed;
+  // Tuning constants for the model.
+  ncclTunerConstants_t tuningConstants;
 };
 
 struct ncclTuningContext_t {

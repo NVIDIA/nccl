@@ -92,7 +92,7 @@ ncclResult_t ncclTuningPipelineModelSim(struct ncclTuningInput_t* const inputs, 
   algBw = ncclSoftMin(channelAlgBw * nChannels, maxAlgBw, /*smoothness=*/.1 * maxAlgBw);
 
   // Keep launch latency outside the pipeline model
-  lat = comm->tuningContext.tuningConstants.baseLatencies[tuning->algo][tuning->proto];
+  lat = inputs->tuningConstants.baseLatencies[tuning->algo][tuning->proto];
   tuning->timeUs = ncclTuningGetTime(inputs, tuning->algo, lat, algBw);
 
   TRACE(NCCL_TUNING,

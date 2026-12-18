@@ -18,8 +18,8 @@ static float ringMaxBusBw(struct ncclTuningInput_t* const inputs, struct ncclTun
   const struct ncclTopoGraph* graph = &comm->graphs[tuning->algo];
   float bwFactor = 1.0f / graph->nCtasPerChannel;
   float intraBw = bwFactor * graph->bwIntra, interBw = bwFactor * graph->bwInter;
-  intraBw = ncclTuningProtoBW(comm, tuning->algo, tuning->proto, intraBw);
-  interBw = ncclTuningProtoBW(comm, tuning->algo, tuning->proto, interBw);
+  intraBw = ncclTuningProtoBW(comm, &inputs->tuningConstants, tuning->algo, tuning->proto, intraBw);
+  interBw = ncclTuningProtoBW(comm, &inputs->tuningConstants, tuning->algo, tuning->proto, interBw);
   return (comm->nNodes > 1 ? interBw : intraBw) * graph->nChannels * graph->nCtasPerChannel;
 }
 
@@ -62,10 +62,9 @@ static ncclResult_t ncclTuningPipelineRingGetAlgoStep(struct ncclTuningInput_t* 
   float intraBw = bwFactor * graph->bwIntra, interBw = bwFactor * graph->bwInter;
   int intraHw, interHw;
   ncclTuningGetHwIndexes(comm, algo, &intraHw, &interHw);
-  float intraRtt =
-    comm->tuningContext.tuningConstants.hwLatencies[intraHw][algo][proto] * getIntraLatScaling(inputs, tuning);
-  float interRtt =
-    comm->tuningContext.tuningConstants.hwLatencies[interHw][algo][proto] * getInterLatScaling(inputs, tuning);
+  float intraRtt = inputs->tuningConstants.hwLatencies[intraHw][algo][proto] * getIntraLatScaling(inputs, tuning);
+  float interRtt = inputs->tuningConstants.hwLatencies[interHw][algo][proto] * getInterLatScaling(inputs, tuning);
+
   *intra = {nSteps - nInterSteps, intraRtt, intraBw * 1000};
   *inter = {nInterSteps, interRtt, interBw * 1000};
 

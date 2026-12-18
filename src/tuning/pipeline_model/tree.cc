@@ -26,8 +26,8 @@ static float treeMaxBusBw(struct ncclTuningInput_t* const inputs, struct ncclTun
   float algofactor = ((float)(comm->nRanks - 1)) / comm->nRanks;
   float bwFactor = algofactor / graph->nCtasPerChannel;
   float intraBw = bwFactor * graph->bwIntra, interBw = bwFactor * graph->bwInter;
-  intraBw = ncclTuningProtoBW(comm, tuning->algo, tuning->proto, intraBw);
-  interBw = ncclTuningProtoBW(comm, tuning->algo, tuning->proto, interBw);
+  intraBw = ncclTuningProtoBW(comm, &inputs->tuningConstants, tuning->algo, tuning->proto, intraBw);
+  interBw = ncclTuningProtoBW(comm, &inputs->tuningConstants, tuning->algo, tuning->proto, interBw);
   return (comm->nNodes > 1 ? interBw : intraBw) * graph->nChannels * graph->nCtasPerChannel;
 }
 
@@ -47,8 +47,8 @@ static ncclResult_t ncclTuningPipelineTreeGetAlgoStep(struct ncclTuningInput_t* 
   float intraBw = bwFactor * graph->bwIntra, interBw = bwFactor * graph->bwInter;
   int intraHw, interHw;
   ncclTuningGetHwIndexes(comm, algo, &intraHw, &interHw);
-  float intraRtt = comm->tuningContext.tuningConstants.hwLatencies[intraHw][algo][proto];
-  float interRtt = comm->tuningContext.tuningConstants.hwLatencies[interHw][algo][proto];
+  float intraRtt = inputs->tuningConstants.hwLatencies[intraHw][algo][proto];
+  float interRtt = inputs->tuningConstants.hwLatencies[interHw][algo][proto];
   if (comm->nNodes == 2) interBw *= 2; // tree opt on 2 nodes
   *intra = {nStepsIntra, intraRtt, intraBw * 1000};
   *inter = {nStepsInter, interRtt, interBw * 1000};

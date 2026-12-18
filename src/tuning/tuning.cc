@@ -6,6 +6,7 @@
  *************************************************************************/
 
 #include "tuning.h"
+#include "platforms/platforms.h"
 #include "tuning_int.h"
 #include "cost_model.h"
 #include "tuner.h"
@@ -524,6 +525,8 @@ ncclResult_t ncclTuningCompute(struct ncclTuningInput_t* const input, struct ncc
 */
 ncclResult_t ncclTuningComputeTuning(int id, struct ncclTuningInput_t* const input,
                                      struct ncclTuningResult_t* const result) {
+  input->tuningConstants = input->comm->tuningContext.tuningConstants;
+  NCCLCHECK(ncclTuningPlatformEnqueueTuningConstants(input, result));
   NCCLCHECK(ncclTuningCostModelSimModel(id, input, result));
   return ncclSuccess;
 }

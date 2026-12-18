@@ -75,4 +75,9 @@ static ncclResult_t ncclTuningPlatformGetInterLatFactor(const struct ncclComm* c
   return ncclSuccess;
 }
 
+static ncclResult_t ncclTuningPlatformEnqueueTuningConstants(struct ncclTuningInput_t* const input,
+                                                             struct ncclTuningResult_t* const result) {
+  return ncclSuccess;
+}
+
 #endif // NCCL_TUNING_PLATFORMS_H_

@@ -213,7 +213,7 @@ static ncclResult_t ncclTuningRubinEnqueueTuningConstants(struct ncclTuningInput
   }
   if (algo == NCCL_ALGO_RING && proto == NCCL_PROTO_SIMPLE &&
       (input->func == ncclFuncReduce || input->func == ncclFuncBroadcast)) {
-    input->tuningConstants.hwLatencies[NCCL_HW_NVLINK][algo][proto] += 170;
+    input->tuningConstants.hwLatencies[NCCL_HW_NET][algo][proto] += 170;
   }
   return ncclSuccess;
 }

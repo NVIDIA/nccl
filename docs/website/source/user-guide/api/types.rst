@@ -611,14 +611,13 @@ ncclCollConfig_t
   within each team. It requires CFT-capable devices, CUDA 13.3 or later, a
   symmetrically registered receive buffer, and 16-byte-aligned buffer addresses
   and per-rank byte counts. The flat CFT team must span the communicator.
-  It requires explicit selection; automatic selection is not enabled.
+  This experimental kernel is disabled by default. When available, it requires
+  explicit selection and supports both in-place and out-of-place calls.
 
   When both levels have multiple ranks, ``SYMK_RailA2A_Cft`` additionally
   requires counted CFT support and a receive window registered with
-  ``NCCL_WIN_COLL_SYMMETRIC | NCCL_WIN_CFT_COUNTED``. Reserve one 256-byte counter
-  slot per 32 KiB source chunk, including the final partial chunk, after the full
-  receive payload rounded up to the next 256-byte boundary. The kernel uses this
-  reserved space for completion counters.
+  ``NCCL_WIN_COLL_SYMMETRIC | NCCL_WIN_CFT_COUNTED``. The window must cover the
+  full AllGather output starting at the receive buffer address.
 
   ``SYMK_Flat_Cft_Simple`` and ``SYMK_RailDirect_Cft_Simple`` are the AllToAll
   kernels. They move data with CFT inside an NVLink domain. ``Flat`` applies

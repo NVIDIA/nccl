@@ -274,6 +274,7 @@ NCCL_PARAM(SymA2AGinChunkSize, "SYM_A2A_GIN_CHUNK_SIZE", -1)
 NCCL_PARAM(SymA2APeersPerIssue, "SYM_A2A_PEERS_PER_ISSUE", 0)
 NCCL_PARAM(SymGinContexts, "SYM_GIN_CONTEXTS", 4)
 NCCL_PARAM(SymTmaEnable, "SYM_TMA_ENABLE", 1)
+NCCL_PARAM(SymAgCftEnable, "SYM_AG_CFT_ENABLE", 0)
 #ifdef SYM_GENK
 NCCL_PARAM(SymGenkEnable, "SYM_GENK_ENABLE", 1)
 #else
@@ -857,6 +858,7 @@ ncclSymkKernelMask ncclSymkMask(struct ncclComm* comm, ncclFunc_t coll, int /*nc
 
   if (!ncclSymkTmaAvailable(comm)) kmask &= ~kernelMask_Tma;
   if (!symAligned16B) kmask &= ~kernelMask_Tma;
+  if (!ncclParamSymAgCftEnable()) kmask &= ~kernelMask_AGCft;
   if (kmask & kernelMask_AGCft) kmask &= ~kernelMask_AGCft | ncclSymkCftMask(comm);
 
   // CFT uses its own teams; other specialized kernels require direct NVLink.

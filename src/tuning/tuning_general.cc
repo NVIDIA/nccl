@@ -103,7 +103,9 @@ ncclResult_t ncclTuningSetThreadThresholds(struct ncclComm* comm) {
     comm->tuningContext.maxThreads[NCCL_ALGO_COLLNET_CHAIN][NCCL_PROTO_SIMPLE] =
       comm->tuningContext.maxThreads[NCCL_ALGO_NVLS][NCCL_PROTO_SIMPLE] =
         comm->tuningContext.maxThreads[NCCL_ALGO_NVLS_TREE][NCCL_PROTO_SIMPLE] = NCCL_MAX_NTHREADS;
-  comm->tuningContext.maxThreads[NCCL_ALGO_PAT][NCCL_PROTO_SIMPLE] = NCCL_MAX_NTHREADS;
+  // For one RPN PAT, only data workers (NCCL_PAT_NWORKERS) count toward the max thread threshold. Add the algorithm warp at launch.
+  comm->tuningContext.maxThreads[NCCL_ALGO_PAT][NCCL_PROTO_SIMPLE] =
+    comm->isOneRPN ? NCCL_PAT_NWORKERS : NCCL_MAX_NTHREADS;
   comm->tuningContext.maxThreads[NCCL_ALGO_RING][NCCL_PROTO_LL] =
     comm->tuningContext.maxThreads[NCCL_ALGO_TREE][NCCL_PROTO_LL] =
       ncclTuningGetNthreads("NCCL_NTHREADS", ncclParamNthreads(), 2 * WARP_SIZE, NCCL_LL_MAX_NTHREADS,

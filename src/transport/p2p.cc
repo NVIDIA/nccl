@@ -1313,10 +1313,23 @@ static ncclResult_t ipcRegisterBuffer(ncclComm* comm, const void* userbuff, size
                 memcpy(&ipcInfo->ipcDesc.memHandle, &handle, sizeof(CUmemGenericAllocationHandle));
               } else {
                 if (ncclCuMemHandleType == CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR) {
+                  // Release the retained handle and close the exported fd on failure too: a failed registration is
+                  // tried again at every call, so anything left behind here accumulates.
                   ncclIpcFd expFd = NCCL_INVALID_IPC_FD;
-                  CUCHECKGOTO(cuMemExportToShareableHandle(&expFd, handle, ncclCuMemHandleType, 0), ret, fail);
-                  NCCLCHECKGOTO(ncclProxyClientQueryFdBlocking(comm, proxyConn, expFd, &ipcInfo->impFd), ret, fail);
-                  SYSCHECKGOTO(ncclIpcFdClose(expFd), "close", ret, fail);
+                  CUresult expErr = CUPFN(cuMemExportToShareableHandle(&expFd, handle, ncclCuMemHandleType, 0));
+                  if (expErr != CUDA_SUCCESS) {
+                    const char* errStr;
+                    (void)pfn_cuGetErrorString(expErr, &errStr);
+                    WARN("Cuda failure %d '%s'", expErr, errStr);
+                    ret = ncclUnhandledCudaError;
+                  } else {
+                    ret = ncclProxyClientQueryFdBlocking(comm, proxyConn, expFd, &ipcInfo->impFd);
+                    ncclIpcFdClose(expFd);
+                  }
+                  if (ret != ncclSuccess) {
+                    CUCHECKIGNORE(cuMemRelease(handle));
+                    goto fail;
+                  }
                 } else {
                   // Allow this to silently fail for cases where the user buff cannot be registered
                   if (CUPFN(cuMemExportToShareableHandle(&ipcInfo->ipcDesc.cuDesc.handle, handle, ncclCuMemHandleType,

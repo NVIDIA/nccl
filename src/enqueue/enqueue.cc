@@ -1126,7 +1126,7 @@ static ncclResult_t addP2pToPlan(struct ncclComm* comm, struct ncclKernelPlan* p
     // Tune channel count for registered NET buffers
     if (netRegistered[dir]) {
       int minRegChannelsPerNetDev = ncclParamP2pMinRegChannelsPerNetDev();
-      if (minRegChannelsPerNetDev == -1) minRegChannelsPerNetDev = RUBIN_AND_LATER(comm->minCompCap) ? 2 : 1;
+      if (minRegChannelsPerNetDev == -1) minRegChannelsPerNetDev = 1;
       int regChannels = std::max(1, minRegChannelsPerNetDev) * std::max(1, comm->minNetCount);
       if (ncclParamP2pPerChannelRegNetBw() > 0)
         regChannels = std::max(regChannels, divUp((int)comm->minLocalNetBw, (int)ncclParamP2pPerChannelRegNetBw()));

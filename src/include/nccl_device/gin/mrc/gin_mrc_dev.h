@@ -73,12 +73,14 @@
 // Per-peer device state.
 //
 // Counters have no atomic path, so they are advanced on the send side by draining the
-// local send CQ: a put-with-counter records counterId+1 in counter_slots keyed by its last WQE
-// index, and the SQ-CQ drainer bumps counters[counterId] once that WQE completes.
+// local send CQ: a put-with-counter records counterId+1, tagged with its last WQE index, in
+// counter_slots keyed by that index, and the SQ-CQ drainer bumps counters[counterId] once that WQE
+// completes. A poster reusing the slot retires a record the drainer has not reached yet.
 struct ncclGinMrcPeerState {
   // Send-CQ counter drain state.
   uint64_t sq_cons_index;       // SQ-CQ walk position for counter draining
-  uint32_t* counter_slots;      // [sq_wqe_mask+1] ring of counterId+1 (0 = no counter)
+  uint64_t* counter_slots;      // [sq_wqe_mask+1] ring of (wqeIdx low 32 bits) << 32 | counterId+1
+                                // (0 = no counter); at least as many slots as the SQ has WQEs
   uint32_t sq_wqe_mask;         // counter_slots capacity minus one (power of two)
   int32_t sq_status;            // latched SQ-CQ error (0 = healthy)
   unsigned int counter_pending; // outstanding recorded counter ops (drain gate)

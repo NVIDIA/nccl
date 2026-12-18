@@ -114,25 +114,33 @@ static const char* ncclNvlsFifoLayoutName(int layout) {
 // Returns optimal NVLSTree tuning parameters for VeraRubin multi-node configurations.
 static ncclResult_t ncclNvlsTreeRubinTuning(struct ncclComm* comm, int* nChannels, int* chunkSize,
                                             int* treeMaxChunkSize) {
-  *treeMaxChunkSize = 512 * 1024;
-
   int nDomains = comm->nNodes;
   int nRanksPerDomain = comm->minLocalRanks;
+  int gpuToNicPathType = comm->graphs[NCCL_ALGO_NVLS].typeInter;
+
   // TODO: Move this chunk-size policy into the pipeline cost model once it models NVLSTree pipelining and supports
   // chunk-size selection.
-  // NVLSTree chunk-size formula on Vera Rubin (capped at 512 KiB):
-  // - devsPerNicFactor: doubles the 64 KiB base chunk when > 2 NIC devices are fused per vNIC so per-QP writes
-  //   remain >= 32 KiB.
-  // - ranksPerDomainFactor: scales chunk size up when a domain has < 32 GPUs (e.g. 2x at 16 GPUs, 4x at 8 GPUs),
-  //   since fewer GPUs per domain means fewer parallel network streams keeping the fabric busy.
-  // - multiDomainChunkFactor: doubles chunk size for > 2 domains to amortize the extra inter-domain tree hops.
-  int ranksPerDomainFactor = pow2Up(DIVUP(32, nRanksPerDomain));
-  int multiDomainChunkFactor = nDomains > 2 ? 2 : 1;
-  int devsPerNicFactor = (comm->maxDevsPerNic > 2) ? 2 : 1;
-  *chunkSize = std::min(512 * 1024, 64 * 1024 * devsPerNicFactor * ranksPerDomainFactor * multiDomainChunkFactor);
-  *nChannels = comm->nvlsChannels;
-  INFO(NCCL_INIT, "NVLSTree topology tuning: domains %d ranksPerDomain %d maxDevsPerNic %d chunkSize %d", nDomains,
-       nRanksPerDomain, comm->maxDevsPerNic, *chunkSize);
+  if (gpuToNicPathType <= PATH_PXB) {
+    *nChannels = (nDomains == 2) ? 64 : 24;
+    *chunkSize = 256 * 1024;
+    *treeMaxChunkSize = 256 * 1024;
+  } else {
+    // NVLSTree chunk-size formula on Vera Rubin (capped at 512 KiB):
+    // - devsPerNicFactor: doubles the 64 KiB base chunk when > 2 NIC devices are fused per vNIC so per-QP writes
+    //   remain >= 32 KiB.
+    // - ranksPerDomainFactor: scales chunk size up when a domain has < 32 GPUs (e.g. 2x at 16 GPUs, 4x at 8 GPUs),
+    //   since fewer GPUs per domain means fewer parallel network streams keeping the fabric busy.
+    // - multiDomainChunkFactor: doubles chunk size for > 2 domains to amortize the extra inter-domain tree hops.
+    int ranksPerDomainFactor = pow2Up(DIVUP(32, nRanksPerDomain));
+    int multiDomainChunkFactor = nDomains > 2 ? 2 : 1;
+    int devsPerNicFactor = (comm->maxDevsPerNic > 2) ? 2 : 1;
+    *chunkSize = std::min(512 * 1024, 64 * 1024 * devsPerNicFactor * ranksPerDomainFactor * multiDomainChunkFactor);
+    *treeMaxChunkSize = 512 * 1024;
+    *nChannels = 64;
+  }
+
+  INFO(NCCL_INIT, "NVLSTree topology tuning: domains %d ranksPerDomain %d maxDevsPerNic %d channels %d chunkSize %d",
+       nDomains, nRanksPerDomain, comm->maxDevsPerNic, *nChannels, *chunkSize);
   return ncclSuccess;
 }
 

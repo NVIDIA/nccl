@@ -276,7 +276,7 @@ static inline void ncclIbGidInfoSnapshot(struct ncclIbNetCommDevBase* base, stru
   base->gidInfo = ibDev->gidInfo;
 }
 
-struct ncclIbSendFifo {
+struct alignas(64) ncclIbSendFifo {
   uint64_t addr;
   uint64_t size;
   uint32_t rkeys[NCCL_IB_MAX_DEVS_PER_NIC];
@@ -553,13 +553,13 @@ struct ncclIbSendComm {
   struct ibv_mr* remoteSpeedMr;
   uint64_t remoteSpeedCounter;
 };
-// The SendFifo needs to be 32-byte aligned and each element needs
-// to be a 32-byte multiple, so that an entry does not get split and
-// written out of order when IB Relaxed Ordering is enabled
+// The SendFifo needs to be 64-byte aligned and each element needs to fit in
+// one cache line, so that an entry does not get split and written out of order
+// when IB Relaxed Ordering is enabled.
 static_assert((sizeof(struct ncclIbNetCommBase) % 32) == 0,
               "ncclIbNetCommBase size must be 32-byte multiple to ensure ctsFifo is at proper offset");
-static_assert((offsetof(struct ncclIbSendComm, ctsFifo) % 32) == 0, "ncclIbSendComm ctsFifo must be 32-byte aligned");
-static_assert((sizeof(struct ncclIbSendFifo) % 32) == 0, "ncclIbSendFifo element size must be 32-byte multiples");
+static_assert((offsetof(struct ncclIbSendComm, ctsFifo) % 64) == 0, "ncclIbSendComm ctsFifo must be 64-byte aligned");
+static_assert(sizeof(struct ncclIbSendFifo) == 64, "ncclIbSendFifo must fit in one 64-byte cache line");
 static_assert((offsetof(struct ncclIbSendComm, sges) % 32) == 0, "sges must be 32-byte aligned");
 static_assert((offsetof(struct ncclIbSendComm, wrs) % 32) == 0, "wrs must be 32-byte aligned");
 
@@ -642,8 +642,8 @@ struct ncclIbRecvComm {
     uint64_t completed;
   } ginSeq;
 };
-static_assert((offsetof(struct ncclIbRecvComm, remCtsFifo) % 32) == 0,
-              "ncclIbRecvComm ctsFifo must be 32-byte aligned");
+static_assert((offsetof(struct ncclIbRecvComm, remCtsFifo) % 64) == 0,
+              "ncclIbRecvComm ctsFifo must be 64-byte aligned");
 
 ncclResult_t ncclIbBaseCommInit(struct ncclIbNetCommBase* baseComm, bool isSend);
 ncclResult_t ncclIbRecvCommInit(struct ncclIbRecvComm* recvComm);

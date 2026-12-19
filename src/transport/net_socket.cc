@@ -684,13 +684,9 @@ ncclResult_t ncclNetSocketClose(void* opaqueComm) {
       }
       free(res->threadTaskQueue.tasks);
     }
-    int ready;
-    NCCLCHECK(ncclSocketReady(&comm->ctrlSock, &ready));
-    if (ready) NCCLCHECK(ncclSocketClose(&comm->ctrlSock));
-    for (int i = 0; i < comm->nSocks; i++) {
-      NCCLCHECK(ncclSocketReady(&comm->socks[i], &ready));
-      if (ready) NCCLCHECK(ncclSocketClose(&comm->socks[i]));
-    }
+    // closeSend also owns failed and pending connects. Close without progressing the handshake.
+    NCCLCHECK(ncclSocketClose(&comm->ctrlSock));
+    for (int i = 0; i < comm->nSocks; i++) NCCLCHECK(ncclSocketClose(&comm->socks[i]));
     if (comm->inlineData) free(comm->inlineData);
     delete comm;
   }

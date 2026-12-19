@@ -27,6 +27,10 @@
 #include <chrono>
 #include <cinttypes>
 #include <thread>
+#if defined(NCCL_OS_LINUX)
+#include <sys/eventfd.h>
+#include <unistd.h>
+#endif
 
 enum {
   proxyRecv = 0,
@@ -1955,8 +1959,8 @@ void* ncclProxyService(void* _args) {
   connectionPool.offset = NCCL_PROXY_CONN_POOL_SIZE;
 
   // Size arrays based on tpnRanks to support cross-clique P2P with many peers
-  // Allow one extra connection slot and one poll slot for the listening socket without overflowing int.
-  if (proxyState->tpnRanks < 0 || proxyState->tpnRanks > INT_MAX - 2) {
+  // Allow an extra connection and poll slots for the listener and stop notification.
+  if (proxyState->tpnRanks < 0 || proxyState->tpnRanks > INT_MAX - 3) {
     WARN("Proxy top-parent rank count %d cannot be represented by its connection arrays", proxyState->tpnRanks);
     return nullptr;
   }
@@ -1964,6 +1968,9 @@ void* ncclProxyService(void* _args) {
   int maxnpeers = 0;
   int npeers = 0;
   int stop = PROXY_RUNNING;
+#if defined(NCCL_OS_LINUX)
+  int stopFd = proxyState->stopFd;
+#endif
   int asyncOpCount = 0;
   uint64_t peerId = 0;
   ncclResult_t ret;
@@ -1973,7 +1980,7 @@ void* ncclProxyService(void* _args) {
   int* activePollSlots = NULL;
   NCCLCHECKGOTO(ncclCalloc(&pollfds, maxProxyConnections + 1), ret, fail);
   NCCLCHECKGOTO(ncclCalloc(&peers, maxProxyConnections), ret, fail);
-  NCCLCHECKGOTO(ncclCalloc(&activePollfds, maxProxyConnections + 1), ret, fail);
+  NCCLCHECKGOTO(ncclCalloc(&activePollfds, maxProxyConnections + 2), ret, fail);
   NCCLCHECKGOTO(ncclCalloc(&activePollSlots, maxProxyConnections + 1), ret, fail);
   for (int s = 0; s < maxProxyConnections; s++) {
     pollfds[s].fd = NCCL_INVALID_SOCKET;
@@ -2014,9 +2021,22 @@ void* ncclProxyService(void* _args) {
       activePollfds[nfds_to_poll++] = pollfds[s];
     }
 #if defined(NCCL_OS_LINUX)
+    // Keep the notification outside the peer slot map. Stop watching it once signaled
+    // so a peer that is still connected cannot make the service spin.
+    const bool watchStop = timeout != 0 && stopFd >= 0;
+    int nFds = nfds_to_poll;
+    if (watchStop) {
+      activePollfds[nfds_to_poll] = {stopFd, POLLIN, 0};
+      nFds += 1;
+    }
     do {
-      ret = poll(activePollfds, nfds_to_poll, timeout);
+      ret = poll(activePollfds, nFds, timeout);
     } while (ret < 0 && errno == EINTR);
+    if (watchStop && (activePollfds[nfds_to_poll].revents & POLLIN)) {
+      stopFd = -1;
+      // An abort may have arrived while poll was blocked.
+      if (COMPILER_ATOMIC_LOAD(proxyState->abortFlag, std::memory_order_acquire) != 0) stop = PROXY_ABORT;
+    }
 #elif defined(NCCL_OS_WINDOWS)
     do {
       ret = WSAPoll((WSAPOLLFD*)activePollfds, nfds_to_poll, timeout);
@@ -2199,7 +2219,7 @@ static ncclResult_t proxyUDSRecvReq(struct ncclProxyState* proxyState, ncclIpcFd
 // UDS fd handle support
 void* ncclProxyServiceUDS(void* _args) {
   struct ncclProxyState* proxyState = (struct ncclProxyState*)_args;
-  struct pollfd pollfds[1];
+  struct pollfd pollfds[2];
 
   // set the thread affinity before cudaSetDevice
   std::call_once(proxyCpusetOnceFlag, proxyCpusetOnceFunc);
@@ -2219,13 +2239,20 @@ void* ncclProxyServiceUDS(void* _args) {
     pollfds[0].fd = (decltype(pollfds[0].fd))ipcFd;
   }
   pollfds[0].events = POLLIN | POLLHUP;
+#if defined(NCCL_OS_LINUX)
+  int nFds = 1;
+  if (proxyState->stopFd >= 0) {
+    pollfds[1] = {proxyState->stopFd, POLLIN, 0};
+    nFds += 1;
+  }
+#endif
 
   while (1) {
     /* never let proxy service thread blocks in poll, or it cannot receive abortFlag. */
     int ret;
 #if defined(NCCL_OS_LINUX)
     do {
-      ret = poll(pollfds, 1, 500);
+      ret = poll(pollfds, nFds, 500);
     } while (ret < 0 && errno == EINTR);
     if (ret < 0) {
       WARN("[Proxy Service UDS] Poll failed: %s", strerror(errno));
@@ -2309,6 +2336,11 @@ ncclResult_t ncclProxyCreate(struct ncclComm* comm) {
     proxyState->directMode = comm->directMode;
     memcpy(proxyState->buffSizes, comm->buffSizes, sizeof(comm->buffSizes));
 
+#if defined(NCCL_OS_LINUX)
+    // Neither thread drains the event, so both see the same stop. A failed eventfd
+    // leaves a negative poll descriptor and falls back to the existing timeout.
+    proxyState->stopFd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+#endif
     comm->proxyState->thread = std::thread(ncclProxyService, comm->proxyState);
     ncclSetThreadName(comm->proxyState->thread, "NCCL Service %2d", comm->cudaDev);
 
@@ -2359,6 +2391,12 @@ ncclResult_t ncclProxyStop(struct ncclComm* comm) {
       }
       // Now we notify proxy service and UDS thread to exit.
       COMPILER_ATOMIC_STORE(&comm->proxyState->stop, 1, std::memory_order_release);
+#if defined(NCCL_OS_LINUX)
+      if (sharedProxyState->stopFd >= 0) {
+        while (eventfd_write(sharedProxyState->stopFd, 1) < 0 && errno == EINTR) {
+        }
+      }
+#endif
     }
   }
 
@@ -2373,6 +2411,9 @@ ncclResult_t ncclProxyDestroy(struct ncclComm* comm) {
       WARN("Proxy state refCount is %d, expected 0", sharedProxyState->refCount);
       return ncclInternalError;
     }
+#if defined(NCCL_OS_LINUX)
+    if (sharedProxyState->stopFd >= 0) close(sharedProxyState->stopFd);
+#endif
     free(sharedProxyState->peerAddresses);
     free(sharedProxyState->peerAddressesUDS);
     free(sharedProxyState->peerSocks);

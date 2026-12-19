@@ -39,6 +39,7 @@ typedef struct shmIpcDesc ncclShmIpcDesc_t;
 ncclResult_t ncclShmAllocateShareableBuffer(size_t size, bool legacy, ncclShmIpcDesc_t* descOut, void** hptr,
                                             void** dptr,
                                             CUmemAllocationHandleType type = CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR);
+// Pass a null hptr for device-only access. At least one output pointer is required.
 ncclResult_t ncclShmImportShareableBuffer(struct ncclComm* comm, int proxyRank, ncclShmIpcDesc_t* desc, void** hptr,
                                           void** dptr, ncclShmIpcDesc_t* descOut);
 ncclResult_t ncclShmIpcClose(ncclShmIpcDesc_t* desc);

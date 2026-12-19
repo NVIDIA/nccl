@@ -25,7 +25,6 @@ struct shmConnectInfo {
 };
 
 struct shmSendResources {
-  struct ncclRecvMem* remHostMem;
   struct ncclRecvMem* devRemHostMem;
   ncclShmIpcDesc_t remDesc;
   struct ncclSendMem* hostMem;
@@ -33,7 +32,6 @@ struct shmSendResources {
 };
 
 struct shmRecvResources {
-  struct ncclSendMem* remHostMem;
   struct ncclSendMem* devRemHostMem;
   ncclShmIpcDesc_t remDesc;
   struct ncclRecvMem* hostMem;
@@ -156,8 +154,8 @@ static ncclResult_t shmSendConnect(struct ncclComm* comm, struct ncclConnect* co
   struct shmSendResources* resources = (struct shmSendResources*)send->transportResources;
   char* buff;
 
-  NCCLCHECK(ncclShmImportShareableBuffer(comm, info->rank, &info->desc, (void**)&resources->remHostMem,
-                                         (void**)&resources->devRemHostMem, &resources->remDesc));
+  NCCLCHECK(ncclShmImportShareableBuffer(comm, info->rank, &info->desc, nullptr, (void**)&resources->devRemHostMem,
+                                         &resources->remDesc));
 
   buff = shmLocality == SHM_SEND_SIDE ? (char*)(resources->devHostMem + 1) : (char*)(resources->devRemHostMem + 1);
   for (int p = 0; p < NCCL_NUM_PROTOCOLS; p++) {
@@ -181,8 +179,8 @@ static ncclResult_t shmRecvConnect(struct ncclComm* comm, struct ncclConnect* co
   struct shmConnectInfo* info = (struct shmConnectInfo*)connectInfo;
   char* buff;
 
-  NCCLCHECK(ncclShmImportShareableBuffer(comm, info->rank, &info->desc, (void**)&resources->remHostMem,
-                                         (void**)&resources->devRemHostMem, &resources->remDesc));
+  NCCLCHECK(ncclShmImportShareableBuffer(comm, info->rank, &info->desc, nullptr, (void**)&resources->devRemHostMem,
+                                         &resources->remDesc));
 
   buff = shmLocality == SHM_RECV_SIDE ? (char*)(resources->devHostMem + 1) : (char*)(resources->devRemHostMem + 1);
   for (int p = 0; p < NCCL_NUM_PROTOCOLS; p++) {
@@ -358,10 +356,14 @@ ncclResult_t ncclShmAllocateShareableBuffer(size_t size, bool legacy, ncclShmIpc
 
 ncclResult_t ncclShmImportShareableBuffer(struct ncclComm* comm, int proxyRank, ncclShmIpcDesc_t* desc, void** hptr,
                                           void** dptr, ncclShmIpcDesc_t* descOut) {
-  if (comm == NULL || desc == NULL || hptr == NULL || descOut == NULL) {
-    WARN("Invalid argument comm %p, desc %p, hptr %p, descOut %p", comm, desc, hptr, descOut);
+  const bool hostAccess = hptr != nullptr;
+  if (comm == NULL || desc == NULL || (!hostAccess && dptr == NULL) || descOut == NULL) {
+    WARN("Invalid argument comm %p, desc %p, hptr %p, dptr %p, descOut %p", comm, desc, hptr, dptr, descOut);
     return ncclInvalidArgument;
   }
+  // Legacy SHM still needs a host pointer to register the mapping with CUDA.
+  void* unused;
+  if (!hostAccess) hptr = &unused;
 #if CUDART_VERSION >= 12020
   if (!desc->legacy) {
     // cuMem API support
@@ -416,9 +418,8 @@ ncclResult_t ncclShmImportShareableBuffer(struct ncclComm* comm, int proxyRank, 
     accessDesc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
     CUCHECK(cuMemSetAccess(hostptr, size, &accessDesc, 1));
 
-    // Allow access by the host CPU, unless this is a FABRIC handle, which indicates
-    // a cross-host CE import that is only accessed by the receiving GPU.
-    if (type == CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR) {
+    // SHM/direct and cross-host CE imports are only accessed by the local GPU.
+    if (hostAccess && type == CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR) {
       accessDesc.location.type = CU_MEM_LOCATION_TYPE_HOST_NUMA;
       accessDesc.location.id = cpuNumaNodeId;
       CUCHECK(cuMemSetAccess(hostptr, size, &accessDesc, 1));

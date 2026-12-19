@@ -802,7 +802,7 @@ static inspectorResult_t inspectorPromWriteDeviceBuckets(std::map<std::string,
                                                          const char* output_root,
                                                          uint64_t currentTime,
                                                          struct inspectorDumpThread* dumpThread) {
-  inspectorResult_t result = inspectorSuccess;
+  inspectorResult_t overallResult = inspectorSuccess;
   for (auto& entry : devices) {
     inspectorPromDevice& device = entry.second;
     // Per-device stats metrics are opt-in; when enabled they are emitted for
@@ -821,25 +821,25 @@ static inspectorResult_t inspectorPromWriteDeviceBuckets(std::map<std::string,
     if (!file) {
       continue;
     }
-    inspectorResult_t res = inspectorSuccess;
+    inspectorResult_t deviceResult = inspectorSuccess;
     for (const auto& collEntry : device.collBuckets) {
-      res = inspectorPromWriteCollBucket(file, device, collEntry.first, collEntry.second);
-      if (res != inspectorSuccess) goto deviceDone;
+      deviceResult = inspectorPromWriteCollBucket(file, device, collEntry.first, collEntry.second);
+      if (deviceResult != inspectorSuccess) goto deviceDone;
     }
     for (const auto& p2pEntry : device.p2pBuckets) {
-      res = inspectorPromWriteP2pBucket(file, device, p2pEntry.first, p2pEntry.second);
-      if (res != inspectorSuccess) goto deviceDone;
+      deviceResult = inspectorPromWriteP2pBucket(file, device, p2pEntry.first, p2pEntry.second);
+      if (deviceResult != inspectorSuccess) goto deviceDone;
     }
-    if (writeStats) res = inspectorPromWriteDeviceTotals(file, device);
+    if (writeStats) deviceResult = inspectorPromWriteDeviceTotals(file, device);
 
 deviceDone:
-    if (res == inspectorFileWriteError) {
-      result = dumpThread->reportWriteError(errno);
-    } else if (res != inspectorSuccess) {
-      return res;
+    if (deviceResult == inspectorFileWriteError) {
+      overallResult = dumpThread->reportWriteError(errno);
+    } else if (deviceResult != inspectorSuccess) {
+      return deviceResult;
     }
   }
-  return result;
+  return overallResult;
 }
 
 /*

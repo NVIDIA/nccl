@@ -410,7 +410,8 @@ ncclResult_t ncclIbPostFifo(struct ncclIbRecvComm* comm, struct ncclIbRequest* r
   wr.num_sge = 1;
 
   wr.opcode = IBV_WR_RDMA_WRITE;
-  wr.send_flags = comm->remCtsFifo.flags; // IBV_SEND_INLINE
+  // QPs have inline space for one element (see ncclIbQpCreate), so a grouped CTS is a regular write.
+  wr.send_flags = (req->nreqs == 1) ? comm->remCtsFifo.flags : 0; // IBV_SEND_INLINE
 
   // We need to occasionally post a request with the IBV_SEND_SIGNALED flag, otherwise
   // the send queue will never empty.

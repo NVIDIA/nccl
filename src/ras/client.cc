@@ -164,8 +164,8 @@ static ssize_t socketWrite(int fd, const void* buf, size_t count) {
   return done;
 }
 
-// Reads a message from RAS.  Assumes that the message ends with '\n' (will continue reading until the terminating
-// newline, unless false is passed as untilNewLine).
+// Unless untilNewline is false, read until a newline is received. Return any bytes after it from the same read
+// so the monitor can also display events received with the initial response.
 // Terminates the buffer with '\0'.  Returns the number of bytes read (excluding the added terminating '\0').
 static ssize_t rasRead(int fd, void* buf, size_t count, bool untilNewline = true) {
   char* bufChar = (char*)buf;
@@ -179,7 +179,8 @@ static ssize_t rasRead(int fd, void* buf, size_t count, bool untilNewline = true
     }
     if (ret == 0) break; // EOF
     done += ret;
-  } while (untilNewline && (done == 0 || bufChar[done - 1] != '\n'));
+    if (!untilNewline || memchr(bufChar + done - ret, '\n', ret)) break;
+  } while (done < count - 1);
   bufChar[done] = '\0';
 
   return done;

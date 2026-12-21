@@ -11,8 +11,6 @@
 #include "nvtx.h"
 #include "utils.h"
 
-NCCL_PARAM(ShadowMempoolMaxSize, "SHADOW_MEMPOOL_MAX_SIZE", 1LL << 30);
-
 NCCL_API(ncclResult_t, ncclMemAlloc, void** ptr, size_t size);
 ncclResult_t ncclMemAlloc(void** ptr, size_t size) {
   NCCL_NVTX3_FUNC_RANGE;
@@ -272,14 +270,14 @@ struct ncclShadowObject {
   struct ncclShadowObject* next;
   void* devObj;
   void* hostObj;
-  struct ncclShadowPage* page; // null if not allocated in page but directly in CUDA mempool.
+  struct ncclShadowPage* page; // null if not allocated in page but directly with cudaMalloc.
 };
 
 void ncclShadowPoolConstruct(struct ncclShadowPool* pool) {
   pool->hbits = 0;
   pool->count = 0;
   pool->table = nullptr;
-  pool->memPool = nullptr;
+  pool->asyncFree = false;
   pool->pages = nullptr;
 }
 
@@ -298,7 +296,7 @@ ncclResult_t ncclShadowPoolDestruct(struct ncclShadowPool* pool, cudaStream_t st
               pool->pages = page;
             }
           } else {
-            if (pool->memPool) cudaFreeAsync(obj->devObj, stream);
+            if (pool->asyncFree) cudaFreeAsync(obj->devObj, stream);
             else cudaFree(obj->devObj);
           }
           struct ncclShadowObject* next = obj->next;
@@ -310,7 +308,7 @@ ncclResult_t ncclShadowPoolDestruct(struct ncclShadowPool* pool, cudaStream_t st
     free(pool->table);
 
     while (pool->pages != nullptr) {
-      if (pool->memPool) cudaFreeAsync(pool->pages->devObjs, stream);
+      if (pool->asyncFree) cudaFreeAsync(pool->pages->devObjs, stream);
       else cudaFree(pool->pages->devObjs);
       struct ncclShadowPage* next = pool->pages->next;
       free(pool->pages);
@@ -318,7 +316,6 @@ ncclResult_t ncclShadowPoolDestruct(struct ncclShadowPool* pool, cudaStream_t st
     }
 
     cudaStreamSynchronize(stream);
-    if (pool->memPool) cudaMemPoolDestroy(pool->memPool);
   }
   return ncclSuccess;
 }
@@ -343,15 +340,7 @@ ncclResult_t ncclShadowPoolAlloc(struct ncclShadowPool* pool, size_t size, void*
     int memoryPoolsSupported = 0;
     CUDACHECK(cudaGetDevice(&cudaDev));
     CUDACHECK(cudaDeviceGetAttribute(&memoryPoolsSupported, cudaDevAttrMemoryPoolsSupported, cudaDev));
-    if (memoryPoolsSupported) {
-      cudaMemPoolProps props = {};
-      props.allocType = cudaMemAllocationTypePinned;
-      props.handleTypes = cudaMemHandleTypeNone;
-      props.location.type = cudaMemLocationTypeDevice;
-      props.location.id = cudaDev;
-      props.maxSize = (size_t)ncclParamShadowMempoolMaxSize();
-      CUDACHECK(cudaMemPoolCreate(&pool->memPool, &props));
-    }
+    pool->asyncFree = memoryPoolsSupported != 0;
 
     pool->hbits = hbits = 4;
     pool->table = (struct ncclShadowObject**)malloc(sizeof(struct ncclShadowObject*) << hbits);
@@ -388,13 +377,14 @@ ncclResult_t ncclShadowPoolAlloc(struct ncclShadowPool* pool, size_t size, void*
       page = *pagePtr;
       if (page == nullptr) {
         size_t pageSize = std::min<size_t>(64 << 10, 64 * pageObjSize);
+        void* devObjs; // Allocated first, so that a failure leaves no page without memory in the list.
+        CUDACHECK(cudaMalloc(&devObjs, pageSize));
         page = (struct ncclShadowPage*)malloc(sizeof(struct ncclShadowPage));
         page->objSize = pageObjSize;
         page->freeMask = uint64_t(-1) >> (64 - pageSize / pageObjSize);
+        page->devObjs = devObjs;
         page->next = pool->pages;
         pool->pages = page;
-        if (pool->memPool) CUDACHECK(cudaMallocFromPoolAsync(&page->devObjs, pageSize, pool->memPool, stream));
-        else CUDACHECK(cudaMalloc(&page->devObjs, pageSize));
         CUDACHECK(cudaMemsetAsync(page->devObjs, 0, pageSize, stream));
         // fall through...
       }
@@ -408,8 +398,7 @@ ncclResult_t ncclShadowPoolAlloc(struct ncclShadowPool* pool, size_t size, void*
     }
   } else {
     page = nullptr;
-    if (pool->memPool) CUDACHECK(cudaMallocFromPoolAsync(&devObj, size, pool->memPool, stream));
-    else CUDACHECK(cudaMalloc(&devObj, size));
+    CUDACHECK(cudaMalloc(&devObj, size));
     CUDACHECK(cudaMemsetAsync(devObj, 0, size, stream));
   }
 
@@ -449,7 +438,7 @@ ncclResult_t ncclShadowPoolFree(struct ncclShadowPool* pool, void* devObj, cudaS
     int slot = ((char*)obj->devObj - (char*)obj->page->devObjs) / obj->page->objSize;
     obj->page->freeMask |= uint64_t(1) << slot;
   } else {
-    if (pool->memPool) CUDACHECK(cudaFreeAsync(devObj, stream));
+    if (pool->asyncFree) CUDACHECK(cudaFreeAsync(devObj, stream));
     else CUDACHECK(cudaFree(devObj));
   }
   free(obj);

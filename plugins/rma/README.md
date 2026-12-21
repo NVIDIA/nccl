@@ -5,6 +5,11 @@
 The RMA plugin allows one-sided, host-driven network operations to be customized. It serves as
 the network layer for GIN CPU Proxy and for one-sided NCCL operations (e.g. `ncclPutSignal`).
 
+<img src="../gin/NCCL_Plugin_Architecture.png" alt="NCCL Plugin Architecture" width="60%" />
+
+The diagram shows both Host RMA and the GIN CPU Proxy Backend using the custom `ncclRma`
+plugin for host-initiated one-sided operations.
+
 This document uses `ncclImpl` to refer to NCCL's internal (non-customized) implementations of these APIs.
 References to `ncclImpl` are just examples, custom implementations may make other design decisions.
 
@@ -117,7 +122,7 @@ peers. A `collComm` is initialized in several steps:
 that all peers can connect to the socket.
 
 Since v17, `connect` also receives `abortFlag` (may be NULL). It becomes non-zero when the communicator is
-aborted; any blocking wait on the `collComm` should then return an error.
+aborted; any blocking wait on the `collComm` must then return an error.
 
 ### Context Setup
 
@@ -159,6 +164,19 @@ Some implementations require help from an additional CPU Proxy thread to progres
 The plugin exposes a `rmaProgress` function for such cases. This function is
 operation-independent and is called periodically regardless of whether
 a data operation is pending.
+
+## Error handling
+
+NCCL RMA should not hang. If there is a network error, at least one side of the network operation
+must report the error. Once the error is reported, it is the user's responsibility to
+call abort on all ranks. Once abort is called, NCCL RMA must exit any blocking loops.
+
+During setup operations, errors can be reported via the return code of the API call.
+Blocking calls can exit early by checking the `abortFlag` that is passed during `connect`.
+
+During data operations, plugins can report errors via a function that is regularly called on the
+host: `queryLastError` or `rmaProgress`. Since all data operation functions are non-blocking
+(`test`, `progress`, `iPut`, etc), the functions need not check `abortFlag`.
 
 ## Example
 

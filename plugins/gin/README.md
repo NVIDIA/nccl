@@ -6,21 +6,21 @@ This document is for engineers developing a custom GIN implementation.
 
 NCCL GIN has 2 paths for custom implementation:
 
-* Custom implementation via GIN CPU Proxy. Here, NCCL implements the device-side GIN API and
+* GIN CPU Proxy implementation. Here, NCCL implements the device-side GIN API and
 translates GIN requests into host-initiated network operations. Custom implementations only need to
 implement the host-side API.
-* Full custom implementation. This enables GPUDirect-Async implementations on custom networks.
-Here, custom implementations need to implement both a device-side and a host-side API.
+* Full custom backend. This enables GPUDirect-Async implementations on custom networks.
+Custom backends implement setup operations via a host-side API and data operations via a device-side API.
 
 The complete architecture looks like this:
 
-<img src="NCCL_GIN_Architecture.jpg" alt="NCCL GIN Architecture" width="60%" />
+<img src="NCCL_Plugin_Architecture.png" alt="NCCL Plugin Architecture" width="60%" />
 
-The purple box is the custom implementation via GIN CPU Proxy. This implementation shares the
-same host plugin API as NCCL RMA. Refer to `plugins/rma/README.md` for details.
+The CPU Proxy Backend and Host RMA both use the custom `ncclRma` plugin for host-initiated
+one-sided operations. Refer to the [RMA Developer Guide](../rma/README.md) for details.
 
-The remainder of this document focuses on the full NCCL GIN custom implementation. There are two components,
-shown as the green boxes in the diagram:
+The remainder of this document focuses on the full NCCL GIN custom implementation. The custom
+backend in the diagram has two components:
 
 * ncclGin: host-side API. Provided via a plugin loaded at runtime.
 * ncclGinApi: device-side API. This code is generally checked into the NCCL repo.
@@ -195,7 +195,7 @@ peers. A `collComm` is initialized in several steps:
 that all peers can connect to the socket.
 
 Since v15, `connect` also receives `abortFlag` (may be NULL). It becomes non-zero when the communicator is
-aborted; any blocking wait on the `collComm` should then return an error.
+aborted; any blocking wait on the `collComm` must then return an error.
 
 ### Context Setup
 
@@ -330,7 +330,24 @@ Many GIN objects need host and device descriptors. Here is a summary:
 | Context  | ginCtx     | ncclNetDeviceHandle_t->handle    |  ncclGinContext->handle
 | Memory region | mHandle  | ginHandle | ncclGinWindow
 
+## Error handling
 
+NCCL GIN should report errors and it should not hang. If there is a network error, at least one side
+of the network operation must report the error. Once the error is reported, it is the user's responsibility to
+call abort on all ranks. Once abort is called, NCCL GIN must exit any blocking loops.
+
+During host-initiated setup operations, errors can be reported via the return code of the API call.
+Blocking calls can exit early by checking the `abortFlag` that is passed during `connect`.
+
+During data operations, all errors must be detectable on the host. Report the error via a function
+that is regularly called on the host (`queryLastError` or `progress`). If a device-side operation cannot
+complete (and there is no return code), the device should block until the communicator is aborted.
+
+The current design assumes all errors are detectable on the host. If your backend has errors that are only
+detectable on the device, let us know. We can add support for calling `ncclDeviceAsyncError` from the
+GIN backend.
+
+Any blocking device-side calls should exit immediately when `ncclGinCtx.abortFlag` is true.
 
 ## Version compatibility
 

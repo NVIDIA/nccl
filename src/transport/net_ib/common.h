@@ -407,13 +407,34 @@ static inline void ncclIbComputeLbWeights(struct ncclIbNetCommBase* base) {
   // totalSpeed can not be 0: devices with inactive ports (speed 0) are
   // skipped at init, and speed-to-zero events are skipped in
   // ncclIbUpdateDeviceSpeed (port-failover handles those).
-  uint8_t totalWeight = 0;
+  bool eventBasedLb = ncclParamIbEventBasedLb();
+  uint64_t remainders[NCCL_IB_MAX_DEVS_PER_NIC] = {};
+  int totalWeight = 0;
   for (int d = 0; d < ndevs; d++) {
-    base->weights[d] = ncclParamIbEventBasedLb() ? (base->devSpeeds[d] * 100 / base->totalSpeed) : (100 / ndevs);
+    if (eventBasedLb) {
+      uint64_t scaledSpeed = base->devSpeeds[d] * 100;
+      base->weights[d] = scaledSpeed / base->totalSpeed;
+      remainders[d] = scaledSpeed % base->totalSpeed;
+    } else {
+      base->weights[d] = 100 / ndevs;
+    }
     totalWeight += base->weights[d];
   }
-  if (totalWeight < 100) {
+  if (!eventBasedLb) {
     base->weights[ndevs - 1] += (100 - totalWeight);
+    return;
+  }
+  // Round up the largest fractional shares rather than overloading the last device.
+  // Each device receives at most one extra point; equal remainders favor the last
+  // device, then the first remaining device in index order.
+  while (totalWeight < 100) {
+    int best = ndevs - 1;
+    for (int d = 0; d < ndevs; d++) {
+      if (remainders[d] > remainders[best]) best = d;
+    }
+    base->weights[best]++;
+    remainders[best] = 0;
+    totalWeight++;
   }
 }
 

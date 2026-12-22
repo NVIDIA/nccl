@@ -93,6 +93,9 @@ static NCCL_DEVICE_INLINE bool testAbort(uint32_t* abortFlag, uint32_t& steps) {
 #endif
 
 template <typename T>
+#ifdef __CUDACC__
+__host__ __device__
+#endif
 T&& declval() noexcept {
   static_assert(sizeof(T) != sizeof(T), "You can't evaluate declval.");
 }

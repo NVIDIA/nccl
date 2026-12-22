@@ -27,6 +27,9 @@ typedef void (*ncclDevFuncPtr_t)();
 #if defined(NCCL_OS_WINDOWS)
 /* MSVC C2133: extern array of unknown size needs a complete type; use pointer instead. */
 extern __device__ ncclDevFuncPtr_t const* ncclDevFuncTable;
+#elif defined(__clang__) && defined(__CUDA__)
+// clang emits the const-initialized definition in .const; the declaration must match for nvlink.
+extern __constant__ ncclDevFuncPtr_t const ncclDevFuncTable[];
 #else
 extern __device__ ncclDevFuncPtr_t const ncclDevFuncTable[];
 #endif

@@ -237,7 +237,7 @@ static __device__ void rsAlgoHier(ncclSymkDevWorkArgs const* args, BoolTag<multi
 
   if (stage == 0) {
     if (lsa.nRanks == 1) outbox.waitRecentRequests(coopRole);
-    outbox.template ~ncclGinOutboxSession<ncclCoopWarpSpan>();
+    outbox.~ncclGinOutboxSession<ncclCoopWarpSpan>();
   }
 
   if NCCL_IF_CONSTEXPR (EnableProfiler) ncclSymkProfilerPhase(args, NCCL_KERNEL_PHASE_BEFORE_CLOSE);

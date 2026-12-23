@@ -183,6 +183,23 @@ static ncclResult_t ncclGenkInitDevComm(struct ncclComm* comm, bool enableGin, b
   (void)enableGin;
 #endif
 
+  // No LL128 buffers when the tuner cannot pick a GenK LL128 kernel. They follow the other fixed buffers, so their
+  // size moves no offset that a peer uses.
+  bool const ll128Enabled = ncclGenkLL128Enabled(comm);
+  struct ncclDevResourceRequirements ringLL128BufferReq = {};
+  ringLL128BufferReq.bufferSize = ll128Enabled ? (size_t)nChannels * ncclGenkRingLL128ChannelWireBytes : 0;
+  ringLL128BufferReq.bufferAlign = NCCL_LL128_LINESIZE;
+  ringLL128BufferReq.outBufferHandle = &genk->ringLL128Buffer;
+  ringLL128BufferReq.next = reqs.resourceRequirementsList;
+  reqs.resourceRequirementsList = &ringLL128BufferReq;
+
+  struct ncclDevResourceRequirements treeLL128BufferReq = {};
+  treeLL128BufferReq.bufferSize = ll128Enabled ? (size_t)nTreePairs * ncclGenkTreeLL128PairWireBytes : 0;
+  treeLL128BufferReq.bufferAlign = NCCL_LL128_LINESIZE;
+  treeLL128BufferReq.outBufferHandle = &genk->treeLL128Buffer;
+  treeLL128BufferReq.next = reqs.resourceRequirementsList;
+  reqs.resourceRequirementsList = &treeLL128BufferReq;
+
   struct ncclDevResourceRequirements ringBufferReq = {};
   ringBufferReq.bufferSize = (size_t)nChannels * ncclGenkRingSimpleChannelSize;
   ringBufferReq.bufferAlign = 128;
@@ -210,20 +227,6 @@ static ncclResult_t ncclGenkInitDevComm(struct ncclComm* comm, bool enableGin, b
   treeLLBufferReq.outBufferHandle = &genk->treeLLBuffer;
   treeLLBufferReq.next = reqs.resourceRequirementsList;
   reqs.resourceRequirementsList = &treeLLBufferReq;
-
-  struct ncclDevResourceRequirements ringLL128BufferReq = {};
-  ringLL128BufferReq.bufferSize = (size_t)nChannels * ncclGenkRingLL128ChannelWireBytes;
-  ringLL128BufferReq.bufferAlign = NCCL_LL128_LINESIZE;
-  ringLL128BufferReq.outBufferHandle = &genk->ringLL128Buffer;
-  ringLL128BufferReq.next = reqs.resourceRequirementsList;
-  reqs.resourceRequirementsList = &ringLL128BufferReq;
-
-  struct ncclDevResourceRequirements treeLL128BufferReq = {};
-  treeLL128BufferReq.bufferSize = (size_t)nTreePairs * ncclGenkTreeLL128PairWireBytes;
-  treeLL128BufferReq.bufferAlign = NCCL_LL128_LINESIZE;
-  treeLL128BufferReq.outBufferHandle = &genk->treeLL128Buffer;
-  treeLL128BufferReq.next = reqs.resourceRequirementsList;
-  reqs.resourceRequirementsList = &treeLL128BufferReq;
 
   struct ncclDevResourceRequirements connStateReq = {};
   connStateReq.bufferSize =

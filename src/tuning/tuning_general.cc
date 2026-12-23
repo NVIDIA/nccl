@@ -185,8 +185,16 @@ ncclResult_t ncclTuningGetChannels(struct ncclTuningInput_t* const input, struct
     }
   }
 
-  if (result->algo != NCCL_ALGO_NVLS && result->algo != NCCL_ALGO_NVLS_TREE &&
-      result->algo != NCCL_ALGO_COLLNET_DIRECT) {
+  // Each LL thread handles 8 payload bytes per iteration. Halving the thread count
+  // can leave a partial second iteration for a rank chunk that fits in one pass.
+  // Only size a single work item this way, since aggregated bytes span multiple chunks.
+  if (input->func == ncclFuncAllReduce && result->algo == NCCL_ALGO_RING && result->proto == NCCL_PROTO_LL &&
+      input->nWorks == 1 && input->comm->nNodes == 1 && nc == 1 && input->minCTAs <= 1 &&
+      threadThreshold == NCCL_LL_THREAD_THRESHOLD * input->comm->nRanks && nBytes < (size_t)nt * threadThreshold &&
+      ncclParamNthreads() <= 0) {
+    nt = DIVUP(nBytes, (size_t)WARP_SIZE * threadThreshold) * WARP_SIZE;
+  } else if (result->algo != NCCL_ALGO_NVLS && result->algo != NCCL_ALGO_NVLS_TREE &&
+             result->algo != NCCL_ALGO_COLLNET_DIRECT) {
     while (nBytes < nc * nt * threadThreshold) {
       if (nt % 128 == 0) nt /= 2;
       else break;

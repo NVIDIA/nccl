@@ -129,6 +129,7 @@ fail:
 
 NCCL_PARAM(Ll128C2c, "LL128_C2C", 1);
 
+// ncclTopoLL128Possible (graph/paths.cc) mirrors this rule to size the connection buffers: keep them in step
 static int isLL128Enabled(int minCompCap, int maxCompCap, int interType, int intraType, int nRanks, int func, int algo,
                           int minDriverVersion) {
   int ret = 1;
@@ -340,6 +341,29 @@ static ncclResult_t getModelEntry(int compCap, int id, struct ncclTuningModelEnt
   return ncclSuccess;
 }
 
+// What NCCL_PROTO says about LL128: 1 when it names LL128 for a function (the platform check is bypassed),
+// 0 when it excludes LL128 for every function, -1 otherwise.
+ncclResult_t ncclTuningLL128ProtoEnv(int* ll128) {
+  *ll128 = -1;
+  const char* protoStr = ncclGetEnv("NCCL_PROTO");
+  if (protoStr == NULL) return ncclSuccess;
+  int protoEnable[NCCL_NUM_FUNCTIONS * NCCL_NUM_PROTOCOLS];
+  int forced[NCCL_NUM_FUNCTIONS] = {};
+  for (int i = 0; i < NCCL_NUM_FUNCTIONS * NCCL_NUM_PROTOCOLS; i++) {
+    protoEnable[i] = i % NCCL_NUM_PROTOCOLS == NCCL_PROTO_LL128 ? 2 : 1;
+  }
+  NCCLCHECK(parseList(protoStr, ncclFuncStr, NCCL_NUM_FUNCTIONS, ncclProtoStr, NCCL_NUM_PROTOCOLS, protoEnable,
+                      forced));
+  int named = 0, excluded = 1;
+  for (int f = 0; f < NCCL_NUM_FUNCTIONS; f++) {
+    int e = protoEnable[f * NCCL_NUM_PROTOCOLS + NCCL_PROTO_LL128];
+    if (e == 1) named = 1;
+    if (e != 0) excluded = 0;
+  }
+  *ll128 = named ? 1 : excluded ? 0 : -1;
+  return ncclSuccess;
+}
+
 /*
   Pre-initialize the cost model for a communicator.
   Operations to run before the tuner plugin is initialized.
@@ -494,6 +518,8 @@ ncclResult_t ncclTuningCostModelInit(struct ncclComm* comm) {
                           comm->graphs[algo].typeIntra, comm->nRanks, f, algo, comm->minDriverVersion)) {
         comm->tuningContext.enabled[i][f] = 0;
       }
+      // LL128 cannot run when a connection has no LL128 buffer (initLL128Buffers); GenK follows the legacy kernel
+      if (proto == NCCL_PROTO_LL128 && comm->ll128Buffers == 0) comm->tuningContext.enabled[i][f] = 0;
       //  Check the user env vars only for functions that have a forced configuration and not already disabled.
       if (comm->tuningContext.forced[f] == 0 || comm->tuningContext.enabled[i][f] == 0) continue;
       comm->tuningContext.enabled[i][f] = 0;

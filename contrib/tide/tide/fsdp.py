@@ -1254,7 +1254,8 @@ def env_problems(comm: TideComm) -> list[str]:
     """What this rank's hardware / layout lacks for the adapter ([] = fine), known before anything is allocated
     (the communicator itself already refused non-node-major ranks and multi-node without host RMA)."""
     out = []
-    if comm.n_nodes > 1 and not comm.props.get("multimem"):
+    # One rank per node uses direct all-gather puts and rail reduce-scatter.
+    if comm.n_nodes > 1 and not comm.rail and not comm.props.get("multimem"):
         out.append(f"{comm.n_nodes} nodes but no NVLS multimem (multi-node landings are multicast): "
                    "NCCL_NVLS_ENABLE=1, fabric manager / IMEX up?")
     if comm.local_ranks > 8:

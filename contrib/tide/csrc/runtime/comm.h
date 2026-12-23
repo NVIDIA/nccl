@@ -187,6 +187,7 @@ class Comm {
     size_t srcBase, dstBase;  // window-relative; `chunks` (offset, bytes; one per RMA context) are relative to both
     int to, from;             // put to `to`; the same ranges arrive from `from`
     const std::vector<std::pair<size_t, size_t>>* chunks;
+    int ctx0 = 0;             // starting RMA context (wraps mod rmaCtx_)
   };
   void putRounds(const Window& w, const std::vector<PutSpec>& specs, size_t tail, int sigData, const std::vector<int>& paceTo,
                  int sigPace, cudaStream_t s, const std::function<void()>& beforeSignal = {},

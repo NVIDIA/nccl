@@ -75,17 +75,46 @@ std::shared_ptr<AgPlan> buildAgPlan(const Comm& comm, std::shared_ptr<Window> ar
       plan->ownPieces.push_back(plan->staged ? mine + plan->ownOff + offsets[p] : mine + landing(p, r));
       if (plan->staged) plan->copies.add(mine + landing(p, r), plan->ownPieces[p], sizes[p]);
     }
+    const size_t nCtx = static_cast<size_t>(comm.rmaCtx());
     auto sends = [&](size_t q, size_t cnt) {  // the puts of rank q: ranks q .. q + cnt - 1, one run per wrap
-      std::vector<AgPlan::Put> puts;
+      std::vector<AgPlan::Put> large, small;
+      size_t smallCtx = 0;
       for (size_t p = 0; p < sizes.size(); ++p)
         for (size_t i = 0; i < cnt;) {
           const size_t first = (q + i) % M, run = std::min(cnt - i, M - first);
           AgPlan::Put put;
           put.srcOff = put.dstOff = landing(p, first);
-          put.chunks = pieces(0, run * sizes[p], comm.rmaCtx());
-          puts.push_back(std::move(put));
+          put.chunks = pieces(0, run * sizes[p], nCtx);
+          if (put.chunks.size() < nCtx) {
+            put.ctx0 = static_cast<int>(smallCtx);
+            smallCtx = (smallCtx + put.chunks.size()) % nCtx;
+            small.push_back(std::move(put));
+          } else {
+            large.push_back(std::move(put));
+          }
           i += run;
         }
+      // Spread under-striped small puts across all RMA contexts (avoiding ctx=0 serialization under
+      // OOO_RW Write->Atomic ordering) and lead with the largest full-width put (if any) so the NIC
+      // saturates line rate immediately while small-put RTT stalls hide behind bulk transfers.
+      std::vector<AgPlan::Put> puts;
+      puts.reserve(large.size() + small.size());
+      if (!large.empty()) {
+        auto putBytes = [](const AgPlan::Put& p) {
+          size_t n = 0;
+          for (const auto& ch : p.chunks) n += ch.second;
+          return n;
+        };
+        size_t best = 0, bestBytes = putBytes(large[0]);
+        for (size_t i = 1; i < large.size(); ++i) {
+          const size_t b = putBytes(large[i]);
+          if (b > bestBytes) { best = i; bestBytes = b; }
+        }
+        if (best != 0) std::swap(large[0], large[best]);
+        puts.push_back(std::move(large[0]));
+      }
+      for (auto& put : small) puts.push_back(std::move(put));
+      for (size_t i = 1; i < large.size(); ++i) puts.push_back(std::move(large[i]));
       return puts;
     };
     for (size_t step = 1; step < M; step *= 2) {

@@ -350,6 +350,15 @@ ncclCommProperties_t
       Whether the communicator supports counted CFT operations. Available
       since NCCL 2.32.
 
+   .. c:member:: char netName[NCCL_COMM_PROPERTIES_NET_NAME_BYTES]
+
+      Name of the selected NET plugin for this communicator. The array holds
+      a null-terminated copy of the name, truncated to 255 bytes if necessary.
+      An empty string indicates the name is unavailable. A successful query
+      against a compatible older library can leave this field empty when the
+      structure was initialized with ``NCCL_COMM_PROPERTIES_INITIALIZER``.
+      Transfer routing and GPUDirect RDMA use require additional information.
+
 
 ncclGinType_t
 -------------

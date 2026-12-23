@@ -2395,6 +2395,10 @@ ncclResult_t ncclCommQueryProperties(ncclComm_t comm, ncclCommProperties_t* prop
     props->cftMulticastSupport = comm->gpuCftMulticastSupport;
     props->cftCountedSupport = comm->gpuCftCountedSupport;
   }
+  if (props->size >= offsetof(ncclCommProperties_t, netName) + sizeof(props->netName)) {
+    const char* netName = comm->ncclNet != nullptr ? comm->ncclNet->name : nullptr;
+    snprintf(props->netName, sizeof(props->netName), "%s", netName != nullptr ? netName : "");
+  }
   return ncclSuccess;
 }
 

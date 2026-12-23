@@ -56,6 +56,7 @@ struct AgPlan {
   struct Put {
     size_t srcOff = 0, dstOff = 0;                      // window-relative
     std::vector<std::pair<size_t, size_t>> chunks;      // (offset, bytes) per context, relative to both
+    int ctx0 = 0;                                       // starting RMA context (wraps mod rmaCtx)
   };
   struct Round {
     int to = 0, from = 0;

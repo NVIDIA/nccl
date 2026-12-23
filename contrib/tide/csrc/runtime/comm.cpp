@@ -585,18 +585,20 @@ void Comm::putRounds(const Window& w, const std::vector<PutSpec>& specs, size_t 
     for (const PutSpec& sp : specs)
       for (size_t c = 0; c < sp.chunks->size(); ++c) {
         const auto [off, bytes] = (*sp.chunks)[c];
+        const int ctx = (sp.ctx0 + static_cast<int>(c)) % rmaCtx_;
         const size_t head = tail > 0 && bytes > tail ? bytes - tail : bytes;
-        putSignal(w, sp.srcBase + off, head, sp.to, sp.dstBase + off, sigData, static_cast<int>(c), s);
+        putSignal(w, sp.srcBase + off, head, sp.to, sp.dstBase + off, sigData, ctx, s);
         if (head < bytes)
-          putSignal(w, sp.srcBase + off + head, bytes - head, sp.to, sp.dstBase + off + head, sigData, static_cast<int>(c), s);
+          putSignal(w, sp.srcBase + off + head, bytes - head, sp.to, sp.dstBase + off + head, sigData, ctx, s);
       }
     grp.end();
   }
   for (const PutSpec& sp : arrivals ? *arrivals : specs)
     for (size_t c = 0; c < sp.chunks->size(); ++c) {
       const size_t bytes = (*sp.chunks)[c].second;
-      expect(heads, sp.from, static_cast<int>(c));
-      if (tail > 0 && bytes > tail) expect(tails, sp.from, static_cast<int>(c));
+      const int ctx = (sp.ctx0 + static_cast<int>(c)) % rmaCtx_;
+      expect(heads, sp.from, ctx);
+      if (tail > 0 && bytes > tail) expect(tails, sp.from, ctx);
     }
   waitSignal(heads, s);
   if (!paceTo.empty()) {

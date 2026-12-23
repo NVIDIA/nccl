@@ -249,7 +249,7 @@ void Comm::issueMultiNode(AgPlan& plan, uint64_t k, cudaStream_t s, cudaEvent_t 
     // group by group, each scattered as it lands
     for (int g = 0; g < G; ++g) {
       std::vector<PutSpec> specs;
-      for (const AgPlan::Put& put : rd.groupPuts[g]) specs.push_back({put.srcOff, put.dstOff, rd.to, rd.from, &put.chunks});
+      for (const AgPlan::Put& put : rd.groupPuts[g]) specs.push_back({put.srcOff, put.dstOff, rd.to, rd.from, &put.chunks, put.ctx0});
       putRounds(*plan.arena, specs, paceTo >= 0 && g == 0 ? rd.paceTail : 0, kSigData,
                 paceTo >= 0 && g == 0 ? std::vector<int>{paceTo} : std::vector<int>{}, kSigPace, s);
       cudaEvent_t e = roundEv_[ev++];
@@ -321,8 +321,8 @@ void Comm::issueDirect(AgPlan& plan, uint64_t k, cudaStream_t s) {
     // no head / tail split: my sends and my arrivals split at different wraps, so the tails would not pair up
     const int paceTo = plan.paced && r + 1 < R ? plan.rounds[r + 1].from : -1;
     std::vector<PutSpec> specs, arrivals;
-    for (const AgPlan::Put& put : rd.groupPuts[0]) specs.push_back({put.srcOff, put.dstOff, rd.to, rd.from, &put.chunks});
-    for (const AgPlan::Put& put : rd.recvPuts) arrivals.push_back({put.srcOff, put.dstOff, rd.to, rd.from, &put.chunks});
+    for (const AgPlan::Put& put : rd.groupPuts[0]) specs.push_back({put.srcOff, put.dstOff, rd.to, rd.from, &put.chunks, put.ctx0});
+    for (const AgPlan::Put& put : rd.recvPuts) arrivals.push_back({put.srcOff, put.dstOff, rd.to, rd.from, &put.chunks, put.ctx0});
     putRounds(*plan.arena, specs, 0, kSigData, paceTo >= 0 ? std::vector<int>{paceTo} : std::vector<int>{}, kSigPace, s, {},
               &arrivals);
     if (cfg_.traceAg) traceMark(s);  // round r landed

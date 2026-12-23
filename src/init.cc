@@ -319,8 +319,8 @@ static ncclResult_t commFree(ncclComm_t comm) {
 
   if (comm->symmetricSupport) {
     NCCLCHECK(ncclSymkFinalize(comm));
-    NCCLCHECK(ncclDevrFinalize(comm));
   }
+  NCCLCHECK(ncclDevrFinalize(comm));
   NCCLCHECK(ncclRegCleanup(comm));
   NCCLCHECK(ncclRasCommFini(comm));
   NCCLCHECK(ncclDevrErrorQueueFree(comm));

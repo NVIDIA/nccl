@@ -42,7 +42,7 @@ struct ncclShadowPage;
 struct ncclShadowPool {
   int count, hbits;
   struct ncclShadowObject** table;
-  cudaMemPool_t memPool;
+  bool asyncFree; // cudaFreeAsync is supported on the device of the pool.
   struct ncclShadowPage* pages;
 };
 

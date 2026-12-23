@@ -131,6 +131,8 @@ typedef struct ncclDevCommRequirements {
 }
 // clang-format on
 
+#define NCCL_COMM_PROPERTIES_NET_NAME_BYTES 256
+
 typedef struct ncclCommProperties {
   /* internal use only */
   size_t size;
@@ -156,6 +158,7 @@ typedef struct ncclCommProperties {
   bool cftSupport;
   bool cftMulticastSupport;
   bool cftCountedSupport;
+  char netName[NCCL_COMM_PROPERTIES_NET_NAME_BYTES]; // Selected NET plugin name, null-terminated.
 } ncclCommProperties_t;
 
 #define NCCL_COMM_PROPERTIES_INITIALIZER \

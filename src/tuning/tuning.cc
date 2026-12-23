@@ -14,6 +14,7 @@
 #include "device.h"
 #include "cudawrap.h"
 #include "alloc.h"
+#include "sym_model/model.h"
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
@@ -21,6 +22,8 @@
 
 NCCL_PARAM(SymNoWinEnable, "SYM_NOWIN_ENABLE", 0);
 NCCL_PARAM(TuningCrossFamilyEnable, "TUNING_CROSS_FAMILY_ENABLE", 0);
+// 0: no cache of symmetric LSA CTA choices, 1: cache them, 2: cache them and check each hit against the search.
+NCCL_PARAM(SymTuningCache, "SYM_TUNING_CACHE", 1);
 
 void ncclTuningResultListFree(struct ncclTuningResultList_t* list) {
   struct ncclTuningResultListNode* node = list->head;
@@ -47,6 +50,8 @@ ncclResult_t ncclTuningResultListPushFront(struct ncclTuningResultList_t* list, 
 ncclResult_t ncclTuningInit(struct ncclComm* comm) {
   ncclResult_t ret = ncclSuccess;
 
+  comm->tuningContext.symkLsaCache = nullptr;
+  if (ncclParamSymTuningCache() != 0) NEW_NOTHROW_GOTO(comm->tuningContext.symkLsaCache, ncclSymkLsaCache, ret, fail);
   NCCLCHECKGOTO(ncclTuningCostModelPreInit(comm), ret, fail);
 
   NCCLCHECKGOTO(ncclTunerPluginLoad(comm), ret, fail);
@@ -109,6 +114,8 @@ ncclResult_t ncclTuningInit(struct ncclComm* comm) {
 exit:
   return ret;
 fail:
+  delete comm->tuningContext.symkLsaCache;
+  comm->tuningContext.symkLsaCache = nullptr;
   goto exit;
 }
 
@@ -117,6 +124,8 @@ fail:
 */
 ncclResult_t ncclTuningFinalize(struct ncclComm* comm) {
   ncclResult_t ret = ncclSuccess;
+  delete comm->tuningContext.symkLsaCache;
+  comm->tuningContext.symkLsaCache = nullptr;
   NCCLCHECKGOTO(ncclTuningCostModelFinalize(comm), ret, fail);
   if (comm->tuner != NULL) {
     // Make pending and future OOB operations fail, so that the tuner can join the threads using them.

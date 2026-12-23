@@ -87,10 +87,32 @@ ncclResult_t ncclSymkLsaModel(struct ncclTuningInput_t* input, enum ncclSymkKern
   }
   double ctaTolerance = preferPowerOfTwoCtas ? 1.05 : 1.025;
 
+  // Tuning runs on every call and the search below evaluates every CTA count, so reuse the choice of an
+  // earlier call on this communicator with the same values. The key holds every per-call value the search
+  // and the models read. NCCL_SYM_TUNING_CACHE=2 also runs the search on a hit and warns if they differ.
+  struct ncclSymkLsaCache* cache = comm->tuningContext.symkLsaCache;
+  const ncclSymkLsaCacheKey key{{nBytes, uint64_t(kernelId), uint64_t(input->func), uint64_t(input->datatype),
+                                 uint64_t(input->redOp), uint64_t(input->devRedOp), input->count,
+                                 uint64_t(input->nWorks), uint64_t(input->inPlace), uint64_t(nMinBlocks),
+                                 uint64_t(nMaxBlocks), uint64_t(preferPowerOfTwoCtas)}};
+  const ncclSymkLsaCtaChoice* cached = cache ? ncclSymkSelectionCacheFind(cache->choices, key) : nullptr;
+  if (cached && ncclParamSymTuningCache() != 2) {
+    *nBlocks = cached->nBlocks;
+    *timeUs = cached->timeUs;
+    *selectionTimeUs = cached->selectionTimeUs;
+    if (maxBlocks) *maxBlocks = std::max(nLimitBlocks, *nBlocks);
+    return ncclSuccess;
+  }
+
   struct ncclSymkLsaEstimate candidates[ncclSymkMaxBlocks + 1];
   bool modeled = false;
   NCCLCHECK(evaluateLsaEstimate(input, kernelId, nBytes, nMaxBlocks, &candidates[nMaxBlocks], &modeled));
-  if (!modeled) return ncclSuccess;
+  if (!modeled) {
+    if (cached)
+      WARN("NCCL_SYM_TUNING_CACHE=2: %s at %zu bytes: the cache has %d CTAs (%g us), the search has no model",
+           ncclSymkKernelIdToString(kernelId), nBytes, cached->nBlocks, cached->timeUs);
+    return ncclSuccess;
+  }
   *nBlocks = nMaxBlocks;
   // Evaluate every candidate before choosing the fewest CTAs within tolerance of the best estimate.
   double bestCtaSelectionTimeUs = candidates[nMaxBlocks].ctaSelectionTimeUs;
@@ -113,6 +135,13 @@ ncclResult_t ncclSymkLsaModel(struct ncclTuningInput_t* input, enum ncclSymkKern
   }
   *timeUs = candidates[*nBlocks].timeUs;
   *selectionTimeUs = candidates[*nBlocks].selectionTimeUs;
+  if (cached) {
+    if (cached->nBlocks != *nBlocks || cached->timeUs != *timeUs || cached->selectionTimeUs != *selectionTimeUs)
+      WARN("NCCL_SYM_TUNING_CACHE=2: %s at %zu bytes: the cache has %d CTAs (%g us), the search %d CTAs (%g us)",
+           ncclSymkKernelIdToString(kernelId), nBytes, cached->nBlocks, cached->timeUs, *nBlocks, *timeUs);
+  } else if (cache) {
+    ncclSymkSelectionCacheInsert(cache->choices, key, ncclSymkLsaCtaChoice{*nBlocks, *timeUs, *selectionTimeUs});
+  }
   if (maxBlocks) *maxBlocks = std::max(nLimitBlocks, *nBlocks);
   return ncclSuccess;
 }

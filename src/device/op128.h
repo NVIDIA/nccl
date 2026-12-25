@@ -367,7 +367,7 @@ __device__ __forceinline__ uint64_t ld_acquire_sys_global(uint64_t* ptr) {
 #if __CUDA_ARCH__ >= 700
   asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(ans) : "l"(cvta_to_global(ptr)) : "memory");
 #else
-  asm volatile("ld.volatile.sys.global.u64 %0, [%1]; membar.gl;" : "=l"(ans) : "l"(cvta_to_global(ptr)) : "memory");
+  asm volatile("ld.volatile.global.u64 %0, [%1]; membar.sys;" : "=l"(ans) : "l"(cvta_to_global(ptr)) : "memory");
 #endif
   return ans;
 }

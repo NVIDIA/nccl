@@ -1021,14 +1021,17 @@ NCCL_PARAM(P2pNetChunkSize, "P2P_NET_CHUNKSIZE", -2);
 NCCL_PARAM(P2pPciChunkSize, "P2P_PCI_CHUNKSIZE", -2);
 NCCL_PARAM(P2pNvlChunkSize, "P2P_NVL_CHUNKSIZE", -2);
 
-ncclResult_t ncclComputeBuffSizes(struct ncclComm* comm) {
+static void ncclLocalBuffSizes(int buffSizes[NCCL_NUM_PROTOCOLS]) {
   int64_t envs[NCCL_NUM_PROTOCOLS] = {ncclParamLlBuffSize(), ncclParamLl128BuffSize(), ncclParamBuffSize()};
   int defaults[NCCL_NUM_PROTOCOLS] = {DEFAULT_LL_BUFFSIZE, DEFAULT_LL128_BUFFSIZE, DEFAULT_BUFFSIZE};
 
   for (int p = 0; p < NCCL_NUM_PROTOCOLS; p++) {
-    comm->buffSizes[p] = envs[p] != -2 ? envs[p] : defaults[p];
+    buffSizes[p] = envs[p] != -2 ? envs[p] : defaults[p];
   }
+}
 
+// comm->buffSizes is set from all ranks' values in initTransportsRank.
+ncclResult_t ncclComputeBuffSizes(struct ncclComm* comm) {
   if (comm->nNodes > 1) {
     int ratio = 1;
     // GBx platforms only have 4 GPUs per host, which reduces the aggregation factor.
@@ -1260,6 +1263,7 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
     float localNetBw;
     int localCollNetCount;
     int isAllNvlink;
+    int buffSizes[NCCL_NUM_PROTOCOLS];
   };
 
   int nChannelsOrig;
@@ -1591,6 +1595,7 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
 
   NCCLCHECK(ncclTopoPathAllNVLink(comm->topo, &comm->isAllNvlink));
   allGather3Data[rank].isAllNvlink = comm->isAllNvlink;
+  ncclLocalBuffSizes(allGather3Data[rank].buffSizes);
 
   comm->nChannels = std::min(treeGraph->nChannels, ringGraph->nChannels);
   NCCLCHECKGOTO(ncclTopoPreset(comm, graphs, &allGather3Data[rank].topoRanks), ret, fail);
@@ -1749,6 +1754,7 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
   nChannelsOrig = comm->nChannels;
   comm->minNetBw = allGather3Data[rank].minNetBw;
   comm->maxDevsPerNic = allGather3Data[rank].maxDevsPerNic;
+  for (int p = 0; p < NCCL_NUM_PROTOCOLS; p++) comm->buffSizes[p] = allGather3Data[rank].buffSizes[p];
   NCCLCHECKGOTO(ncclCalloc(&allTopoRanks, comm->nRanks), ret, fail);
   for (int i = 0; i < nranks; i++) {
     allTopoRanks[i] = &allGather3Data[i].topoRanks;
@@ -1767,6 +1773,9 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
     comm->p2pMaxPeers = std::max(comm->p2pMaxPeers, allGather3Data[i].p2pMaxPeers);
     comm->minNetBw = std::min(comm->minNetBw, allGather3Data[i].minNetBw);
     comm->maxDevsPerNic = std::max(comm->maxDevsPerNic, allGather3Data[i].maxDevsPerNic);
+    for (int p = 0; p < NCCL_NUM_PROTOCOLS; p++) {
+      comm->buffSizes[p] = std::min(comm->buffSizes[p], allGather3Data[i].buffSizes[p]);
+    }
   }
   if (graphs[NCCL_ALGO_COLLNET_CHAIN]->nChannels == 0) comm->config.collnetEnable = 0;
   if (graphs[NCCL_ALGO_NVLS]->nChannels == 0) comm->nvlsSupport = comm->nvlsChannels = 0;

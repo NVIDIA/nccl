@@ -373,7 +373,10 @@ ncclResult_t ncclNvlsBufferSetup(struct ncclComm* comm) {
   nHeads = comm->channels[0].nvls.nHeads;
   headRank = comm->channels[0].nvls.headRank;
   resources = comm->nvlsResources;
-  nChannels = comm->nvlsChannels;
+  // Size the shared UC data buffer, compute FIFO offsets, and populate all
+  // channels using resources->nChannels so a split child with fewer NVLS
+  // channels initializes every channel required by the resource owner.
+  nChannels = resources->nChannels;
   nvlsStepSize = comm->nvlsChunkSize;
   buffSize = nvlsStepSize * NCCL_STEPS;
   nvlsPerRankSize = nChannels * 2 * buffSize;
@@ -405,11 +408,14 @@ ncclResult_t ncclNvlsBufferSetup(struct ncclComm* comm) {
     for (int c = 0; c < nChannels; c++) {
       struct ncclChannel* channel = comm->channels + c;
       struct ncclChannelPeer* peer = channel->peers[nvlsPeer];
+      // Index by the resource owner's canonical head slot so remapped child heads
+      // compute the same FIFO offsets as the owner (matching creditUc in ncclNvlsSetup).
+      const int headSlot = (int)(peer - channel->nvlsPeers);
 
-      // Byte offset of the first slot of stream (h, dir) on channel c. Slot k of the stream
+      // Byte offset of the first slot of stream (headSlot, dir) on channel c. Slot k of the stream
       // then lives at offset + k * conn.stepSize (see ncclNvlsSetup for stepSize).
-      const size_t upOff = ncclNvlsFifoOffset(fifoLayout, nHeads, nChannels, nvlsStepSize, h, 0, c);
-      const size_t downOff = ncclNvlsFifoOffset(fifoLayout, nHeads, nChannels, nvlsStepSize, h, 1, c);
+      const size_t upOff = ncclNvlsFifoOffset(fifoLayout, nHeads, nChannels, nvlsStepSize, headSlot, 0, c);
+      const size_t downOff = ncclNvlsFifoOffset(fifoLayout, nHeads, nChannels, nvlsStepSize, headSlot, 1, c);
 
       // Reduce UC -> MC
       peer->send[1].conn.buffs[NCCL_PROTO_SIMPLE] = (char*)resources->dataUc.ptr + upOff;
@@ -514,7 +520,10 @@ ncclResult_t ncclNvlsSetup(struct ncclComm* comm, struct ncclComm* parent) {
      * NVLS buffers, which were allocated and laid out based on these values. */
     comm->nvlsChunkSize = parent->nvlsResources->chunkSize;
     comm->nvlsTreeMaxChunkSize = parent->nvlsResources->treeMaxChunkSize;
-    for (int c = 0; c < comm->nvlsChannels; c++) {
+    // Attach all shared NVLS channels so a split child with fewer nvlsChannels
+    // can initialize the full shared buffer on first use and keep upper-channel
+    // peer structs alive if the parent is destroyed first.
+    for (int c = 0; c < parent->nvlsResources->nChannels; c++) {
       NCCLCHECKGOTO(initNvlsChannel(comm, c, parent, parentSlots), res, fail);
     }
 

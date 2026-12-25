@@ -1243,6 +1243,7 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
     int typeIntra;
     int typeInter;
     int crossNic;
+    float latencyInter;
   };
 
   struct allGatherInfo {
@@ -1576,6 +1577,7 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
     allGather3Data[rank].graphInfo[a].typeIntra = graphs[a]->typeIntra;
     allGather3Data[rank].graphInfo[a].typeInter = graphs[a]->typeInter;
     allGather3Data[rank].graphInfo[a].crossNic = graphs[a]->crossNic;
+    allGather3Data[rank].graphInfo[a].latencyInter = graphs[a]->latencyInter;
   }
 
   allGather3Data[rank].cpuArch = comm->cpuArch;
@@ -1761,6 +1763,7 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
       graphs[a]->typeIntra = std::max(allGather3Data[i].graphInfo[a].typeIntra, graphs[a]->typeIntra);
       graphs[a]->typeInter = std::max(allGather3Data[i].graphInfo[a].typeInter, graphs[a]->typeInter);
       graphs[a]->crossNic = std::max(allGather3Data[i].graphInfo[a].crossNic, graphs[a]->crossNic);
+      graphs[a]->latencyInter = std::max(allGather3Data[i].graphInfo[a].latencyInter, graphs[a]->latencyInter);
     }
     comm->maxTreePattern = std::max(comm->maxTreePattern, allGather3Data[i].graphInfo[NCCL_ALGO_TREE].pattern);
     comm->p2pnChannelsPerPeer = std::min(comm->p2pnChannelsPerPeer, allGather3Data[i].p2pnChannelsPerPeer);

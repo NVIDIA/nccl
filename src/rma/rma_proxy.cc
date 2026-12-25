@@ -445,6 +445,31 @@ bool ncclRmaWantInternalCtx(struct ncclComm* comm) {
   return (comm->config.CTAPolicy & NCCL_CTA_POLICY_ZERO) && !ncclDevrIsOneLsaTeam(comm) && comm->nNodes > 1;
 }
 
+// Releases the proxy contexts and the physical RMA communicators. The progress thread must not be running.
+static ncclResult_t ncclRmaProxyFreeResources(struct ncclRmaProxyState* rmaProxyState) {
+  // Destroy all virtual RMA proxy contexts
+  if (rmaProxyState->rmaProxyCtxs) {
+    for (int n = 0; n < rmaProxyState->rmaProxyCtxCount; n++) {
+      if (rmaProxyState->rmaProxyCtxs[n] != NULL) {
+        NCCLCHECK(ncclRmaProxyDestroyContext(rmaProxyState->ncclRma, rmaProxyState->rmaProxyCtxs[n]));
+        rmaProxyState->rmaProxyCtxs[n] = NULL;
+      }
+    }
+    // Free the dynamically allocated context array
+    free(rmaProxyState->rmaProxyCtxs);
+    rmaProxyState->rmaProxyCtxs = NULL;
+  }
+
+  // Close all physical RMA communicators
+  for (int n = 0; n < rmaProxyState->rmaCommCount; n++) {
+    if (rmaProxyState->rmaComms[n] != NULL) {
+      NCCLCHECK(rmaProxyState->ncclRma->closeColl(rmaProxyState->rmaComms[n]));
+      rmaProxyState->rmaComms[n] = NULL;
+    }
+  }
+  return ncclSuccess;
+}
+
 ncclResult_t ncclRmaProxyConnectOnce(struct ncclComm* comm) {
   ncclResult_t ret = ncclSuccess;
   struct ncclRmaProxyState* rmaProxyState = &comm->rmaState.rmaProxyState;
@@ -554,7 +579,7 @@ ncclResult_t ncclRmaProxyConnectOnce(struct ncclComm* comm) {
 
   // Start / wake up the progress thread.
   rmaProxyState->rmaProgress = 1;
-  rmaProxyState->thread = std::thread(ncclRmaProxyProgressThread, rmaProxyState);
+  STDTHREADCREATE_GOTO(rmaProxyState->thread, ncclRmaProxyProgressThread, ret, failThread, rmaProxyState);
   ncclSetThreadName(rmaProxyState->thread, "NCCL RMA PPrg%2d", comm->cudaDev);
 
   INFO(NCCL_INIT,
@@ -569,6 +594,13 @@ exit:
     ret = ncclRmaDevStatePublish(comm);
   }
   return ret;
+failThread:
+  // ncclRmaProxyFinalize does nothing while not connected: release the contexts and communicators here.
+  rmaProxyState->rmaProgress = 0;
+  (void)ncclRmaProxyFreeResources(rmaProxyState);
+  rmaProxyState->rmaCommCount = 0;
+  rmaProxyState->rmaProxyCtxCount = 0;
+  rmaProxyState->numIntCtx = 0;
 fail:
   free(allCommCounts);
   free(allHandles);
@@ -587,26 +619,7 @@ ncclResult_t ncclRmaProxyFinalize(struct ncclComm* comm) {
   }
   rmaProxyState->thread.join();
 
-  // Destroy all virtual RMA proxy contexts
-  if (rmaProxyState->rmaProxyCtxs) {
-    for (int n = 0; n < rmaProxyState->rmaProxyCtxCount; n++) {
-      if (rmaProxyState->rmaProxyCtxs[n] != NULL) {
-        NCCLCHECK(ncclRmaProxyDestroyContext(rmaProxyState->ncclRma, rmaProxyState->rmaProxyCtxs[n]));
-        rmaProxyState->rmaProxyCtxs[n] = NULL;
-      }
-    }
-    // Free the dynamically allocated context array
-    free(rmaProxyState->rmaProxyCtxs);
-    rmaProxyState->rmaProxyCtxs = NULL;
-  }
-
-  // Close all physical RMA communicators
-  for (int n = 0; n < rmaProxyState->rmaCommCount; n++) {
-    if (rmaProxyState->rmaComms[n] != NULL) {
-      NCCLCHECK(rmaProxyState->ncclRma->closeColl(rmaProxyState->rmaComms[n]));
-      rmaProxyState->rmaComms[n] = NULL;
-    }
-  }
+  NCCLCHECK(ncclRmaProxyFreeResources(rmaProxyState));
 
   memset((void*)rmaProxyState, 0, sizeof(*rmaProxyState));
   return ncclSuccess;

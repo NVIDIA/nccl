@@ -118,10 +118,9 @@ ncclResult_t initChannel(struct ncclComm* comm, int channelId) {
     ncclCommPushCudaFree(comm, channel->devPeers);
     NCCLCHECK(ncclCalloc(&channel->devPeersHostPtr, nPeers));
     for (int r = 0; r < nRanks; r++) {
-      uintptr_t addr = (uintptr_t)(comm->sharedRes->devPeers[channelId] + comm->topParentRanks[r]);
-      NCCLCHECK(ncclCudaMemcpyAsync((uintptr_t*)(channel->devPeers + r), (uintptr_t*)&addr, 1, deviceStream));
-      channel->devPeersHostPtr[r] = (struct ncclDevChannelPeer*)addr;
+      channel->devPeersHostPtr[r] = comm->sharedRes->devPeers[channelId] + comm->topParentRanks[r];
     }
+    NCCLCHECK(ncclCudaMemcpyAsync(channel->devPeers, channel->devPeersHostPtr, nRanks, deviceStream));
   }
 
   channel->ring.userRanks = ncclMemoryStackAlloc<int>(&comm->memPermanent, nRanks);
@@ -129,7 +128,7 @@ ncclResult_t initChannel(struct ncclComm* comm, int channelId) {
   NCCLCHECK(ncclCudaCallocAsync(&channel->devRingUserRanks, nRanks, deviceStream, comm->memManager, ncclMemOffload));
   ncclCommPushCudaFree(comm, channel->devRingUserRanks);
 
-  /* guarantee addr has been copied into channel->devPeers */
+  /* guarantee devPeersHostPtr has been copied into channel->devPeers */
   NCCLCHECK(ncclStrongStreamRelease(ncclCudaGraphNone(comm->config.graphUsageMode), &sharedRes->deviceStream,
                                     /*concurrent=*/false));
   NCCLCHECK(ncclStrongStreamSynchronize(&sharedRes->deviceStream));
@@ -161,25 +160,21 @@ ncclResult_t initNvlsChannel(struct ncclComm* comm, int channelId, struct ncclCo
       // hold that slot at a remapped index, which the pointer difference follows.
       int tr = (int)(parent->channels[channelId].peers[parent->nRanks + 1 + parentSlots[r]] -
                      parent->channels[channelId].nvlsPeers);
-      uintptr_t addr = (uintptr_t)(parent->channels[channelId].nvlsDevPeers + tr);
       channel->peers[comm->nRanks + 1 + r] = parent->channels[channelId].nvlsPeers + tr;
-      NCCLCHECK(ncclCudaMemcpyAsync((uintptr_t*)(channel->devPeers + comm->nRanks + 1 + r), (uintptr_t*)&addr, 1,
-                                    deviceStream));
-      channel->devPeersHostPtr[comm->nRanks + 1 + r] = (struct ncclDevChannelPeer*)addr;
+      channel->devPeersHostPtr[comm->nRanks + 1 + r] = parent->channels[channelId].nvlsDevPeers + tr;
       ncclAtomicRefCountIncrement(&parent->channels[channelId].nvlsPeers[tr].refCount);
     }
   } else {
     NCCLCHECK(ncclCalloc(&channel->nvlsPeers, nvlsRanks));
     NCCLCHECK(ncclCudaCallocAsync(&channel->nvlsDevPeers, nvlsRanks, deviceStream, comm->memManager));
     for (int r = 0; r < nvlsRanks; ++r) {
-      uintptr_t addr = (uintptr_t)(channel->nvlsDevPeers + r);
       channel->peers[comm->nRanks + 1 + r] = channel->nvlsPeers + r;
-      NCCLCHECK(ncclCudaMemcpyAsync((uintptr_t*)(channel->devPeers + comm->nRanks + 1 + r), (uintptr_t*)&addr, 1,
-                                    deviceStream));
-      channel->devPeersHostPtr[comm->nRanks + 1 + r] = (struct ncclDevChannelPeer*)addr;
+      channel->devPeersHostPtr[comm->nRanks + 1 + r] = channel->nvlsDevPeers + r;
       ncclAtomicRefCountIncrement(&channel->nvlsPeers[r].refCount);
     }
   }
+  NCCLCHECK(ncclCudaMemcpyAsync(channel->devPeers + comm->nRanks + 1, channel->devPeersHostPtr + comm->nRanks + 1,
+                                nvlsRanks, deviceStream));
 
   NCCLCHECK(ncclStrongStreamRelease(ncclCudaGraphNone(comm->config.graphUsageMode), &sharedRes->deviceStream,
                                     /*concurrent=*/false));
@@ -191,7 +186,6 @@ ncclResult_t initNvlsChannel(struct ncclComm* comm, int channelId, struct ncclCo
 ncclResult_t initCollnetChannel(struct ncclComm* comm, int channelId, struct ncclComm* parent, bool share) {
   struct ncclChannel* channel = &comm->channels[channelId];
   struct ncclSharedResources* sharedRes = comm->sharedRes;
-  uintptr_t addr;
   cudaStream_t deviceStream;
 
   if (channel->collnetPeers != NULL) return ncclSuccess;
@@ -204,20 +198,18 @@ ncclResult_t initCollnetChannel(struct ncclComm* comm, int channelId, struct ncc
   if (share) {
     channel->collnetPeers = parent->channels[channelId].collnetPeers;
     channel->collnetDevPeers = parent->channels[channelId].collnetDevPeers;
-    addr = (uintptr_t)parent->channels[channelId].collnetDevPeers;
     channel->peers[comm->nRanks] = parent->channels[channelId].collnetPeers;
-    NCCLCHECK(ncclCudaMemcpyAsync((uintptr_t*)(channel->devPeers + comm->nRanks), (uintptr_t*)&addr, 1, deviceStream));
-    channel->devPeersHostPtr[comm->nRanks] = (struct ncclDevChannelPeer*)addr;
+    channel->devPeersHostPtr[comm->nRanks] = parent->channels[channelId].collnetDevPeers;
     ncclAtomicRefCountIncrement(&parent->channels[channelId].collnetPeers->refCount);
   } else {
     NCCLCHECK(ncclCalloc(&channel->collnetPeers, 1));
     NCCLCHECK(ncclCudaCallocAsync(&channel->collnetDevPeers, 1, deviceStream, comm->memManager));
-    addr = (uintptr_t)channel->collnetDevPeers;
     channel->peers[comm->nRanks] = channel->collnetPeers;
-    NCCLCHECK(ncclCudaMemcpyAsync((uintptr_t*)(channel->devPeers + comm->nRanks), (uintptr_t*)&addr, 1, deviceStream));
-    channel->devPeersHostPtr[comm->nRanks] = (struct ncclDevChannelPeer*)addr;
+    channel->devPeersHostPtr[comm->nRanks] = channel->collnetDevPeers;
     ncclAtomicRefCountIncrement(&channel->collnetPeers->refCount);
   }
+  NCCLCHECK(ncclCudaMemcpyAsync(channel->devPeers + comm->nRanks, channel->devPeersHostPtr + comm->nRanks, 1,
+                                deviceStream));
 
   NCCLCHECK(ncclStrongStreamRelease(ncclCudaGraphNone(comm->config.graphUsageMode), &sharedRes->deviceStream,
                                     /*concurrent=*/false));

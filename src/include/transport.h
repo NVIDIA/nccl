@@ -98,6 +98,7 @@ struct ncclNvlsUcSegment {
 struct ncclNvlsSharedRes {
   int refCount;
   bool inited;
+  int initedChannels;
   CUmemAccessDesc accessDesc;
   int dev;
   // Single MC object per NVLS domain: credit and data are slices of one group.

@@ -246,6 +246,7 @@ ncclResult_t ncclNvlsTuning(struct ncclComm* comm) {
 ncclResult_t ncclNvlsInit(struct ncclComm* comm) {
   comm->nvlsSupport = 0;
   comm->nvlsChannels = 0;
+  comm->nvlsBufferInited = false;
 
   if (comm->hasMultiRankNvml) {
     if (ncclParamNvlsEnable() == 1) {
@@ -365,21 +366,26 @@ ncclResult_t ncclNvlsBufferSetup(struct ncclComm* comm) {
   size_t nvlsPerRankSize = 0;
   size_t nvlsTotalSize = 0;
   struct ncclNvlsSharedRes* resources = NULL;
-  int nChannels = -1;
+  int resChannels = -1;
+  int commChannels = -1;
   cudaStream_t deviceStream, hostStream;
 
-  if (!ncclNvlsTransportEnabled(comm) || comm->nvlsResources->inited) return ncclSuccess;
+  if (!ncclNvlsTransportEnabled(comm) || comm->nvlsResources == NULL || comm->nvlsBufferInited) return ncclSuccess;
   // initialize after checking ncclNvlsTransportEnabled(comm)
   nHeads = comm->channels[0].nvls.nHeads;
   headRank = comm->channels[0].nvls.headRank;
   resources = comm->nvlsResources;
-  nChannels = comm->nvlsChannels;
-  nvlsStepSize = comm->nvlsChunkSize;
-  buffSize = nvlsStepSize * NCCL_STEPS;
-  nvlsPerRankSize = nChannels * 2 * buffSize;
+  // Size/bind the shared dataUc slice and compute FIFO offsets using the shared resource's
+  // channel count (matching dataPartition reserved in ncclNvlsSetup), not comm->nvlsChannels,
+  // since a splitShare child with fewer channels may trigger lazy setup before its parent.
+  resChannels = resources->nChannels;
+  commChannels = comm->nvlsChannels;
+  nvlsStepSize = resources->chunkSize;
+  buffSize = (size_t)nvlsStepSize * NCCL_STEPS;
+  nvlsPerRankSize = (size_t)resChannels * 2 * buffSize;
   nvlsTotalSize = nvlsPerRankSize * nHeads;
   const int fifoLayout = resources->fifoLayout;
-  const size_t slotStride = ncclNvlsFifoSlotStride(fifoLayout, nHeads, nChannels, nvlsStepSize);
+  const size_t slotStride = ncclNvlsFifoSlotStride(fifoLayout, nHeads, resChannels, nvlsStepSize);
   INFO(NCCL_INIT | NCCL_NVLS, "NVLS FIFO layout %d (%s) slotStride %zu", fifoLayout, ncclNvlsFifoLayoutName(fifoLayout),
        slotStride);
 
@@ -402,14 +408,22 @@ ncclResult_t ncclNvlsBufferSetup(struct ncclComm* comm) {
 
   for (int h = 0; h < nHeads; h++) {
     int nvlsPeer = comm->nRanks + 1 + h;
-    for (int c = 0; c < nChannels; c++) {
+    for (int c = 0; c < commChannels; c++) {
       struct ncclChannel* channel = comm->channels + c;
       struct ncclChannelPeer* peer = channel->peers[nvlsPeer];
 
-      // Byte offset of the first slot of stream (h, dir) on channel c. Slot k of the stream
+      if (resources->inited && c < resources->initedChannels && peer->send[1].conn.buffs[NCCL_PROTO_SIMPLE] != NULL) {
+        continue;
+      }
+
+      // When sharing NVLS resources with remapped heads, use the owner's head slot index
+      // so all sharing communicators compute identical FIFO offsets for the shared peer.
+      int headSlot = (channel->nvlsPeers != NULL) ? (int)(peer - channel->nvlsPeers) : h;
+
+      // Byte offset of the first slot of stream (headSlot, dir) on channel c. Slot k of the stream
       // then lives at offset + k * conn.stepSize (see ncclNvlsSetup for stepSize).
-      const size_t upOff = ncclNvlsFifoOffset(fifoLayout, nHeads, nChannels, nvlsStepSize, h, 0, c);
-      const size_t downOff = ncclNvlsFifoOffset(fifoLayout, nHeads, nChannels, nvlsStepSize, h, 1, c);
+      const size_t upOff = ncclNvlsFifoOffset(fifoLayout, nHeads, resChannels, nvlsStepSize, headSlot, 0, c);
+      const size_t downOff = ncclNvlsFifoOffset(fifoLayout, nHeads, resChannels, nvlsStepSize, headSlot, 1, c);
 
       // Reduce UC -> MC
       peer->send[1].conn.buffs[NCCL_PROTO_SIMPLE] = (char*)resources->dataUc.ptr + upOff;
@@ -441,16 +455,22 @@ ncclResult_t ncclNvlsBufferSetup(struct ncclComm* comm) {
   NCCLCHECKGOTO(ncclStrongStreamRelease(ncclCudaGraphNone(comm->config.graphUsageMode), &comm->sharedRes->hostStream,
                                         /*concurrent=*/false),
                 res, fail);
-  // For now, the barrier is a must that guarantees all buffers are mc-mapped before accessing peer's buffer
-  NCCLCHECKGOTO(bootstrapIntraNodeBarrier(comm->bootstrap, comm->localRankToRank, comm->localRank, comm->localRanks,
-                                          comm->localRankToRank[0]),
-                res, fail);
-  comm->nvlsResources->inited = true;
+  if (!resources->inited) {
+    // For now, the barrier is a must that guarantees all buffers are mc-mapped before accessing peer's buffer
+    NCCLCHECKGOTO(bootstrapIntraNodeBarrier(comm->bootstrap, comm->localRankToRank, comm->localRank, comm->localRanks,
+                                            comm->localRankToRank[0]),
+                  res, fail);
+    resources->inited = true;
+  }
+  if (commChannels > resources->initedChannels) {
+    resources->initedChannels = commChannels;
+  }
+  comm->nvlsBufferInited = true;
 
 exit:
   return res;
 fail:
-  comm->nvlsResources->inited = false;
+  comm->nvlsBufferInited = false;
   goto exit;
 }
 
@@ -549,6 +569,7 @@ ncclResult_t ncclNvlsSetup(struct ncclComm* comm, struct ncclComm* parent) {
 
     NCCLCHECKGOTO(ncclCalloc(&comm->nvlsResources, 1), res, fail);
     comm->nvlsResources->inited = false;
+    comm->nvlsResources->initedChannels = 0;
     comm->nvlsResources->refCount = 1;
     comm->nvlsResources->nChannels = nChannels;
     comm->nvlsResources->nHeads = nHeads;

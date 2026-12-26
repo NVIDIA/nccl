@@ -763,6 +763,7 @@ struct ncclComm {
   int nvlsRegSupport; // host NVLS user-buffer registration supported
   /* sharable NVLS resource. */
   struct ncclNvlsSharedRes* nvlsResources;
+  bool nvlsBufferInited;
 
   // pools backed by comm->memPermanent
   struct ncclMemoryPool memPool_ncclTaskBcast;

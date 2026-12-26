@@ -782,6 +782,9 @@ ncclResult_t ncclOsShmOpen(char* shmPath, size_t shmPathSize, size_t shmSize, vo
   bool create = refcount > 0 ? true : false;
   const size_t refSize = sizeof(int);
   const size_t realShmSize = shmSize + refSize;
+  cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
+  bool captureModeExchanged = false;
+  bool hostRegistered = false;
 
   *handle = NULL;
   *shmPtr = NULL;
@@ -845,12 +848,14 @@ ncclResult_t ncclOsShmOpen(char* shmPath, size_t shmPathSize, size_t shmSize, vo
     INFO(NCCL_ALLOC,
          "SHM legacy: sharing buffer with GPU via cudaHostRegister + cudaHostGetDevicePointer (host %p size %ld)",
          (void*)hptr, (long)realShmSize);
-    cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
     CUDACHECKGOTO(cudaThreadExchangeStreamCaptureMode(&mode), ret, fail);
+    captureModeExchanged = true;
     CUDACHECKGOTO(cudaHostRegister((void*)hptr, realShmSize, cudaHostRegisterPortable | cudaHostRegisterMapped), ret,
                   fail);
+    hostRegistered = true;
     CUDACHECKGOTO(cudaHostGetDevicePointer(&dptr, (void*)hptr, 0), ret, fail);
     CUDACHECKGOTO(cudaThreadExchangeStreamCaptureMode(&mode), ret, fail);
+    captureModeExchanged = false;
   }
 
   ncclOsShmHandleInit(fd, shmPath, shmSize, realShmSize, hptr, dptr, create, tmphandle);
@@ -862,6 +867,13 @@ exit:
 fail:
   WARN("Error while %s shared memory segment %s (size %ld), error: %s (%d)", create ? "creating" : "attaching to",
        shmPath, shmSize, strerror(errno), errno);
+  if (captureModeExchanged) {
+    (void)cudaThreadExchangeStreamCaptureMode(&mode);
+    captureModeExchanged = false;
+  }
+  if (hostRegistered && dptr == NULL && hptr != NULL) {
+    (void)cudaHostUnregister(hptr);
+  }
   if (tmphandle) {
     ncclOsShmHandleInit(fd, shmPath, shmSize, realShmSize, hptr, dptr, create, tmphandle);
     (void)ncclOsShmClose(tmphandle);
@@ -877,14 +889,14 @@ ncclResult_t ncclOsShmClose(struct ncclShmHandleInternal* handle) {
   if (handle) {
     if (handle->shmDesc >= 0) {
       close(handle->shmDesc);
-      if (handle->shmPath != NULL && handle->refcount != NULL && *handle->refcount > 0) {
+      if (handle->shmPath != NULL && (handle->refcount == NULL || *handle->refcount > 0)) {
         if (unlink(handle->shmPath) != 0) {
           WARN("unlink shared memory %s failed, error: %s (%d)", handle->shmPath, strerror(errno), errno);
           ret = ncclSystemError;
         }
       }
-      free(handle->shmPath);
     }
+    free(handle->shmPath);
 
     if (handle->shmPtr) {
       if (handle->devShmPtr) CUDACHECK(cudaHostUnregister(handle->shmPtr));

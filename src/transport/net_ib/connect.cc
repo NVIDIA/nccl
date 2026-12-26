@@ -111,23 +111,39 @@ NCCL_PARAM(IbSubnetAwareRouting, "IB_SUBNET_AWARE_ROUTING", 0);
 NCCL_PARAM(IbSubnetPrefixLen, "IB_SUBNET_PREFIX_LEN", 24);
 
 ncclResult_t ncclIbInitCommDevBase(int ibDevN, struct ncclIbNetCommDevBase* base, void* cq_context, int cqSize) {
+  ncclResult_t ret = ncclSuccess;
   base->ibDevN = ibDevN;
   ncclIbDev* ibDev = ncclIbDevs + ibDevN;
   {
     std::lock_guard<std::mutex> lock(ibDev->mutex);
-    if (0 == ibDev->pdRefs++) {
+    if (0 == ibDev->pdRefs) {
       NCCLCHECK(wrap_ibv_alloc_pd(&ibDev->pd, ibDev->context));
     }
+    ibDev->pdRefs++;
     base->pd = ibDev->pd;
   }
 
   ncclIbGidInfoSnapshot(base, ibDev);
 
-  NCCLCHECK(wrap_ibv_create_cq(&base->cq, ibDev->context, cqSize, cq_context, NULL, 0));
+  NCCLCHECKGOTO(wrap_ibv_create_cq(&base->cq, ibDev->context, cqSize, cq_context, NULL, 0), ret, fail_pd);
 
-  NCCLCHECK(ncclIbGetPkeyIndex(ibDev->context, ibDev->portNum, &ibDev->portAttr, &base->pkeyIndex));
+  NCCLCHECKGOTO(ncclIbGetPkeyIndex(ibDev->context, ibDev->portNum, &ibDev->portAttr, &base->pkeyIndex), ret, fail_cq);
 
   return ncclSuccess;
+
+fail_cq:
+  (void)wrap_ibv_destroy_cq(base->cq);
+  base->cq = NULL;
+fail_pd:
+  {
+    std::lock_guard<std::mutex> lock(ibDev->mutex);
+    if (0 == --ibDev->pdRefs) {
+      (void)wrap_ibv_dealloc_pd(ibDev->pd);
+      ibDev->pd = NULL;
+    }
+  }
+  base->pd = NULL;
+  return ret;
 }
 
 ncclResult_t ncclIbDestroyBase(struct ncclIbNetCommDevBase* base) {
@@ -136,6 +152,7 @@ ncclResult_t ncclIbDestroyBase(struct ncclIbNetCommDevBase* base) {
   std::lock_guard<std::mutex> lock(ncclIbDevs[base->ibDevN].mutex);
   if (0 == --ncclIbDevs[base->ibDevN].pdRefs) {
     NCCLCHECK(wrap_ibv_dealloc_pd(ncclIbDevs[base->ibDevN].pd));
+    ncclIbDevs[base->ibDevN].pd = NULL;
   }
   return ncclSuccess;
 }

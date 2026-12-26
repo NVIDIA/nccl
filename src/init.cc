@@ -1260,6 +1260,7 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
     float localNetBw;
     int localCollNetCount;
     int isAllNvlink;
+    bool isAllDirectNvlink;
   };
 
   int nChannelsOrig;
@@ -1591,6 +1592,8 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
 
   NCCLCHECK(ncclTopoPathAllNVLink(comm->topo, &comm->isAllNvlink));
   allGather3Data[rank].isAllNvlink = comm->isAllNvlink;
+  NCCLCHECKGOTO(ncclTopoPathAllDirectNVLink(comm->topo, &comm->isAllDirectNvlink), ret, fail);
+  allGather3Data[rank].isAllDirectNvlink = comm->isAllDirectNvlink;
 
   comm->nChannels = std::min(treeGraph->nChannels, ringGraph->nChannels);
   NCCLCHECKGOTO(ncclTopoPreset(comm, graphs, &allGather3Data[rank].topoRanks), ret, fail);
@@ -1628,6 +1631,9 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
     maxLocalCollNetCount = std::max(maxLocalCollNetCount, allGather3Data[r].localCollNetCount);
     if (!allGather3Data[r].isAllNvlink) {
       comm->isAllNvlink = 0;
+    }
+    if (!allGather3Data[r].isAllDirectNvlink) {
+      comm->isAllDirectNvlink = false;
     }
     comm->minNetCount = std::min(comm->minNetCount, allGather3Data[r].localNetCountByBw);
     comm->minLocalNetBw = std::min(comm->minLocalNetBw, allGather3Data[r].localNetBw);
@@ -1986,7 +1992,6 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
     }
   }
 
-  NCCLCHECKGOTO(ncclTopoPathAllDirectNVLink(comm->topo, &comm->isAllDirectNvlink), ret, fail);
   comm->globalGinSupport = NCCL_GIN_CONNECTION_NONE;
   if (globalGinTypeBitMask && comm->cuMemGdrSupport && !comm->hasMloPart) {
     NCCLCHECKGOTO(ncclGinSetDefaultBackend(comm, globalGinTypeBitMask), ret, fail);

@@ -37,6 +37,7 @@ ncclResult_t ncclTransportRingConnect(struct ncclComm* comm) {
         if (comm->useGdr == false && comm->useNetPXN == true) break;
       }
     }
+    comm->ringGdr = comm->useGdr;
     INFO(NCCL_INIT, "Connected all rings, use ring PXN %d GDR %d", comm->useNetPXN, comm->useGdr);
   }
 exit:

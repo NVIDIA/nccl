@@ -11,6 +11,7 @@
 #include "task_classify.h"
 #include "nccl.h"
 
+ncclResult_t ncclTaskPostTuningConnected(struct ncclComm* comm, struct ncclClassifiedTaskQueues* ctq);
 ncclResult_t ncclTaskPostTuning(struct ncclComm* comm, struct ncclClassifiedTaskQueues* ctq, ncclSimInfo_t* simInfo);
 
 #endif // NCCL_ENQUEUE_TASK_POSTTUNING_H_

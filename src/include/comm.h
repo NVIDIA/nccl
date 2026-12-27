@@ -221,6 +221,7 @@ struct ncclTaskColl {
   // Computed later:
   size_t trafficBytes;
   int32_t nMaxChannels:8;
+  int32_t nMaxChannelsNoNetReg:8; // Only if NET registration has changed nMaxChannels of AllGather or Broadcast
   int32_t nWarps:8;
   int32_t algorithm:8, protocol:8;
   uint32_t isCollnet:1, isNvls:1, isSymLast:1;
@@ -302,6 +303,7 @@ struct ncclTaskP2p {
   int root;
   size_t bytes;
   bool allowUB;
+  void** netHandles; // From ncclP2pNetRegStart(), one per channel. Used only if allowUB is still set.
   int maxCTAs;
   int collOpCount; // Zero for explicit P2P; otherwise identifies the originating collective.
   cudaEvent_t launchCompletionEvent;
@@ -530,6 +532,13 @@ struct ncclKernelPlanner {
   struct ncclIntruQueue<struct ncclWorkList, &ncclWorkList::next> collWorkQueue;
   struct ncclIntruQueue<struct ncclWorkList, &ncclWorkList::next> tmpCollWorkQueue;
   struct ncclIntruQueue<struct ncclCommCallback, &ncclCommCallback::next> collCleanupQueue;
+  // State of the agreement on NET registration, see groupNetRegAgree()
+  bool collPrepared; // By groupNetRegStart(). These jobs still have to connect.
+  struct ncclIntruQueue<struct ncclAsyncJob, &ncclAsyncJob::next> collConnectJobs;
+  struct ncclIntruQueue<struct ncclAsyncJob, &ncclAsyncJob::next> netRegJobs;
+  struct ncclP2pNetReg* p2pNetRegs;
+  int nP2pNetRegs;
+  bool collNetRegStarted;
 
   //////////////////////////////////////////////////////////////////////////////
   // State for building current (Work-In-Progress) plan:
@@ -749,6 +758,7 @@ struct ncclComm {
   int proxyRefCountOld; /* store proxy post-atomic-sub refcount */
   // Whether this communicator uses collNet
   bool isOneRPN;
+  bool netGraphRegister; // All ranks register the buffers of captured calls with the NIC
   uint8_t collNetSupportMatrix[4 /*sum,prod,max,min*/][ncclNumTypes];
   int* collNetHeads;
   int collNetHeadsNum;
@@ -783,6 +793,7 @@ struct ncclComm {
     int sendRank;
     int recvRank;
   }* p2pSchedule;
+  struct ncclP2pNetRegState* p2pNetRegState; // See ncclP2pNetRegStart()
 
   struct ncclKernelPlanner planner;
   struct ncclRawTaskQueue rawTaskQueue;
@@ -869,6 +880,7 @@ struct ncclComm {
   bool gpuCftCountedSupport;
   bool useNetPXN;
   bool useGdr;
+  bool ringGdr; // All ranks use GDR for the ring. Connecting other algorithms can still clear useGdr on a single rank.
   bool hasMloPart; // if mlopart is used
   bool hasMultiRankNvml; // if multiple ranks are using the NVML device
   ncclGinConnectionType_t globalGinSupport;

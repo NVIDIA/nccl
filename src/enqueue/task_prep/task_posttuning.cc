@@ -183,6 +183,7 @@ static ncclResult_t postTuneP2pRegisterBuffer(struct ncclComm* comm, struct nccl
 
   if (protocol != NCCL_PROTO_SIMPLE) return ncclSuccess;
   if (!task->allowUB || task->bytes == 0 || task->buff == nullptr || peer == comm->rank) return ncclSuccess;
+  if (task->netHandles) return ncclSuccess; // ncclP2pNetRegStart() has done it
 
   NCCLCHECK(postTuneP2pChannelBase(comm, peer, isSendNotRecv, &base));
 
@@ -617,7 +618,6 @@ static ncclResult_t postTuneLegacyEnqueueCollWork(
   if (task->algorithm != NCCL_ALGO_NVLS && task->algorithm != NCCL_ALGO_NVLS_TREE) {
     devWork.isOneRPN = comm->isOneRPN;
   }
-  if (task->regBufType & NCCL_NET_REG_BUFFER) devWork.netRegUsed = 1;
   if (task->regBufType & (NCCL_IPC_REG_BUFFER | NCCL_NVLS_REG_BUFFER)) devWork.regUsed = 1;
 
   if (task->regBufType & NCCL_NVLS_REG_BUFFER) {
@@ -847,10 +847,30 @@ static ncclResult_t postTuneAllGatherVTasks(
   return ncclSuccess;
 }
 
+static ncclResult_t postTuneP2pCreateTasks(
+  struct ncclComm* comm, struct ncclIntruQueue<struct ncclTaskTuningInfo, &ncclTaskTuningInfo::next>* p2pTaskQueue) {
+  struct ncclKernelPlanner* planner = &comm->planner;
+
+  for (struct ncclTaskTuningInfo* tInfo = ncclIntruQueueHead(p2pTaskQueue); tInfo != nullptr; tInfo = tInfo->next) {
+    struct ncclTaskP2p* task = ncclMemoryPoolAlloc<struct ncclTaskP2p>(&comm->memPool_ncclTaskP2p, &comm->memPermanent);
+    tInfo->p2pTask = task;
+
+    NCCLCHECK(fillP2pTaskFromRaw(comm, tInfo, task));
+
+    bool isSendNotRecv = task->func == ncclFuncSend;
+
+    ncclIntruQueueEnqueue(isSendNotRecv ? &planner->peers[task->root].sendQueue : &planner->peers[task->root].recvQueue,
+                          task);
+    planner->nTasksP2p += 1;
+    if (isSendNotRecv) planner->nTasksP2pSend += 1;
+    else planner->nTasksP2pRecv += 1;
+  }
+  return ncclP2pNetRegStart(comm);
+}
+
 static ncclResult_t postTuneP2pTasks(
   struct ncclComm* comm, struct ncclIntruQueue<struct ncclTaskTuningInfo, &ncclTaskTuningInfo::next>* p2pTaskQueue) {
   bool needPreconnect = false;
-  struct ncclKernelPlanner* planner = &comm->planner;
 
   for (struct ncclTaskTuningInfo* tInfo = ncclIntruQueueHead(p2pTaskQueue); tInfo != nullptr; tInfo = tInfo->next) {
     struct ncclRawTaskSendRecv* raw = &tInfo->raw->sendRecv;
@@ -861,22 +881,12 @@ static ncclResult_t postTuneP2pTasks(
 
   if (needPreconnect) {
     NCCLCHECK(ncclTransportP2pSetup(comm, NULL, 1));
+    NCCLCHECK(ncclP2pNetRegStart(comm));
   }
 
   for (struct ncclTaskTuningInfo* tInfo = ncclIntruQueueHead(p2pTaskQueue); tInfo != nullptr; tInfo = tInfo->next) {
-    struct ncclTaskP2p* task = ncclMemoryPoolAlloc<struct ncclTaskP2p>(&comm->memPool_ncclTaskP2p, &comm->memPermanent);
-
-    NCCLCHECK(fillP2pTaskFromRaw(comm, tInfo, task));
-
-    bool isSendNotRecv = task->func == ncclFuncSend;
-
-    NCCLCHECK(postTuneP2pRegisterBuffer(comm, task, isSendNotRecv, tInfo->tuningOut.proto));
-
-    ncclIntruQueueEnqueue(isSendNotRecv ? &planner->peers[task->root].sendQueue : &planner->peers[task->root].recvQueue,
-                          task);
-    planner->nTasksP2p += 1;
-    if (isSendNotRecv) planner->nTasksP2pSend += 1;
-    else planner->nTasksP2pRecv += 1;
+    struct ncclTaskP2p* task = tInfo->p2pTask;
+    NCCLCHECK(postTuneP2pRegisterBuffer(comm, task, task->func == ncclFuncSend, tInfo->tuningOut.proto));
     NCCLCHECK(postTuneSymFreeTuningInfoRaw(comm, tInfo));
   }
   return ncclSuccess;
@@ -967,6 +977,29 @@ static ncclResult_t postTuningSimulation(struct ncclComm* comm, struct ncclClass
   return ncclSuccess;
 }
 
+// Whether the ranks have to agree on collectives, and these can be registered and enqueued without waiting for them
+static bool postTuneCollConnected(struct ncclComm* comm, struct ncclClassifiedTaskQueues* ctq) {
+  if (!comm->netGraphRegister || !ncclCudaGraphValid(comm->planner.capturingGraph) || !comm->isOneRPN) return false;
+  if (comm->checkMode == ncclCheckModeDebugGlobal || !ncclIntruQueueEmpty(&ctq->symTaskQueue) ||
+      !ncclIntruQueueEmpty(&ctq->allgathervTaskQueue) || !ncclIntruQueueEmpty(&ctq->ceTaskQueue)) {
+    return false;
+  }
+  for (struct ncclTaskTuningInfo* t = ncclIntruQueueHead(&ctq->legacyTaskQueue); t != nullptr; t = t->next) {
+    if (comm->runtimeConn && !comm->initAlgoChannels[t->tuningOut.algo]) return false;
+  }
+  return true;
+}
+
+// Create the P2P tasks. For captured calls that have a connection already, register the buffers and start to agree on the
+// NET registration. Call this for all communicators of a group before ncclTaskPostTuning(), which may have to connect.
+ncclResult_t ncclTaskPostTuningConnected(struct ncclComm* comm, struct ncclClassifiedTaskQueues* ctq) {
+  NCCLCHECK(postTuneP2pCreateTasks(comm, &ctq->p2pTaskQueue));
+  if (!postTuneCollConnected(comm, ctq)) return ncclSuccess;
+  NCCLCHECK(postTuneLegacyTasks(comm, &ctq->legacyTaskQueue));
+  ncclIntruQueueConstruct(&ctq->legacyTaskQueue);
+  return ncclCollNetRegStart(comm);
+}
+
 ncclResult_t ncclTaskPostTuning(struct ncclComm* comm, struct ncclClassifiedTaskQueues* ctq, ncclSimInfo_t* simInfo) {
   if (comm == nullptr || ctq == nullptr) return ncclInvalidArgument;
   if (simInfo != nullptr) {
@@ -978,6 +1011,8 @@ ncclResult_t ncclTaskPostTuning(struct ncclComm* comm, struct ncclClassifiedTask
   NCCLCHECK(postTuneSymTasks(comm, &ctq->symTaskQueue));
   NCCLCHECK(postTuneLegacyTasks(comm, &ctq->legacyTaskQueue));
   NCCLCHECK(postTuneAllGatherVTasks(comm, &ctq->allgathervTaskQueue));
+  // P2P may have to connect. Not with CE, it may use the bootstrap ring below.
+  if (ncclIntruQueueEmpty(&ctq->ceTaskQueue)) NCCLCHECK(ncclCollNetRegStart(comm));
   NCCLCHECK(postTuneP2pTasks(comm, &ctq->p2pTaskQueue));
   NCCLCHECK(postTuneRmaTasks(comm, &ctq->rmaTaskQueue));
   NCCLCHECK(postTuneCeTasks(comm, &ctq->ceTaskQueue));

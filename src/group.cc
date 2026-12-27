@@ -81,14 +81,14 @@ ncclResult_t ncclGroupJobLaunch(struct ncclIntruQueue<struct ncclAsyncJob, &nccl
 
   if (!ncclIntruQueueEmpty(asyncJobsMain)) {
     struct ncclAsyncJob* job = ncclIntruQueueHead(asyncJobsMain);
-    if (job->next == nullptr) {
+    if (job->next == nullptr && !job->thread.joinable()) {
       job->isThreadMain = true;
       ncclAsyncJobMain(job);
       job->state = ncclGroupJobJoined;
       return job->result;
     }
     do {
-      STDTHREADCREATE(job->thread, ncclAsyncJobMain, job);
+      if (!job->thread.joinable()) STDTHREADCREATE(job->thread, ncclAsyncJobMain, job); // Or running already
       job = job->next;
     } while (job != nullptr);
 
@@ -220,7 +220,7 @@ ncclResult_t ncclP2PPreconnectFunc(struct ncclAsyncJob* job_) {
   CUDACHECK(cudaSetDevice(comm->cudaDev));
   if (!job_->isThreadMain && ncclOsCpuCount(comm->cpuAffinity)) ncclOsSetAffinity(comm->cpuAffinity);
   NCCLCHECK(ncclTransportP2pSetup(comm, NULL, 1));
-  return ncclSuccess;
+  return ncclP2pNetRegStart(comm);
 }
 
 ncclResult_t ncclCollPreconnect(struct ncclComm* comm, bool* algoNeedConnect) {
@@ -511,9 +511,61 @@ static inline void groupLocalResetJobState() {
   return;
 }
 
+// Run `func` in the background. groupNetRegAgree() waits for it.
+ncclResult_t ncclNetRegJobStart(struct ncclComm* comm, ncclResult_t (*func)(struct ncclAsyncJob*),
+                                struct ncclP2pNetReg* regs, int nRegs) {
+  ncclResult_t ret = ncclSuccess;
+  struct ncclNetRegJob* job;
+  NEW_NOTHROW(job, ncclNetRegJob);
+  job->base.func = func;
+  job->base.state = ncclGroupJobRunning;
+  job->base.abortFlag = comm->abortFlag;
+  job->base.abortFlagDev = comm->abortFlagDev;
+  job->base.comm = comm;
+  job->regs = regs;
+  job->nRegs = nRegs;
+  STDTHREADCREATE_GOTO(job->base.thread, ncclAsyncJobMain, ret, fail, &job->base);
+  ncclIntruQueueEnqueue(&comm->planner.netRegJobs, &job->base);
+  return ncclSuccess;
+fail:
+  delete job;
+  return ret;
+}
+
+static ncclResult_t netRegJobsJoin(struct ncclIntruQueue<struct ncclAsyncJob, &ncclAsyncJob::next>* jobs,
+                                   volatile bool* groupAbortFlag) {
+  ncclResult_t ret = ncclGroupJobLaunch(jobs, groupAbortFlag);
+  while (!ncclIntruQueueEmpty(jobs)) delete (struct ncclNetRegJob*)ncclIntruQueueDequeue(jobs);
+  return ret;
+}
+
+// The group has failed before it has started to make these connections, so let a later call make them.
+// ncclGenkInitStart() does the same for a device communicator that has not been created.
+static void groupUnmarkConnections(struct ncclComm* comm) {
+  for (int p = 0; p < comm->nRanks; p++) {
+    for (int c = 0; c < MAXCHANNELS; c++) {
+      for (int isSend = 0; isSend < 2; isSend++) {
+        if (!((isSend ? comm->connectSend[p] : comm->connectRecv[p]) >> c & 1)) continue;
+        struct ncclChannelPeer* peer = comm->channels[c].peers[p];
+        struct ncclConnector* conn = isSend ? &peer->send[1] : &peer->recv[1];
+        if (conn->transportComm == nullptr) conn->hasSeen = 0;
+      }
+    }
+  }
+  while (!ncclIntruQueueEmpty(&comm->planner.collConnectJobs)) {
+    struct ncclAsyncJob* job = ncclIntruQueueDequeue(&comm->planner.collConnectJobs);
+    if (job->func == ncclCollPreconnectFunc) {
+      bool* algoNeedConnect = ((struct ncclPreconnectJob*)job)->algoNeedConnect;
+      for (int i = 0; i < NCCL_NUM_ALGORITHMS; i++) comm->initAlgoChannels[i] &= !algoNeedConnect[i];
+      free(algoNeedConnect);
+    }
+    job->destructor((void*)job);
+  }
+}
+
 static void groupCleanup(struct ncclComm** groupCommHeadPtr,
                          struct ncclIntruQueue<struct ncclAsyncJob, &ncclAsyncJob::next>* asyncJobsPtr,
-                         ncclResult_t error) {
+                         ncclResult_t error, volatile bool* groupAbortFlag = nullptr) {
   struct ncclComm* comm;
   for (int type = 0; type < ncclGroupTaskTypeNum; ++type) {
     comm = groupCommHeadPtr[type];
@@ -521,12 +573,18 @@ static void groupCleanup(struct ncclComm** groupCommHeadPtr,
     groupCommHeadPtr[type] = nullptr;
     while (comm != nullptr) {
       struct ncclComm* next = comm->groupNext[type];
+      if (type == ncclGroupTaskTypeCollective || type == ncclGroupTaskTypeRawTask) {
+        // The communicator stays usable after an invalid argument, so let the background jobs finish
+        bool usable = error == ncclInvalidArgument || error == ncclInvalidUsage, abort = true;
+        (void)netRegJobsJoin(&comm->planner.netRegJobs, usable ? groupAbortFlag : &abort);
+      }
       (void)ncclGroupCommLeave(comm, type); // overwrites comm->groupNext
       // We don't know if preconnect succeeded or happened at all, so clear
       // the flags that let `taskAppend()` skip over checking if preconnect
       // is needed.
       if (type == ncclGroupTaskTypeCollective || type == ncclGroupTaskTypeRawTask) {
         comm->preconnectNext = reinterpret_cast<struct ncclComm*>(0x1);
+        groupUnmarkConnections(comm);
         for (int i = 0; i < comm->nRanks; i++) {
           comm->connectSend[i] = 0UL;
           comm->connectRecv[i] = 0UL;
@@ -544,6 +602,13 @@ static void groupCleanup(struct ncclComm** groupCommHeadPtr,
             }
             ncclMemoryPoolFree(&comm->memPool_ncclKernelPlan, plan);
           }
+        }
+
+        // Collectives and registrations that no plan has taken over
+        ncclReclaimCollTasks(comm, &comm->planner.collTaskQueue);
+        while (!ncclIntruQueueEmpty(&comm->planner.collCleanupQueue)) {
+          struct ncclCommCallback* cb = ncclIntruQueueDequeue(&comm->planner.collCleanupQueue);
+          (void)cb->fn(comm, cb);
         }
 
         { // Reset comm->planner to empty.
@@ -705,7 +770,13 @@ static void ncclGroupSymmetricJobFree(void* _job) {
 static ncclResult_t ncclPrepareTasksAndCollPreconnect(
   struct ncclComm* comm, ncclSimInfo_t* simInfo,
   struct ncclIntruQueue<struct ncclAsyncJob, &ncclAsyncJob::next>* asyncCollJobs) {
-  if (ncclParamSingleProcMemRegEnable()) {
+  if (comm->planner.collPrepared) { // By groupNetRegStart(), these jobs still have to connect
+    CUDACHECK(cudaSetDevice(comm->cudaDev)); // A single job runs on this thread
+    ncclIntruQueueTransfer(asyncCollJobs, &comm->planner.collConnectJobs);
+    return ncclSuccess;
+  }
+  // With one rank per node this is the only rank in the process, so it can be prepared right here
+  if (ncclParamSingleProcMemRegEnable() && !comm->isOneRPN) {
     struct ncclPrepareTasksAndCollPreconnectJob* job;
     NEW_NOTHROW(job, ncclPrepareTasksAndCollPreconnectJob);
     job->base.func = ncclPrepareTasksAndCollPreconnectFunc;
@@ -758,6 +829,58 @@ static ncclResult_t ncclPrepareTasksAndCollPreconnect(
   return ncclSuccess;
 }
 
+// Registering a buffer with the NIC can fail on some ranks only. Then no rank may use the registration for that captured
+// call, because it changes the messages and the number of channels. So the ranks tell each other whether it succeeded,
+// and the group waits for the answers in this last step before the launch.
+// The ranks may group the same calls differently. So a group answers for all calls that have a connection before it waits
+// for a new one. Otherwise two ranks could wait for each other, one for the connection, the other for the answer.
+static ncclResult_t groupNetRegAgree(struct ncclComm* head, int type, volatile bool* groupAbortFlag) {
+  struct ncclIntruQueue<struct ncclAsyncJob, &ncclAsyncJob::next> jobs;
+  ncclIntruQueueConstruct(&jobs);
+  for (struct ncclComm* comm = head; comm != nullptr; comm = comm->groupNext[type]) {
+    NCCLCHECK(ncclP2pNetRegStart(comm));
+    NCCLCHECK(ncclCollNetRegStart(comm));
+    if (comm->planner.nP2pNetRegs == 0) continue;
+    NCCLCHECK(ncclNetRegJobStart(comm, ncclP2pNetRegRecv, comm->planner.p2pNetRegs, comm->planner.nP2pNetRegs));
+  }
+  for (struct ncclComm* comm = head; comm != nullptr; comm = comm->groupNext[type]) {
+    ncclIntruQueueTransfer(&jobs, &comm->planner.netRegJobs);
+  }
+  return netRegJobsJoin(&jobs, groupAbortFlag);
+}
+
+static ncclResult_t groupRegisterColl(struct ncclComm* comm) {
+  CUDACHECK(cudaSetDevice(comm->cudaDev));
+  NCCLCHECK(ncclTasksRegAndEnqueue(comm));
+  return ncclCollNetRegStart(comm);
+}
+
+// The first step of a group, see groupNetRegAgree(). A collective has to be prepared to know whether it is registered. That
+// does not wait for other ranks if there is one rank per node, and with more the ranks do not have to agree on it.
+static ncclResult_t groupNetRegStart(struct ncclGroupJob* gjob) {
+  struct ncclComm* head = gjob->groupCommHead[ncclGroupTaskTypeCollective];
+  // Prepare all communicators before answering, because an argument can turn out to be invalid
+  for (struct ncclComm* comm = head; comm != nullptr; comm = comm->groupNext[ncclGroupTaskTypeCollective]) {
+    struct ncclKernelPlanner* planner = &comm->planner;
+    if (planner->nTasksColl == 0 && planner->nTasksBcast == 0) continue;
+    if (!comm->isOneRPN || !comm->netGraphRegister || !ncclCudaGraphValid(planner->capturingGraph)) continue;
+    // The global check uses bootstrapAllGather() as well, and preparing can need a window that this group registers
+    if (comm->checkMode == ncclCheckModeDebugGlobal) continue;
+    if (comm->groupNext[ncclGroupTaskTypeSymRegister] != reinterpret_cast<struct ncclComm*>(NCCL_COMM_GROUP_INVALID)) {
+      continue;
+    }
+    NCCLCHECK(ncclPrepareTasksAndCollPreconnect(comm, nullptr, &planner->collConnectJobs));
+    planner->collPrepared = true;
+  }
+  for (struct ncclComm* comm = head; comm != nullptr; comm = comm->groupNext[ncclGroupTaskTypeCollective]) {
+    if (comm->planner.collPrepared && ncclIntruQueueEmpty(&comm->planner.collConnectJobs)) {
+      NCCLCHECK(groupRegisterColl(comm));
+    }
+    NCCLCHECK(ncclP2pNetRegStart(comm));
+  }
+  return ncclSuccess;
+}
+
 static ncclResult_t groupLaunchLegacy(struct ncclAsyncJob* job_, ncclSimInfo_t* simInfo = NULL) {
   ncclResult_t ret = ncclSuccess;
   struct ncclGroupJob* gjob = (struct ncclGroupJob*)job_;
@@ -765,6 +888,8 @@ static ncclResult_t groupLaunchLegacy(struct ncclAsyncJob* job_, ncclSimInfo_t* 
   struct ncclComm* groupCommPreconnectHeadMain = gjob->groupCommPreconnectHead;
   struct ncclIntruQueue<struct ncclAsyncJob, &ncclAsyncJob::next>* asyncJobsMain = &gjob->asyncJobs;
   bool* groupAbortFlag = &gjob->abortFlag;
+
+  if (!simInfo) NCCLCHECKGOTO(groupNetRegStart(gjob), ret, fail);
 
   if (!simInfo && groupCommPreconnectHeadMain != nullptr) {
     struct ncclComm* comm = groupCommPreconnectHeadMain;
@@ -833,6 +958,7 @@ static ncclResult_t groupLaunchLegacy(struct ncclAsyncJob* job_, ncclSimInfo_t* 
       // race condition for split shared comms which can connect the same connections
       // at the same time.
       comm = cliqueHead;
+      bool registerColl = !ncclIntruQueueEmpty(&comm->planner.collConnectJobs);
       do {
         NCCLCHECKGOTO(ncclPrepareTasksAndCollPreconnect(comm, simInfo, &asyncCollJobs), ret, fail);
         comm = comm->groupNext[ncclGroupTaskTypeCollective];
@@ -843,6 +969,7 @@ static ncclResult_t groupLaunchLegacy(struct ncclAsyncJob* job_, ncclSimInfo_t* 
         struct ncclAsyncJob* job = ncclIntruQueueDequeue(&asyncCollJobs);
         if (job->destructor) job->destructor((void*)job);
       }
+      if (registerColl) NCCLCHECKGOTO(groupRegisterColl(cliqueHead), ret, fail);
       cliqueHead = comm;
     } while (cliqueHead != nullptr);
 
@@ -850,7 +977,7 @@ static ncclResult_t groupLaunchLegacy(struct ncclAsyncJob* job_, ncclSimInfo_t* 
     comm = groupCommHeadMain[ncclGroupTaskTypeCollective];
     do {
       CUDACHECKGOTO(cudaSetDevice(comm->cudaDev), ret, fail);
-      NCCLCHECKGOTO(ncclTasksRegAndEnqueue(comm), ret, fail);
+      if (!comm->planner.collPrepared) NCCLCHECKGOTO(ncclTasksRegAndEnqueue(comm), ret, fail);
       comm = comm->groupNext[ncclGroupTaskTypeCollective];
     } while (comm);
 
@@ -883,6 +1010,9 @@ static ncclResult_t groupLaunchLegacy(struct ncclAsyncJob* job_, ncclSimInfo_t* 
   }
 
   if ((!simInfo) && (groupCommHeadMain[ncclGroupTaskTypeCollective] != nullptr)) {
+    NCCLCHECKGOTO(groupNetRegAgree(groupCommHeadMain[ncclGroupTaskTypeCollective], ncclGroupTaskTypeCollective,
+                                   groupAbortFlag),
+                  ret, fail);
     NCCLCHECKGOTO(doLaunches(groupCommHeadMain[ncclGroupTaskTypeCollective], ncclGroupTaskTypeCollective), ret, fail);
   }
 
@@ -918,7 +1048,7 @@ static ncclResult_t groupLaunchLegacy(struct ncclAsyncJob* job_, ncclSimInfo_t* 
 exit:
   return ret;
 fail:
-  groupCleanup(gjob->groupCommHead, &gjob->asyncJobs, ret);
+  groupCleanup(gjob->groupCommHead, &gjob->asyncJobs, ret, groupAbortFlag);
   goto exit;
 }
 
@@ -977,6 +1107,17 @@ static ncclResult_t groupLaunchEnqueueRearch(struct ncclAsyncJob* job_, ncclSimI
     }
     cliqueHead = comm;
   }
+  // Answer for all calls that have a connection before the group waits for a new one, see groupNetRegAgree()
+  for (comm = groupCommHeadMain[ncclGroupTaskTypeRawTask]; comm != nullptr;
+       comm = comm->groupNext[ncclGroupTaskTypeRawTask]) {
+    CUDACHECKGOTO(cudaSetDevice(comm->cudaDev), ret, fail);
+    NCCLCHECKGOTO(ncclTaskTuning(comm), ret, fail);
+  }
+  for (comm = simInfo ? nullptr : groupCommHeadMain[ncclGroupTaskTypeRawTask]; comm != nullptr;
+       comm = comm->groupNext[ncclGroupTaskTypeRawTask]) {
+    CUDACHECKGOTO(cudaSetDevice(comm->cudaDev), ret, fail);
+    NCCLCHECKGOTO(ncclTaskPostTuningConnected(comm, &comm->classifiedTaskQueues), ret, fail);
+  }
   // prepare tasks clique by clique
   cliqueHead = groupCommHeadMain[ncclGroupTaskTypeRawTask];
   while (cliqueHead) {
@@ -1005,6 +1146,9 @@ static ncclResult_t groupLaunchEnqueueRearch(struct ncclAsyncJob* job_, ncclSimI
   // is not yet implemented and falls back to the legacy launcher: a single phased
   // doLaunches over the clique, run here on the user's thread.
   if (!simInfo && groupCommHeadMain[ncclGroupTaskTypeRawTask] != nullptr) {
+    NCCLCHECKGOTO(groupNetRegAgree(groupCommHeadMain[ncclGroupTaskTypeRawTask], ncclGroupTaskTypeRawTask,
+                                   groupAbortFlag),
+                  ret, fail);
     NCCLCHECKGOTO(doLaunches(groupCommHeadMain[ncclGroupTaskTypeRawTask], ncclGroupTaskTypeRawTask), ret, fail);
   }
 
@@ -1037,7 +1181,7 @@ static ncclResult_t groupLaunchEnqueueRearch(struct ncclAsyncJob* job_, ncclSimI
 exit:
   return ret;
 fail:
-  groupCleanup(gjob->groupCommHead, &gjob->asyncJobs, ret);
+  groupCleanup(gjob->groupCommHead, &gjob->asyncJobs, ret, groupAbortFlag);
   goto exit;
 }
 

@@ -332,6 +332,7 @@ static ncclResult_t commFree(ncclComm_t comm) {
 
   free(comm->connectSend);
   free(comm->connectRecv);
+  ncclP2pNetRegFree(comm);
 
   free(comm->peerInfo);
   if (comm->topo) ncclTopoFree(comm->topo);
@@ -1260,6 +1261,8 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
     float localNetBw;
     int localCollNetCount;
     int isAllNvlink;
+    bool graphRegister;
+    bool pxnDisable;
   };
 
   int nChannelsOrig;
@@ -1277,6 +1280,8 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
   bool globalRmaPluginSupport = true;
   bool isOneLsaTeams = false;
   bool cuMemHostEnabled = true;
+  bool allGraphRegister = true;
+  bool allPxnDisable = true;
 
   int localNetDeviceCount = 0;
   int localNetCountByBw = 0;
@@ -1591,6 +1596,11 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
 
   NCCLCHECK(ncclTopoPathAllNVLink(comm->topo, &comm->isAllNvlink));
   allGather3Data[rank].isAllNvlink = comm->isAllNvlink;
+  // Communicators that share resources connect for each other, so they do not know when a call has got its connection,
+  // see groupNetRegAgree()
+  allGather3Data[rank].graphRegister =
+    ncclParamGraphRegister() && comm->sharedRes->owner == comm && !comm->config.splitShare && !comm->config.shrinkShare;
+  allGather3Data[rank].pxnDisable = ncclPxnDisable(comm);
 
   comm->nChannels = std::min(treeGraph->nChannels, ringGraph->nChannels);
   NCCLCHECKGOTO(ncclTopoPreset(comm, graphs, &allGather3Data[rank].topoRanks), ret, fail);
@@ -1767,6 +1777,8 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
     comm->p2pMaxPeers = std::max(comm->p2pMaxPeers, allGather3Data[i].p2pMaxPeers);
     comm->minNetBw = std::min(comm->minNetBw, allGather3Data[i].minNetBw);
     comm->maxDevsPerNic = std::max(comm->maxDevsPerNic, allGather3Data[i].maxDevsPerNic);
+    allGraphRegister &= allGather3Data[i].graphRegister;
+    allPxnDisable &= allGather3Data[i].pxnDisable;
   }
   if (graphs[NCCL_ALGO_COLLNET_CHAIN]->nChannels == 0) comm->config.collnetEnable = 0;
   if (graphs[NCCL_ALGO_NVLS]->nChannels == 0) comm->nvlsSupport = comm->nvlsChannels = 0;
@@ -1794,6 +1806,8 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
     }
   }
   comm->isOneRPN = (comm->maxLocalRanks == 1);
+  // PXN does not use NET registration, see addP2pToPlan().
+  comm->netGraphRegister = allGraphRegister && (allPxnDisable || !comm->isAllNvlink || comm->isOneRPN);
 
   NCCLCHECKGOTO(ncclCalloc(&rings, nranks * MAXCHANNELS), ret, fail);
   NCCLCHECKGOTO(ncclTopoPostset(comm, nodesFirstRank, nodesTreePatterns, allTopoRanks, rings, graphs, parent), ret,

@@ -1671,6 +1671,8 @@ Effective only when:
 User buffer registration may reduce the number of data copies between user buffers and the internal buffers of NCCL.
 The user buffers will be automatically de-registered when the CUDA Graphs are destroyed.
 
+For captured send and receive operations, and for captured collectives that use the ring algorithm with one rank per node, NCCL registers the buffers with the NIC only if this is enabled on all ranks, and only for communicators that do not share resources (see :c:member:`splitShare <ncclConfig_t.splitShare>` and :c:member:`shrinkShare <ncclConfig_t.shrinkShare>`).
+
 Value accepted
 ^^^^^^^^^^^^^^
 0 or 1. Default value is 1 (enabled).

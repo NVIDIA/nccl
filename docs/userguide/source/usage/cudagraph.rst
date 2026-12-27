@@ -17,7 +17,7 @@ Using multiple GPUs per process with CUDA graph capture may result in deadlocks.
 
 Whether an operation launch is graph-captured is considered a collective property of that operation and therefore must be uniform over all ranks participating in the launch (for collectives this is all ranks in the communicator, for peer-to-peer this is both the sender and receiver). The launch of a graph (via ``cudaGraphLaunch``, etc.) containing a captured NCCL operation is considered collective for the same set of ranks that were present in the capture, and each of those ranks must be using the graph derived from that collective capture.
 
-Capturing an operation may block until the other participating ranks capture it as well, so all ranks must capture their operations in the same order, also across different graphs.
+Capturing an operation may block until the other participating ranks capture it as well, so all ranks must capture their operations in the same order, also across different graphs. They should also group them (:c:func:`ncclGroupStart`/:c:func:`ncclGroupEnd`) in the same way.
 
 The following sample code shows how to capture computational kernels and NCCL operations in a CUDA Graph: ::
 

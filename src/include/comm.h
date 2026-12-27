@@ -533,6 +533,8 @@ struct ncclKernelPlanner {
   struct ncclIntruQueue<struct ncclWorkList, &ncclWorkList::next> tmpCollWorkQueue;
   struct ncclIntruQueue<struct ncclCommCallback, &ncclCommCallback::next> collCleanupQueue;
   // State of the agreement on NET registration, see groupNetRegAgree()
+  bool collPrepared; // By groupNetRegStart(). These jobs still have to connect.
+  struct ncclIntruQueue<struct ncclAsyncJob, &ncclAsyncJob::next> collConnectJobs;
   struct ncclIntruQueue<struct ncclAsyncJob, &ncclAsyncJob::next> netRegJobs;
   struct ncclP2pNetReg* p2pNetRegs;
   int nP2pNetRegs;

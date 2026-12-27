@@ -8,7 +8,7 @@
 #include "comm.h"
 #include "enqueue.h"
 
-ncclResult_t ncclTaskPrepare(struct ncclComm* comm, ncclSimInfo_t* simInfo) {
+ncclResult_t ncclTaskTuning(struct ncclComm* comm) {
   struct ncclTaskTuningInfo* tInfo;
   struct ncclTaskTuningInfoQueue taskTuningInfoQueue;
 
@@ -24,6 +24,10 @@ ncclResult_t ncclTaskPrepare(struct ncclComm* comm, ncclSimInfo_t* simInfo) {
 
   NCCLCHECK(ncclTaskClassification(comm, &taskTuningInfoQueue, &comm->classifiedTaskQueues));
 
+  return ncclSuccess;
+}
+
+ncclResult_t ncclTaskPrepare(struct ncclComm* comm, ncclSimInfo_t* simInfo) {
   NCCLCHECK(ncclTaskPostTuning(comm, &comm->classifiedTaskQueues, simInfo));
 
   return ncclSuccess;

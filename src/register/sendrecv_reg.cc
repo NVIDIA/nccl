@@ -106,7 +106,7 @@ static ncclResult_t registerP2pNetTask(struct ncclComm* comm, struct ncclTaskP2p
     int channelId = ncclP2pChannelForPart(comm->p2pnChannels, channelBase, part);
     struct ncclChannelPeer* peer = comm->channels[channelId].peers[task->root];
     conns[part] = isSend ? &peer->send[connIndex] : &peer->recv[connIndex];
-    if (conns[part]->transportComm != transportComm) return ncclSuccess;
+    if (!conns[part]->connected || conns[part]->transportComm != transportComm) return ncclSuccess;
     if (!(conns[part]->conn.flags & NCCL_DIRECT_NIC)) {
       task->allowUB = false; // Or addP2pToPlan() would register the other channels without asking the peer
       return ncclSuccess;

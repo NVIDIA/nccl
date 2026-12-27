@@ -253,6 +253,8 @@ ncclResult_t ncclGenkInitStart(struct ncclComm* comm, bool* needGenkDevComm) {
   if (!symk->genkInitStarted) {
     NCCLCHECK(ncclGenkInitDevComm(comm, /*enableGin=*/comm->nNodes > 1, needGenkDevComm));
     symk->genkInitStarted = true;
+  } else if (!symk->genkInitialized && needGenkDevComm) {
+    *needGenkDevComm = true; // The group that has started this may have failed before creating the devComm
   }
   return ncclSuccess;
 }

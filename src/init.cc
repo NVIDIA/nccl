@@ -1596,7 +1596,10 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
 
   NCCLCHECK(ncclTopoPathAllNVLink(comm->topo, &comm->isAllNvlink));
   allGather3Data[rank].isAllNvlink = comm->isAllNvlink;
-  allGather3Data[rank].graphRegister = ncclParamGraphRegister();
+  // Communicators that share resources connect for each other, so they do not know when a call has got its connection,
+  // see groupNetRegAgree()
+  allGather3Data[rank].graphRegister =
+    ncclParamGraphRegister() && comm->sharedRes->owner == comm && !comm->config.splitShare && !comm->config.shrinkShare;
   allGather3Data[rank].pxnDisable = ncclPxnDisable(comm);
 
   comm->nChannels = std::min(treeGraph->nChannels, ringGraph->nChannels);

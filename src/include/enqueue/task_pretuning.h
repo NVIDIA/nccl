@@ -14,6 +14,7 @@
 struct ncclTaskTuningInfo {
   struct ncclTaskTuningInfo* next;
   struct ncclRawTask* raw;
+  struct ncclTaskP2p* p2pTask;
   ncclTuningInput_t tuningIn;
   ncclTuningResult_t tuningOut;
 };

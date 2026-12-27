@@ -1654,6 +1654,7 @@ static ncclResult_t recvProxyProgress(struct ncclProxyState* proxyState, struct 
           int needFlush = 0;
           int totalSize = 0;
           for (int i = 0; i < NCCL_PROXY_MAX_SUBS; i++) totalSize += sizes[i];
+          int recvIndex = 0; // sizes[] has no entry for subs without a receive in this step
           for (int i = 0; i < subGroup->groupSize; i++) {
             struct ncclProxySubArgs* sub = subGroup + i;
             int receivedStepId = sub->received;
@@ -1663,6 +1664,16 @@ static ncclResult_t recvProxyProgress(struct ncclProxyState* proxyState, struct 
             if (step < sub->nsteps) {
               struct recvNetResources* resources = (struct recvNetResources*)(sub->connection->transportResources);
               if (resources->useGdr) needFlush |= resources->needFlush;
+              // Shared means p2p. If the sender's buffer is not registered, the first of its chunks completes this
+              // receive and the rest of our buffer would never be written. Size 0 means that it was not reported.
+              int size = sizes[recvIndex++];
+              ssize_t left = sub->nbytes - step * NCCL_MAX_NET_SIZE;
+              if (sub->reg && resources->shared && size > 0 && size < std::min((ssize_t)NCCL_MAX_NET_SIZE, left)) {
+                WARN("NET received %d of %zd bytes into a registered buffer. "
+                     "Rank %d has not registered its buffer or sends less data",
+                     size, left, sub->peer);
+                return ncclInvalidUsage;
+              }
             }
           }
           subGroup->requests[step % NCCL_STEPS] = NULL;

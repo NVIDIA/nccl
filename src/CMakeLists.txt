@@ -31,11 +31,16 @@ if(NVTX)
 endif()
 
 # Configure pkg-config file
-configure_file(
-    ${CMAKE_CURRENT_SOURCE_DIR}/nccl.pc.in
-    ${CMAKE_BINARY_DIR}/lib/pkgconfig/nccl.pc
-    @ONLY
-)
+# configure_file() does not expand the ${nccl:...} placeholders that src/Makefile replaces with sed.
+file(READ ${CMAKE_CURRENT_SOURCE_DIR}/nccl.pc.in NCCL_PC_CONTENT)
+string(REPLACE "\${nccl:Prefix}" "${CMAKE_INSTALL_PREFIX}" NCCL_PC_CONTENT "${NCCL_PC_CONTENT}")
+string(REPLACE "\${exec_prefix}/lib" "${CMAKE_INSTALL_FULL_LIBDIR}" NCCL_PC_CONTENT "${NCCL_PC_CONTENT}")
+string(REPLACE "\${prefix}/include" "${CMAKE_INSTALL_FULL_INCLUDEDIR}" NCCL_PC_CONTENT "${NCCL_PC_CONTENT}")
+string(REPLACE "\${nccl:Major}" "${NCCL_MAJOR}" NCCL_PC_CONTENT "${NCCL_PC_CONTENT}")
+string(REPLACE "\${nccl:Minor}" "${NCCL_MINOR}" NCCL_PC_CONTENT "${NCCL_PC_CONTENT}")
+string(REPLACE "\${nccl:Patch}" "${NCCL_PATCH}" NCCL_PC_CONTENT "${NCCL_PC_CONTENT}")
+file(WRITE ${CMAKE_BINARY_DIR}/lib/pkgconfig/nccl.pc "${NCCL_PC_CONTENT}")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/nccl.pc.in)
 
 # Add files from subdirectories
 add_subdirectory(config)

@@ -89,7 +89,7 @@ DEFINE_NCCL_PARAM(ncclParamDebugSubsys, uint64_t, NCCL_DEBUG_SUBSYS,
                     makeOption("DESTROY", NCCL_DESTROY, "Communicator destroy, abort, revoke, and plugin unload/close operations"),
                     makeOption("DIAG", NCCL_DIAG, "Detailed information from active and RAS diagnostics"),
                     makeOption("ALL", NCCL_ALL, "All categories")
-                  ))), "Filter debug output by (comma-separated)");
+                  ), ',', true)), "Filter debug output by (comma-separated)");
 
 DEFINE_NCCL_PARAM(ncclParamWarnEnableDebugInfo, bool, NCCL_WARN_ENABLE_DEBUG_INFO, false,
                   NCCL_PARAM_FLAG_NO_ENVPLUGIN_INIT, NCCL_PARAM_DEFAULT,
@@ -108,7 +108,7 @@ DEFINE_NCCL_PARAM(ncclParamDebugTimestampLevel, uint32_t, NCCL_DEBUG_TIMESTAMP_L
                     makeOption("ALL", (1u << NCCL_LOG_VERSION | 1u << NCCL_LOG_WARN | 1u << NCCL_LOG_ATTN |
                                       1u << NCCL_LOG_INFO | 1u << NCCL_LOG_ABORT | 1u << NCCL_LOG_TRACE),
                                "All messages")
-                  )), "Set the log levels that include timestamps.");
+                  ), ',', true), "Set the log levels that include timestamps.");
 // clang-format on
 
 DEFINE_NCCL_PARAM(ncclParamDebugTsFormat, const char*, NCCL_DEBUG_TIMESTAMP_FORMAT, "[%F %T] ",

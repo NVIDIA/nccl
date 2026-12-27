@@ -59,6 +59,8 @@ ncclResult_t ncclInitKernelsForDevice(int cudaArch, int maxSharedMem, size_t* ma
 
   if (maxStackSize) *maxStackSize = 0;
   int carveout = ncclParamL1SharedMemoryCarveout();
+  const char* carveoutEnv = ncclGetEnv("NCCL_L1_SHARED_MEMORY_CARVEOUT");
+  bool carveoutUnset = (carveoutEnv == nullptr || strlen(carveoutEnv) == 0);
   int maxDynamicSmem = 1 << 30;
   int driverVersion;
   NCCLCHECK(ncclCudaDriverVersion(&driverVersion));
@@ -87,6 +89,13 @@ ncclResult_t ncclInitKernelsForDevice(int cudaArch, int maxSharedMem, size_t* ma
     int* krequires = krequiresList[set];
     int* kmaxDynamicSmem = kmaxDynamicSmemList[set];
     const char* kernelSetName = kernelSetNames[set];
+    int setCarveout = carveout;
+    if (carveoutUnset && set != kernelSetDev && cudaArch == 860) {
+      // Non-TMA symmetric/general kernels launch with 0 B dynamic smem. On sm_86,
+      // leaving their L1/shared-memory carveout unset locks out the idle partner
+      // SM in the same TPC for concurrent high-smem compute kernels.
+      setCarveout = cudaSharedmemCarveoutMaxShared;
+    }
     for (int k = 0; k < kcount; k++) {
       if (kptrs[k] != nullptr && driverVersion < krequires[k]) {
         INFO(NCCL_INIT, "Skipping %skernel %d which requires driver %d", kernelSetName, k, krequires[k]);
@@ -114,8 +123,8 @@ ncclResult_t ncclInitKernelsForDevice(int cudaArch, int maxSharedMem, size_t* ma
         if (maxStackSize) {
           if (attr.localSizeBytes > *maxStackSize) *maxStackSize = attr.localSizeBytes;
         }
-        if (carveout) {
-          CUDACHECKGOTO(cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, carveout), result,
+        if (setCarveout) {
+          CUDACHECKGOTO(cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, setCarveout), result,
                         ignore1);
         ignore1:;
         }

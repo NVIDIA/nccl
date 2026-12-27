@@ -302,6 +302,7 @@ struct ncclTaskP2p {
   int root;
   size_t bytes;
   bool allowUB;
+  void** netHandles; // From ncclP2pNetRegStart(), one per channel. Used only if allowUB is still set.
   int maxCTAs;
   int collOpCount; // Zero for explicit P2P; otherwise identifies the originating collective.
   cudaEvent_t launchCompletionEvent;
@@ -530,6 +531,10 @@ struct ncclKernelPlanner {
   struct ncclIntruQueue<struct ncclWorkList, &ncclWorkList::next> collWorkQueue;
   struct ncclIntruQueue<struct ncclWorkList, &ncclWorkList::next> tmpCollWorkQueue;
   struct ncclIntruQueue<struct ncclCommCallback, &ncclCommCallback::next> collCleanupQueue;
+  // State of the agreement on NET registration, see groupNetRegAgree()
+  struct ncclIntruQueue<struct ncclAsyncJob, &ncclAsyncJob::next> netRegJobs;
+  struct ncclP2pNetReg* p2pNetRegs;
+  int nP2pNetRegs;
 
   //////////////////////////////////////////////////////////////////////////////
   // State for building current (Work-In-Progress) plan:
@@ -749,6 +754,7 @@ struct ncclComm {
   int proxyRefCountOld; /* store proxy post-atomic-sub refcount */
   // Whether this communicator uses collNet
   bool isOneRPN;
+  bool netGraphRegister; // All ranks register the buffers of captured calls with the NIC
   uint8_t collNetSupportMatrix[4 /*sum,prod,max,min*/][ncclNumTypes];
   int* collNetHeads;
   int collNetHeadsNum;
@@ -783,6 +789,7 @@ struct ncclComm {
     int sendRank;
     int recvRank;
   }* p2pSchedule;
+  struct ncclP2pNetRegState* p2pNetRegState; // See ncclP2pNetRegStart()
 
   struct ncclKernelPlanner planner;
   struct ncclRawTaskQueue rawTaskQueue;

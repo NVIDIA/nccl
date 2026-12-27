@@ -1068,7 +1068,10 @@ static ncclResult_t addP2pToPlan(struct ncclComm* comm, struct ncclKernelPlan* p
             int peerRank = dir ? sendRank : recvRank;
             struct ncclConnector* conn =
               dir ? &channelPeers[peerRank]->send[connIndex] : &channelPeers[peerRank]->recv[connIndex];
-            if (conn->conn.flags & NCCL_DIRECT_NIC) {
+            if (p2pTasks[dir]->netHandles) {
+              handles[dir][part] = p2pTasks[dir]->netHandles[part];
+              regFlag = 1;
+            } else if (conn->conn.flags & NCCL_DIRECT_NIC) {
               ncclRegisterP2pNetBuffer(comm, addrs[dir], bytes[dir], conn, &regFlag, &handles[dir][part],
                                        &plan->cleanupQueue);
             }
@@ -1272,6 +1275,10 @@ static ncclResult_t scheduleP2pTasksToPlan(struct ncclComm* comm, int* p2pEpoch,
   // Try to use all channels, but one channel per operation.
   int minChannelsPerPeer = comm->p2pnChannelsPerPeer;
   while (minChannelsPerPeer * nRanks > comm->p2pnChannels && minChannelsPerPeer > 1) minChannelsPerPeer /= 2;
+
+  // The cleanup callbacks that the collectives have left. It does not matter which plan has which of them, because the
+  // plans of a group are released together.
+  ncclIntruQueueTransfer(&plan->cleanupQueue, &comm->planner.collCleanupQueue);
 
   int planMaxCTAs = MAXCHANNELS;
   while (comm->planner.nTasksP2p != 0) {
@@ -1630,6 +1637,17 @@ static void CUDART_CB hostStreamPlanCallback(void* plan_) {
   return;
 }
 
+void ncclReclaimCollTasks(struct ncclComm* comm,
+                          struct ncclIntruQueue<struct ncclTaskColl, &ncclTaskColl::next>* tasks) {
+  while (!ncclIntruQueueEmpty(tasks)) {
+    struct ncclTaskColl* ct = ncclIntruQueueDequeue(tasks);
+    free(ct->sendNetHandles);
+    free(ct->recvNetHandles);
+    free(ct->srecvNetHandles);
+    ncclMemoryPoolFree(&comm->memPool_ncclTaskColl, ct);
+  }
+}
+
 static ncclResult_t reclaimPlan(struct ncclComm* comm, struct ncclCommCallback* me) {
   struct ncclKernelPlan* plan = (struct ncclKernelPlan*)me; // cast from first member `reclaim`
   if (plan->persistent) {
@@ -1646,15 +1664,7 @@ static ncclResult_t reclaimPlan(struct ncclComm* comm, struct ncclCommCallback* 
     free(plan->kernelSymArgs);
   }
   // Free coll tasks
-  struct ncclTaskColl* ct = ncclIntruQueueHead(&plan->collTaskQueue);
-  while (ct != nullptr) {
-    struct ncclTaskColl* ct1 = ct->next;
-    free(ct->sendNetHandles);
-    free(ct->recvNetHandles);
-    free(ct->srecvNetHandles);
-    ncclMemoryPoolFree(&comm->memPool_ncclTaskColl, ct);
-    ct = ct1;
-  }
+  ncclReclaimCollTasks(comm, &plan->collTaskQueue);
   // Free p2p tasks
   struct ncclTaskP2p* pt = ncclIntruQueueHead(&plan->p2pTaskQueue);
   while (pt != nullptr) {

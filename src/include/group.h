@@ -116,6 +116,16 @@ inline void ncclGroupCommJoin(struct ncclComm* comm, int type) {
   ncclGroupBlocking = comm->config.blocking;
 }
 
+// A job of the agreement on NET registration, see groupNetRegAgree()
+struct ncclNetRegJob {
+  struct ncclAsyncJob base;
+  struct ncclP2pNetReg* regs; // Only for sends and receives
+  int nRegs;
+};
+
+ncclResult_t ncclNetRegJobStart(struct ncclComm* comm, ncclResult_t (*func)(struct ncclAsyncJob*),
+                                struct ncclP2pNetReg* regs = nullptr, int nRegs = 0);
+
 // Add comm to this thread's group needing preconnect
 inline void ncclGroupCommPreconnect(struct ncclComm* comm) {
   if (comm->preconnectNext == reinterpret_cast<struct ncclComm*>(0x1)) {

@@ -50,6 +50,8 @@ ncclResult_t ncclValidateCollConfigLaunchCompletionEvents(struct ncclComm* comm)
 ncclResult_t ncclPrepareTasks(struct ncclComm* comm, bool* algoNeedConnect, bool* needConnect, bool* needGenkDevComm,
                               ncclSimInfo_t* simInfo);
 ncclResult_t ncclTasksRegAndEnqueue(struct ncclComm* comm);
+void ncclReclaimCollTasks(struct ncclComm* comm,
+                          struct ncclIntruQueue<struct ncclTaskColl, &ncclTaskColl::next>* tasks);
 
 static inline size_t ncclFuncSendCount(ncclFunc_t func, int nRanks, size_t count) {
   if (func == ncclFuncReduceScatter || func == ncclFuncAlltoAll) return nRanks * count;

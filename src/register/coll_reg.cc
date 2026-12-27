@@ -5,9 +5,12 @@
  * See LICENSE.txt for more license information
  *************************************************************************/
 
+#include "bootstrap.h"
+#include "group.h"
 #include "register.h"
 #include "transport.h"
 #include "enqueue.h"
+#include <vector>
 #include "register_inline.h"
 #include "graph/topo.h"
 
@@ -417,7 +420,7 @@ ncclResult_t ncclRegisterCollBuffers(
           !(info->func == ncclFuncAllReduce &&
             (info->opDev.op == ncclDevPreMulSum || info->opDev.op == ncclDevSumPostDiv)) &&
           sendRdmaCapable && recvRdmaCapable) {
-        if (comm->planner.persistent && ncclParamGraphRegister()) {
+        if (comm->planner.persistent && (comm->isOneRPN ? comm->netGraphRegister : ncclParamGraphRegister())) {
           if (hasSendNetPeer) {
             ncclNetGraphRegisterBuffer(comm, info->sendbuff, sendbuffSize, sendNetConns, sendNetPeers, &regBufFlag,
                                        sendNetHandles, cleanupQueue, &info->nCleanupQueueElts);
@@ -451,6 +454,7 @@ ncclResult_t ncclRegisterCollBuffers(
         // ownership of the handle arrays moved to info; do not free them below
         sendNetHandles = recvNetHandles = srecvNetHandles = NULL;
         if (comm->isOneRPN && (info->func == ncclFuncAllGather || info->func == ncclFuncBroadcast)) {
+          info->nMaxChannelsNoNetReg = info->nMaxChannels;
           info->nMaxChannels = std::max(comm->config.minCTAs, std::min(comm->config.maxCTAs, comm->minNetCount));
         }
       }
@@ -560,4 +564,51 @@ ncclResult_t ncclRegisterCollBuffers(
 exit:
 #endif
   return result;
+}
+
+// With one rank per node, NET registration changes the number of channels of ring AllGather and Broadcast, and the
+// message size of AllGather. So it has to succeed on all ranks. All ranks get the same answer here.
+static bool collNetRegNeedsAllRanks(struct ncclTaskColl* task) {
+  return task->algorithm == NCCL_ALGO_RING && task->protocol == NCCL_PROTO_SIMPLE &&
+         (task->func == ncclFuncAllGather || task->func == ncclFuncBroadcast);
+}
+
+// Do not use the NET registration of the captured collectives that have not been registered on all ranks
+static ncclResult_t agreeCollNetRegs(struct ncclAsyncJob* job) {
+  struct ncclComm* comm = job->comm;
+  std::vector<struct ncclTaskColl*> tasks;
+  for (struct ncclTaskColl* task = ncclIntruQueueHead(&comm->planner.collTaskQueue); task != nullptr;
+       task = task->next) {
+    if (collNetRegNeedsAllRanks(task)) tasks.push_back(task);
+  }
+  int nTasks = tasks.size();
+  std::vector<uint8_t> registered(comm->nRanks * nTasks);
+  uint8_t* mine = registered.data() + comm->rank * nTasks;
+  for (int t = 0; t < nTasks; t++) mine[t] = (tasks[t]->regBufType & NCCL_NET_REG_BUFFER) != 0;
+  NCCLCHECK(bootstrapAllGather(comm->bootstrap, registered.data(), nTasks));
+  for (int t = 0; t < nTasks; t++) {
+    int nRegistered = 0;
+    for (int r = 0; r < comm->nRanks; r++) nRegistered += registered[r * nTasks + t];
+    if (nRegistered == comm->nRanks || !mine[t]) continue;
+    tasks[t]->regBufType &= ~NCCL_NET_REG_BUFFER;
+    tasks[t]->nMaxChannels = tasks[t]->nMaxChannelsNoNetReg;
+    INFO(NCCL_REG, "rank %d - NET registration of %s not used, succeeded on %d of %d ranks", comm->rank,
+         ncclFuncToString(tasks[t]->func), nRegistered, comm->nRanks);
+  }
+  return ncclSuccess;
+}
+
+// Start to agree on the NET registration of the captured collectives, once they are registered. Until the end of the
+// group, nothing else may change them or use bootstrapAllGather() on this communicator.
+ncclResult_t ncclCollNetRegStart(struct ncclComm* comm) {
+  struct ncclKernelPlanner* planner = &comm->planner;
+  if (planner->collNetRegStarted || !comm->netGraphRegister || !ncclCudaGraphValid(planner->capturingGraph) ||
+      !comm->isOneRPN || !comm->ringGdr) {
+    return ncclSuccess;
+  }
+  struct ncclTaskColl* task = ncclIntruQueueHead(&planner->collTaskQueue);
+  while (task != nullptr && !collNetRegNeedsAllRanks(task)) task = task->next;
+  if (task == nullptr) return ncclSuccess;
+  planner->collNetRegStarted = true;
+  return ncclNetRegJobStart(comm, agreeCollNetRegs);
 }

@@ -617,7 +617,6 @@ static ncclResult_t postTuneLegacyEnqueueCollWork(
   if (task->algorithm != NCCL_ALGO_NVLS && task->algorithm != NCCL_ALGO_NVLS_TREE) {
     devWork.isOneRPN = comm->isOneRPN;
   }
-  if (task->regBufType & NCCL_NET_REG_BUFFER) devWork.netRegUsed = 1;
   if (task->regBufType & (NCCL_IPC_REG_BUFFER | NCCL_NVLS_REG_BUFFER)) devWork.regUsed = 1;
 
   if (task->regBufType & NCCL_NVLS_REG_BUFFER) {

@@ -223,6 +223,7 @@ ncclResult_t ncclRegisterP2pNetBuffer(
 ncclResult_t ncclP2pNetRegStart(struct ncclComm* comm);
 ncclResult_t ncclP2pNetRegRecv(struct ncclAsyncJob* job);
 void ncclP2pNetRegFree(struct ncclComm* comm);
+ncclResult_t ncclCollNetRegStart(struct ncclComm* comm);
 ncclResult_t ncclRegisterCollBuffers(
   struct ncclComm* comm, struct ncclTaskColl* info, void* outRegBufSend[NCCL_MAX_LOCAL_RANKS],
   void* outRegBufRecv[NCCL_MAX_LOCAL_RANKS],

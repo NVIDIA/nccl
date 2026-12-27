@@ -221,6 +221,7 @@ struct ncclTaskColl {
   // Computed later:
   size_t trafficBytes;
   int32_t nMaxChannels:8;
+  int32_t nMaxChannelsNoNetReg:8; // Only if NET registration has changed nMaxChannels of AllGather or Broadcast
   int32_t nWarps:8;
   int32_t algorithm:8, protocol:8;
   uint32_t isCollnet:1, isNvls:1, isSymLast:1;
@@ -535,6 +536,7 @@ struct ncclKernelPlanner {
   struct ncclIntruQueue<struct ncclAsyncJob, &ncclAsyncJob::next> netRegJobs;
   struct ncclP2pNetReg* p2pNetRegs;
   int nP2pNetRegs;
+  bool collNetRegStarted;
 
   //////////////////////////////////////////////////////////////////////////////
   // State for building current (Work-In-Progress) plan:
@@ -876,6 +878,7 @@ struct ncclComm {
   bool gpuCftCountedSupport;
   bool useNetPXN;
   bool useGdr;
+  bool ringGdr; // All ranks use GDR for the ring. Connecting other algorithms can still clear useGdr on a single rank.
   bool hasMloPart; // if mlopart is used
   bool hasMultiRankNvml; // if multiple ranks are using the NVML device
   ncclGinConnectionType_t globalGinSupport;

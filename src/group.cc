@@ -807,6 +807,7 @@ static ncclResult_t groupNetRegAgree(struct ncclComm* head, int type, volatile b
   ncclIntruQueueConstruct(&jobs);
   for (struct ncclComm* comm = head; comm != nullptr; comm = comm->groupNext[type]) {
     NCCLCHECK(ncclP2pNetRegStart(comm));
+    NCCLCHECK(ncclCollNetRegStart(comm));
     if (comm->planner.nP2pNetRegs == 0) continue;
     NCCLCHECK(ncclNetRegJobStart(comm, ncclP2pNetRegRecv, comm->planner.p2pNetRegs, comm->planner.nP2pNetRegs));
   }

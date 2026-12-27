@@ -1210,6 +1210,9 @@ static ncclResult_t ipcRegisterBuffer(ncclComm* comm, const void* userbuff, size
     }
 
     if (*regBufFlag) {
+      // Only collectives read devPeerRmtAddrs, so the first collective that uses this buffer allocates it.
+      // A send/recv only refreshes a copy that exists.
+      if (regRecord->regIpcAddrs.devPeerRmtAddrs == NULL) needUpdate = type == NCCL_IPC_COLLECTIVE;
       if (needUpdate) {
         cudaStream_t hostStream, deviceStream;
         NCCLCHECKGOTO(ncclStrongStreamAcquire(ncclCudaGraphNone(comm->config.graphUsageMode),

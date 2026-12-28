@@ -662,4 +662,8 @@ int64_t ncclParamSymGenkEnable();
 // GenK kernels enabled for this communicator: those listed in NCCL_SYM_GENK_KERNELS_ENABLE, or the defaults.
 // TODO: Remove when GenK kernels are enabled by hardware support alone.
 ncclSymkKernelMask ncclGenkEnabledMask(struct ncclComm* comm);
+// True if a communicator of the process can launch, on a GPU of this compute capability, a kernel of
+// ncclGenkKernelListLsa (oneLsaTeam true) or ncclGenkKernelList (false). Uses only the device and process-wide
+// settings.
+bool ncclGenkListLaunchable(int compCap, bool oneLsaTeam);
 #endif

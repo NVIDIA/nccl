@@ -370,17 +370,30 @@ static bool ncclGenkUserMask(ncclSymkKernelMask* mask) {
 }
 
 // TODO: Remove when GenK kernels are enabled by hardware support alone.
-ncclSymkKernelMask ncclGenkEnabledMask(struct ncclComm* comm) {
+static ncclSymkKernelMask ncclGenkTeamEnabledMask(bool oneLsaTeam) {
   ncclSymkKernelMask genkUserEnableMask = 0;
   return ncclGenkUserMask(&genkUserEnableMask) ? genkUserEnableMask :
-         ncclDevrIsOneLsaTeam(comm)            ? kernelMask_GenkDefault :
+         oneLsaTeam                            ? kernelMask_GenkDefault :
                                                  kernelMask_GenkDefaultGin;
 }
 
-// True if the communicator can run GenK kernels. False when the hardware does not support GenK, when
+ncclSymkKernelMask ncclGenkEnabledMask(struct ncclComm* comm) {
+  return ncclGenkTeamEnabledMask(ncclDevrIsOneLsaTeam(comm));
+}
+
+// True if GPUs of this compute capability can run GenK kernels. False when the hardware does not support GenK, when
 // NCCL_SYM_GENK_ENABLE=0, or when NCCL was built without GenK.
+static bool ncclGenkSupported(int compCap) {
+  return ncclParamSymGenkEnable() != 0 && compCap >= 90;
+}
+
+bool ncclGenkListLaunchable(int compCap, bool oneLsaTeam) {
+  return ncclGenkSupported(compCap) && ncclGenkTeamEnabledMask(oneLsaTeam) != 0;
+}
+
+// True if the communicator can run GenK kernels.
 static bool ncclGenkAvailable(struct ncclComm* comm) {
-  if (ncclParamSymGenkEnable() == 0 || comm->minCompCap < 90) return false;
+  if (!ncclGenkSupported(comm->minCompCap)) return false;
   if (comm->nNodes > 1 && (!ncclSymGinKernelsEnabled(comm) || !ncclGenkGinAvailable(comm))) return false;
   return true;
 }

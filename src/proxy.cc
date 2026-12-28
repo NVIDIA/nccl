@@ -2169,6 +2169,7 @@ ncclResult_t ncclProxyCreate(struct ncclComm* comm) {
 }
 
 ncclResult_t ncclProxyStop(struct ncclComm* comm) {
+  ncclResult_t result = ncclSuccess;
   if (comm->proxyState) {
     struct ncclProxyState* sharedProxyState = comm->proxyState;
 
@@ -2195,9 +2196,13 @@ ncclResult_t ncclProxyStop(struct ncclComm* comm) {
               NCCLCHECK(ncclShmClose(sharedProxyState->proxyOps[i].handle));
             }
             if (sharedProxyState->sharedDevMems[i]) {
-              if (!ncclCuMemEnable()) {
+              if (ncclCuMemEnable()) {
+                // PXN imports are persistent peer mappings, not local allocations charged to totalPersist.
+                NCCLCHECKIGNORE(ncclCuMemFree(sharedProxyState->sharedDevMems[i], nullptr), result);
+              } else {
                 CUDACHECK(cudaIpcCloseMemHandle(sharedProxyState->sharedDevMems[i]));
               }
+              sharedProxyState->sharedDevMems[i] = nullptr;
             }
             int type = ncclProxyMsgClose;
             (void)ncclSocketSend(sharedProxyState->peerSocks + i, &type, sizeof(int));
@@ -2210,7 +2215,7 @@ ncclResult_t ncclProxyStop(struct ncclComm* comm) {
     }
   }
 
-  return ncclSuccess;
+  return result;
 }
 
 ncclResult_t ncclProxyDestroy(struct ncclComm* comm) {

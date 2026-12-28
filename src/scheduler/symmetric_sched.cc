@@ -357,6 +357,7 @@ static ncclResult_t ncclSymmetricTaskSchedulerImpl(
   }
   void** kernelList = Genk ? ncclGenkKernelList : ncclSymkKernelList;
   // A communicator that is one load/store team has no GIN peer: launch the kernel built without the GIN path.
+  // ncclGenkListLaunchable() tells the init which of the two lists to load: keep it in step with this choice.
   bool const lsaKernel = Genk && ncclDevrIsOneLsaTeam(comm) && ncclGenkKernelListLsa[kernelIndex] != nullptr;
   if (lsaKernel) kernelList = ncclGenkKernelListLsa;
   void** kernelListProfile = Genk ? ncclGenkKernelListProfile : ncclSymkKernelListProfile;

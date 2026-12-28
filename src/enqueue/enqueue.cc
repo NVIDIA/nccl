@@ -43,7 +43,7 @@ int64_t ncclParamMaxCTAs();
 int64_t ncclParamNvlsChannels();
 int64_t ncclParamCGAClusterSize();
 
-// Returns maximum kernel stack size of all CUDA kernels
+// Returns maximum kernel stack size of all CUDA kernels that the process can launch
 ncclResult_t ncclInitKernelsForDevice(int cudaArch, int maxSharedMem, size_t* maxStackSize) {
   ncclResult_t result = ncclSuccess;
 
@@ -60,14 +60,20 @@ ncclResult_t ncclInitKernelsForDevice(int cudaArch, int maxSharedMem, size_t* ma
     kernelSetGenkLsa, // The general kernels built without the GIN path; must follow kernelSetGenk.
     kernelSetCount
   };
+  // A query loads the code of a kernel onto the device, so a list that no communicator of the process can launch
+  // is left out. The choice must not depend on a communicator: a kernel that was not queried is loaded at its
+  // first launch, and that load, like a query at a later init, waits for the kernels that run on the device.
+  int const compCap = cudaArch / 10; // as comm->compCap
+  bool const wanted[kernelSetCount] = {true, true, ncclGenkListLaunchable(compCap, /*oneLsaTeam=*/false),
+                                       ncclGenkListLaunchable(compCap, /*oneLsaTeam=*/true)};
   int const kcounts[kernelSetCount] = {ncclDevKernelCount, ncclSymkKernelCount, ncclGenkKernelCount,
                                        ncclGenkKernelCount};
   void** const kptrsList[kernelSetCount] = {ncclDevKernelList, ncclSymkKernelList, ncclGenkKernelList,
                                             ncclGenkKernelListLsa};
   // Symk and Genk each have a parallel list of instrumented variants. The
-  // default and instrumented variants share requirements/smem.
+  // default and instrumented variants share requirements/smem. Both general lists use the same variants.
   void** const kptrsProfileList[kernelSetCount] = {nullptr, ncclSymkKernelListProfile, ncclGenkKernelListProfile,
-                                                   nullptr};
+                                                   ncclGenkKernelListProfile};
   int* const krequiresList[kernelSetCount] = {ncclDevKernelRequirements, ncclSymkKernelRequirements,
                                               ncclGenkKernelRequirements, ncclGenkKernelRequirements};
   int* const kmaxDynamicSmemList[kernelSetCount] = {nullptr, ncclSymkKernelMaxDynamicSmem, ncclGenkKernelMaxDynamicSmem,
@@ -87,6 +93,8 @@ ncclResult_t ncclInitKernelsForDevice(int cudaArch, int maxSharedMem, size_t* ma
         kptrs[k] = nullptr;
         if (kptrsProfile != nullptr) kptrsProfile[k] = nullptr;
       }
+
+      if (!wanted[set]) continue;
 
       // Configure the default and, for Symk/Genk, the instrumented variant. Smem
       // is recorded once from the default (v==0) and shared (identical footprints).
@@ -115,9 +123,9 @@ ncclResult_t ncclInitKernelsForDevice(int cudaArch, int maxSharedMem, size_t* ma
         }
         {
           int dynSmem = maxSharedMem - attr.sharedSizeBytes;
-          if (set == kernelSetGenkLsa) {
+          if (set == kernelSetGenkLsa && wanted[kernelSetGenk]) {
             // Both instantiations of a general kernel are launched with one dynamic size: keep the smaller.
-            kmaxDynamicSmem[k] = std::min(kmaxDynamicSmem[k], dynSmem);
+            if (v == 0) kmaxDynamicSmem[k] = std::min(kmaxDynamicSmem[k], dynSmem);
           } else if (set != kernelSetDev) {
             if (v == 0) kmaxDynamicSmem[k] = dynSmem;
           } else {

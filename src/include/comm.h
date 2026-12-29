@@ -830,7 +830,7 @@ struct ncclComm {
   void* profilerContext;
   // Host-side collective sequence counters maintained by profiler support and
   // also used by RAS; they are independent of GPU completed-work counters.
-  uint64_t seqNumber[NCCL_NUM_FUNCTIONS];
+  uint64_t seqNumber[ncclNumFuncs];
   struct ncclProfilerCommState profiler;
 
   // RAS GPU-resident counters support

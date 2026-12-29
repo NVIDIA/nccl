@@ -73,6 +73,25 @@ ncclResult_t ncclAsyncLaunch(struct ncclAsyncJob* job, ncclResult_t (*func)(stru
   return ret;
 }
 
+// Start one thread per job. If a creation fails after the first thread, mark the remaining
+// jobs as failed and tell the caller to abort and join the started ones.
+static ncclResult_t asyncJobThreadsStart(struct ncclAsyncJob* head, bool* abortJobs) {
+  ncclResult_t ret = ncclSuccess;
+  struct ncclAsyncJob* job = head;
+  for (; job != nullptr; job = job->next) {
+    STDTHREADCREATE_GOTO(job->thread, ncclAsyncJobMain, ret, fail, job);
+  }
+  return ret;
+fail:
+  if (job == head) return ret;
+  *abortJobs = true;
+  for (; job != nullptr; job = job->next) {
+    job->result = ret;
+    job->state = ncclGroupJobJoined;
+  }
+  return ret;
+}
+
 ncclResult_t ncclGroupJobLaunch(struct ncclIntruQueue<struct ncclAsyncJob, &ncclAsyncJob::next>* asyncJobsMain,
                                 volatile bool* groupAbortFlag) {
   ncclResult_t ret = ncclSuccess;
@@ -87,10 +106,9 @@ ncclResult_t ncclGroupJobLaunch(struct ncclIntruQueue<struct ncclAsyncJob, &nccl
       job->state = ncclGroupJobJoined;
       return job->result;
     }
-    do {
-      STDTHREADCREATE(job->thread, ncclAsyncJobMain, job);
-      job = job->next;
-    } while (job != nullptr);
+    ret = asyncJobThreadsStart(job, &errorJobAbortFlag);
+    // No thread runs, so there is nothing to wait for.
+    if (ret != ncclSuccess && !errorJobAbortFlag) return ret;
 
     do {
       jobsDone = true;
@@ -632,10 +650,9 @@ static ncclResult_t asyncJobLaunch(struct ncclIntruQueue<struct ncclAsyncJob, &n
       job->state = ncclGroupJobJoined;
       return job->result;
     }
-    do {
-      STDTHREADCREATE(job->thread, ncclAsyncJobMain, job);
-      job = job->next;
-    } while (job != nullptr);
+    ret = asyncJobThreadsStart(job, &errorJobAbortFlag);
+    // No thread runs, so there is nothing to wait for.
+    if (ret != ncclSuccess && !errorJobAbortFlag) return ret;
 
     do {
       jobsDone = true;
@@ -1223,6 +1240,17 @@ exit:
   return ret;
 fail:
   if (groupJob) {
+    // Unlink the communicators of a non-blocking group from the job deleted below.
+    if (groupJob->groupRefCount > 0) {
+      for (struct ncclAsyncJob* job = ncclIntruQueueHead(&groupJob->asyncJobs); job != nullptr; job = job->next) {
+        if (job->comm && job->comm->groupJob == groupJob) job->comm->groupJob = NULL;
+      }
+      for (int type = 0; type < ncclGroupTaskTypeNum; ++type) {
+        for (ncclComm_t comm = groupJob->groupCommHead[type]; comm != nullptr; comm = comm->groupNext[type]) {
+          if (comm->groupJob == groupJob) comm->groupJob = NULL;
+        }
+      }
+    }
     groupCleanup(groupJob->groupCommHead, &groupJob->asyncJobs, ret);
     delete groupJob;
   } else {

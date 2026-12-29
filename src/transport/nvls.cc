@@ -358,7 +358,6 @@ fail:
 }
 
 ncclResult_t ncclNvlsBufferSetup(struct ncclComm* comm) {
-  int nHeads = -1;
   int headRank = -1;
   ncclResult_t res = ncclSuccess;
   int nvlsStepSize = -1;
@@ -372,26 +371,27 @@ ncclResult_t ncclNvlsBufferSetup(struct ncclComm* comm) {
 
   if (!ncclNvlsTransportEnabled(comm) || comm->nvlsResources == NULL || comm->nvlsBufferInited) return ncclSuccess;
   // initialize after checking ncclNvlsTransportEnabled(comm)
-  nHeads = comm->channels[0].nvls.nHeads;
   headRank = comm->channels[0].nvls.headRank;
   resources = comm->nvlsResources;
   // Size/bind the shared dataUc slice and compute FIFO offsets using the shared resource's
-  // channel count (matching dataPartition reserved in ncclNvlsSetup), not comm->nvlsChannels,
-  // since a splitShare child with fewer channels may trigger lazy setup before its parent.
+  // channel and head counts (matching dataPartition reserved in ncclNvlsSetup), not comm's,
+  // since a splitShare child with fewer channels/heads may trigger lazy setup before its parent.
+  int resHeads = resources->nHeads;
+  int commHeads = comm->channels[0].nvls.nHeads;
   resChannels = resources->nChannels;
   commChannels = comm->nvlsChannels;
   nvlsStepSize = resources->chunkSize;
   buffSize = (size_t)nvlsStepSize * NCCL_STEPS;
   nvlsPerRankSize = (size_t)resChannels * 2 * buffSize;
-  nvlsTotalSize = nvlsPerRankSize * nHeads;
+  nvlsTotalSize = nvlsPerRankSize * resHeads;
   const int fifoLayout = resources->fifoLayout;
-  const size_t slotStride = ncclNvlsFifoSlotStride(fifoLayout, nHeads, resChannels, nvlsStepSize);
+  const size_t slotStride = ncclNvlsFifoSlotStride(fifoLayout, resHeads, resChannels, nvlsStepSize);
   INFO(NCCL_INIT | NCCL_NVLS, "NVLS FIFO layout %d (%s) slotStride %zu", fifoLayout, ncclNvlsFifoLayoutName(fifoLayout),
        slotStride);
 
   INFO(NCCL_INIT | NCCL_NVLS,
        "NVLS comm %p headRank %d nHeads %d nvlsRanks %d buffSize %zu nvlsPerRankSize %zu nvlsTotalSize %zu", comm,
-       headRank, nHeads, comm->localRanks, buffSize, nvlsPerRankSize, nvlsTotalSize);
+       headRank, commHeads, comm->localRanks, buffSize, nvlsPerRankSize, nvlsTotalSize);
 
   NCCLCHECKGOTO(ncclStrongStreamAcquire(ncclCudaGraphNone(comm->config.graphUsageMode), &comm->sharedRes->hostStream,
                                         /*concurrent=*/false, &hostStream),
@@ -406,7 +406,7 @@ ncclResult_t ncclNvlsBufferSetup(struct ncclComm* comm) {
                   res, fail);
   }
 
-  for (int h = 0; h < nHeads; h++) {
+  for (int h = 0; h < commHeads; h++) {
     int nvlsPeer = comm->nRanks + 1 + h;
     for (int c = 0; c < commChannels; c++) {
       struct ncclChannel* channel = comm->channels + c;
@@ -422,8 +422,8 @@ ncclResult_t ncclNvlsBufferSetup(struct ncclComm* comm) {
 
       // Byte offset of the first slot of stream (headSlot, dir) on channel c. Slot k of the stream
       // then lives at offset + k * conn.stepSize (see ncclNvlsSetup for stepSize).
-      const size_t upOff = ncclNvlsFifoOffset(fifoLayout, nHeads, resChannels, nvlsStepSize, headSlot, 0, c);
-      const size_t downOff = ncclNvlsFifoOffset(fifoLayout, nHeads, resChannels, nvlsStepSize, headSlot, 1, c);
+      const size_t upOff = ncclNvlsFifoOffset(fifoLayout, resHeads, resChannels, nvlsStepSize, headSlot, 0, c);
+      const size_t downOff = ncclNvlsFifoOffset(fifoLayout, resHeads, resChannels, nvlsStepSize, headSlot, 1, c);
 
       // Reduce UC -> MC
       peer->send[1].conn.buffs[NCCL_PROTO_SIMPLE] = (char*)resources->dataUc.ptr + upOff;

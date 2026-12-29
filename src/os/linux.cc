@@ -867,10 +867,6 @@ exit:
 fail:
   WARN("Error while %s shared memory segment %s (size %ld), error: %s (%d)", create ? "creating" : "attaching to",
        shmPath, shmSize, strerror(errno), errno);
-  if (captureModeExchanged) {
-    (void)cudaThreadExchangeStreamCaptureMode(&mode);
-    captureModeExchanged = false;
-  }
   if (hostRegistered && dptr == NULL && hptr != NULL) {
     (void)cudaHostUnregister(hptr);
   }
@@ -878,6 +874,10 @@ fail:
     ncclOsShmHandleInit(fd, shmPath, shmSize, realShmSize, hptr, dptr, create, tmphandle);
     (void)ncclOsShmClose(tmphandle);
     tmphandle = NULL;
+  }
+  if (captureModeExchanged) {
+    (void)cudaThreadExchangeStreamCaptureMode(&mode);
+    captureModeExchanged = false;
   }
   hptr = NULL;
   dptr = NULL;

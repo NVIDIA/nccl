@@ -14,6 +14,7 @@
 #include "nvmlwrap.h"
 #include <cstdio>
 #include <mutex>
+#include <atomic>
 
 // This env var (NCCL_CUMEM_ENABLE) toggles cuMem API usage
 NCCL_PARAM(CuMemEnable, "CUMEM_ENABLE", -2);
@@ -77,24 +78,44 @@ exit:
 #endif
 }
 
-ncclCuMemFabricStatus ncclCuMemFabricProbe(CUdevice dev, bool host) {
+static ncclCuMemFabricStatus ncclCuMemFabricProbeCached(CUdevice dev, bool host, bool allocation) {
   if (dev < 0) return ncclCuMemFabricUnsupported;
   struct ProbeEntry {
-    bool valid;
-    ncclCuMemFabricStatus status;
+    std::mutex mutex;
+    std::atomic<ncclCuMemFabricStatus> status{ncclCuMemFabricProbeFailed};
+    std::atomic<uint64_t> failures{0};
   };
-  static std::mutex probeMutex;
-  // Index 0 stores device probe results; index 1 stores host probe results.
   static ProbeEntry probeResults[2][ncclCuMemProbeCacheSize];
-  std::lock_guard<std::mutex> lock(probeMutex);
-  ProbeEntry* cached = dev < ncclCuMemProbeCacheSize ? &probeResults[host][dev] : nullptr;
-  if (cached && cached->valid) return cached->status;
+  ProbeEntry* entry = dev < ncclCuMemProbeCacheSize ? &probeResults[host][dev] : nullptr;
+  std::unique_lock<std::mutex> lock;
+  if (entry) {
+    auto status = entry->status.load(std::memory_order_relaxed);
+    if (status != ncclCuMemFabricProbeFailed) return status;
+    const auto before = entry->failures.load(std::memory_order_relaxed);
+    lock = std::unique_lock<std::mutex>(entry->mutex);
+    status = entry->status.load(std::memory_order_relaxed);
+    if (status != ncclCuMemFabricProbeFailed) return status;
+    // Only requests that overlapped a failed probe can share its result.
+    if (allocation && entry->failures.load(std::memory_order_relaxed) != before) return ncclCuMemFabricProbeFailed;
+  }
+
   bool supported;
   ncclResult_t ret = ncclCuMemFabricProbeImpl(dev, host, &supported);
   ncclCuMemFabricStatus status =
     !supported ? ncclCuMemFabricUnsupported : (ret == ncclSuccess ? ncclCuMemFabricUsable : ncclCuMemFabricProbeFailed);
-  if (cached && ret == ncclSuccess) *cached = {true, status};
+  if (entry) {
+    if (ret == ncclSuccess) entry->status.store(status, std::memory_order_relaxed);
+    else if (supported) entry->failures.fetch_add(1, std::memory_order_relaxed);
+  }
   return status;
+}
+
+ncclCuMemFabricStatus ncclCuMemFabricProbe(CUdevice dev, bool host) {
+  return ncclCuMemFabricProbeCached(dev, host, false);
+}
+
+ncclCuMemFabricStatus ncclCuMemFabricProbeForAlloc(CUdevice dev) {
+  return ncclCuMemFabricProbeCached(dev, false, true);
 }
 
 // Determine whether CUMEM & VMM RDMA is supported on this platform

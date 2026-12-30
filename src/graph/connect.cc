@@ -541,8 +541,8 @@ ncclResult_t ncclTopoPostset(struct ncclComm* comm, int* firstRanks, int* treePa
   comm->collChannels = comm->nChannels;
 #if CUDART_VERSION >= 12010
   // Support maximal channel usage for aggregation
-  if (shared && comm->nvlsChannels > parent->nvlsResources->nChannels) {
-    comm->nvlsChannels = parent->nvlsResources->nChannels;
+  if (shared && comm->nvlsChannels > parent->nvlsChannels) {
+    comm->nvlsChannels = parent->nvlsChannels;
   }
   NCCLCHECKGOTO(connectNvls(comm, nvlsHeads, minHeadNum), ret, fail);
 #endif

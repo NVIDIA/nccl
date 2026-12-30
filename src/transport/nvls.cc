@@ -509,7 +509,7 @@ ncclResult_t ncclNvlsSetup(struct ncclComm* comm, struct ncclComm* parent) {
 
   if (nvlsShare) {
     /* reuse NVLS resources */
-    comm->nvlsChannels = std::min(comm->nvlsChannels, parent->nvlsResources->nChannels);
+    comm->nvlsChannels = std::min(comm->nvlsChannels, parent->nvlsChannels);
     /* Inherit chunk sizes from the shared resource since we're reusing the parent's
      * NVLS buffers, which were allocated and laid out based on these values. */
     comm->nvlsChunkSize = parent->nvlsResources->chunkSize;
@@ -529,7 +529,7 @@ ncclResult_t ncclNvlsSetup(struct ncclComm* comm, struct ncclComm* parent) {
     if (parent != nullptr && ncclNvlsTransportEnabled(parent) && parent->shareResources) {
       /* ranks on other nodes might share the NVLS resources, we need to cap nvlsChannels
        * and match NVLS chunk sizes to make sure they agree for each rank. */
-      comm->nvlsChannels = std::min(comm->nvlsChannels, parent->nvlsResources->nChannels);
+      comm->nvlsChannels = std::min(comm->nvlsChannels, parent->nvlsChannels);
       comm->nvlsChunkSize = parent->nvlsResources->chunkSize;
       comm->nvlsTreeMaxChunkSize = parent->nvlsResources->treeMaxChunkSize;
     }

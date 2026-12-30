@@ -38,10 +38,10 @@ ncclResult_t ncclMemAlloc(void** ptr, size_t size) {
     size_t handleSize = size;
     int requestedHandleTypes = CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
 #if CUDART_VERSION >= 12030
-    // Query device to see if FABRIC handle support is available
-    flag = 0;
-    (void)CUPFN(cuDeviceGetAttribute(&flag, CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED, currentDev));
-    if (flag) requestedHandleTypes |= CU_MEM_HANDLE_TYPE_FABRIC;
+    // Probe IMEX access before attempting a full-size FABRIC allocation.
+    ncclCuMemFabricStatus fabricStatus;
+    NOWARN(fabricStatus = ncclCuMemFabricProbeForAlloc(currentDev), NCCL_INIT);
+    if (fabricStatus == ncclCuMemFabricUsable) requestedHandleTypes |= CU_MEM_HANDLE_TYPE_FABRIC;
 #endif
     memprop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
     memprop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;

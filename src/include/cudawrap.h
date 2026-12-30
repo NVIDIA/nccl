@@ -24,6 +24,7 @@ enum ncclCuMemFabricStatus : int {
   ncclCuMemFabricProbeFailed
 };
 ncclCuMemFabricStatus ncclCuMemFabricProbe(CUdevice dev, bool host = false);
+ncclCuMemFabricStatus ncclCuMemFabricProbeForAlloc(CUdevice dev);
 
 #if CUDART_VERSION >= 11030
 #include <cudaTypedefs.h>

@@ -35,6 +35,8 @@
 #include <stdlib.h>
 #include <mutex>
 #include <time.h>
+#include <chrono>
+#include <random>
 #include <string.h>
 #include <stdexcept>
 
@@ -503,7 +505,23 @@ doca_error_t convert_prm_mtu_size_to_doca_verbs_mtu_size(uint32_t prm_mtu_size,
     return DOCA_SUCCESS;
 }
 
-int random_in_range(int min, int max) { return min + rand() % (max - min + 1); }
+int random_in_range(int min, int max)
+{
+    /* Thread-local generator seeded once per thread. The previous code called
+     * srand(time(NULL)) in init2rtr for every QP, so all QPs opened within the
+     * same second drew the same udp_sport (RoCEv2 L4 entropy collapse) and the
+     * host application's global C PRNG state was clobbered on every call. */
+    thread_local std::mt19937 gen([] {
+        std::random_device rd;
+        std::seed_seq seq{rd(), rd(), rd(), rd(),
+                          static_cast<unsigned>(getpid()),
+                          static_cast<unsigned>(
+                              std::chrono::steady_clock::now().time_since_epoch().count())};
+        return std::mt19937(seq);
+    }());
+    std::uniform_int_distribution<int> dist(min, max);
+    return dist(gen);
+}
 
 doca_error_t resolve_remote_mac(ibv_pd *pd_handle, uint8_t local_port_num, uint32_t local_gid_index,
                                 uint8_t remote_gid[PRIV_DOCA_GID_BYTE_LENGTH], uint8_t hop_limit,
@@ -1060,7 +1078,6 @@ doca_error_t doca_verbs_qp_open::init2rtr(struct doca_verbs_qp_attr_open *verbs_
 
         if (roce_version >= MLX5_ROCE_ADDR_LAYOUT_ROCE_VERSION_VERSION_2_0) {
             // generate a random udp_sport
-            srand(time(NULL));
             uint16_t udp_sport = (uint16_t)random_in_range(m_verbs_device_attr->m_min_udp_sport,
                                                            m_verbs_device_attr->m_max_udp_sport);
             DOCA_LOG(LOG_INFO, "Generated udp_sport = %d", udp_sport);

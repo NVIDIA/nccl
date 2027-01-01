@@ -642,6 +642,7 @@ struct ncclComm {
   ncclCollNet_t* ncclCollNet;
   void* collNetContext;
   int collNetUBDirect; // All ranks support CUDA application buffers without registration handles
+  bool hasNetSocket; // At least one rank selected the built-in Socket transport
   void* bootstrap;
   bool isGrow; // true if this comm is created via ncclCommGrow
   // Bitmasks for ncclTransportP2pSetup

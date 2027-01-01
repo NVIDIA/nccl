@@ -1238,7 +1238,7 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
     struct ncclTopoRanks topoRanks;
     int cpuArch;
     int cpuVendor;
-    int localRanks;
+    bool usesNetSocket;
     int p2pnChannelsPerPeer;
     int p2pMaxPeers;
     float minNetBw;
@@ -1589,6 +1589,7 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
 
   allGather3Data[rank].cpuArch = comm->cpuArch;
   allGather3Data[rank].cpuVendor = comm->cpuVendor;
+  allGather3Data[rank].usesNetSocket = comm->ncclNet == &ncclNetSocket;
   allGather3Data[rank].p2pnChannelsPerPeer = comm->p2pnChannelsPerPeer;
   allGather3Data[rank].p2pMaxPeers = comm->p2pMaxPeers;
 
@@ -1613,6 +1614,7 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
   comm->minNetCount = INT_MAX;
   comm->minLocalNetBw = allGather3Data[rank].localNetBw;
   comm->collNetUBDirect = allGather3Data[rank].collNetUBDirect;
+  comm->hasNetSocket = false;
 
   for (int r = 0; r < nranks; r++) {
     int node;
@@ -1635,6 +1637,7 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
     minLocalNetCount = std::min(minLocalNetCount, allGather3Data[r].localNetDeviceCount);
     maxLocalNetCount = std::max(maxLocalNetCount, allGather3Data[r].localNetDeviceCount);
     comm->collNetUBDirect &= allGather3Data[r].collNetUBDirect;
+    comm->hasNetSocket |= allGather3Data[r].usesNetSocket;
     minLocalCollNetCount = std::min(minLocalCollNetCount, allGather3Data[r].localCollNetCount);
     maxLocalCollNetCount = std::max(maxLocalCollNetCount, allGather3Data[r].localCollNetCount);
     if (!allGather3Data[r].isAllNvlink) {

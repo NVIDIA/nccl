@@ -411,6 +411,8 @@ ncclResult_t ncclTuningCostModelInit(struct ncclComm* comm) {
   ncclResult_t ret = ncclSuccess;
   const char* tuningFuncStr[NCCL_NUM_TUNING_FUNCTIONS] = {"Broadcast",     "Reduce",    "AllGather",
                                                           "ReduceScatter", "AllReduce", "AlltoAll"};
+  // Socket receives use host writes, which do not guarantee the ordering LL128 needs.
+  const bool interNodeSocket = comm->nNodes > 1 && comm->hasNetSocket;
   // Protocols/Algorithms enable/disable, and user overrides.
   // All are enabled except ll128 which is enabled by default only in certain cases.
   int protoEnable[NCCL_NUM_FUNCTIONS * NCCL_NUM_PROTOCOLS];
@@ -490,8 +492,9 @@ ncclResult_t ncclTuningCostModelInit(struct ncclComm* comm) {
       // Disable LL128 when 1) it is not supported on the platform, and 2) user did not explicitly request it.
       // protoEnable[..] == 2 indicates that user did not set NCCL_PROTO=LL128 explicitly.
       if (f < NCCL_NUM_FUNCTIONS && proto == NCCL_PROTO_LL128 && protoEnable[f * NCCL_NUM_PROTOCOLS + proto] == 2 &&
-          !isLL128Enabled(comm->minCompCap, comm->maxCompCap, comm->graphs[algo].typeInter,
-                          comm->graphs[algo].typeIntra, comm->nRanks, f, algo, comm->minDriverVersion)) {
+          (interNodeSocket ||
+           !isLL128Enabled(comm->minCompCap, comm->maxCompCap, comm->graphs[algo].typeInter,
+                           comm->graphs[algo].typeIntra, comm->nRanks, f, algo, comm->minDriverVersion))) {
         comm->tuningContext.enabled[i][f] = 0;
       }
       //  Check the user env vars only for functions that have a forced configuration and not already disabled.

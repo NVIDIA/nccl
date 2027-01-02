@@ -681,7 +681,7 @@ ncclResult_t ncclTopoGetXmlFromSys(struct ncclXmlNode* pciNode, struct ncclXml* 
   if (index == -1) {
     if (nvmlDeviceFound) {
       unsigned int linkGen = 0;
-      if (ncclNvmlDeviceGetCurrPcieLinkGeneration(device, &linkGen) == ncclSuccess && linkGen > 0) {
+      if (ncclNvmlDeviceGetMaxPcieLinkGeneration(device, &linkGen) == ncclSuccess && linkGen > 0) {
         const char* speeds[] = {
           "", "2.5 GT/s PCIe", "5.0 GT/s PCIe", "8.0 GT/s PCIe", "16.0 GT/s PCIe", "32.0 GT/s PCIe", "64.0 GT/s PCIe"
         };
@@ -719,7 +719,7 @@ ncclResult_t ncclTopoGetXmlFromSys(struct ncclXmlNode* pciNode, struct ncclXml* 
   if (index == -1) {
     if (nvmlDeviceFound) {
       unsigned int linkWidth = 0;
-      if (ncclNvmlDeviceGetCurrPcieLinkWidth(device, &linkWidth) == ncclSuccess && linkWidth > 0) {
+      if (ncclNvmlDeviceGetMaxPcieLinkWidth(device, &linkWidth) == ncclSuccess && linkWidth > 0) {
         NCCLCHECKGOTO(xmlSetAttrInt(pciNode, "link_width", linkWidth), ret, exit);
       } else {
         NCCLCHECKGOTO(xmlSetAttrInt(pciNode, "link_width", 16), ret, exit);
